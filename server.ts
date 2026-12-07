@@ -957,10 +957,17 @@ async function createApp() {
       const playlistRows: PlaylistRow[] = [];
 
       if (batch <= 1) {
-        const [usTopPlaylistPage, moodsGenresPage] = await Promise.all([
-          fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj),
-          fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj),
-        ]);
+        let usTopPlaylistPage = await fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj);
+        let chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
+        if (chartNodes.length === 0) {
+          usTopPlaylistPage = await fetchYtMusicBrowse('FEmusic_charts').catch(emptyObj);
+          chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
+          if (chartNodes.length === 0) {
+            usTopPlaylistPage = await fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj);
+          }
+        }
+
+        const moodsGenresPage = await fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj);
 
         // Extract category buttons from Moods & Genres for US English playlist collections
         const navButtons = collectNodesByKey(moodsGenresPage, 'musicNavigationButtonRenderer');
