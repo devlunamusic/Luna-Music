@@ -18,13 +18,14 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type {
-  LikedTrackEntry,
-  PageId,
-  SubscribedArtist,
-  Track,
-  UserPlaylist,
-  VaultStats,
+import {
+  isTrackFullyDownloaded,
+  type LikedTrackEntry,
+  type PageId,
+  type SubscribedArtist,
+  type Track,
+  type UserPlaylist,
+  type VaultStats,
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
 import { ArtworkImage } from '../ArtworkImage';
@@ -125,8 +126,8 @@ export function LibraryPage({
     return likedEntries;
   }, [isLoggedIn, isOffline, likedEntries, showCachedInLibrary]);
 
-  const cachedOfflineCount = visibleLikedEntries.filter(
-    (e) => e.cacheStatus === 'audio_encrypted'
+  const cachedOfflineCount = visibleLikedEntries.filter((e) =>
+    isTrackFullyDownloaded(e)
   ).length;
 
   const likedTracks = useMemo(
@@ -697,13 +698,17 @@ export function LibraryPage({
                             {track.title}
                           </p>
                           <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
-                            {likedEntry?.cacheStatus === 'audio_encrypted' && (
+                            {isTrackFullyDownloaded(likedEntry) && (
                               <Lock
                                 className="w-3 h-3 text-zinc-400 shrink-0"
-                                aria-label="Encrypted offline"
+                                aria-label="Downloaded offline (track, artwork & lyrics)"
                               />
                             )}
-                            {likedEntry?.cacheStatus === 'encrypting' && (
+                            {!isTrackFullyDownloaded(likedEntry) &&
+                              (likedEntry?.cacheStatus === 'encrypting' ||
+                                likedEntry?.cachingAudio ||
+                                likedEntry?.cachingArtwork ||
+                                likedEntry?.cachingLyrics) && (
                               <RefreshCw
                                 className="w-3 h-3 text-zinc-300 animate-spin shrink-0"
                                 aria-label="Downloading to offline cache"

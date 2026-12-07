@@ -362,7 +362,7 @@ export function HomePage({
                 className="text-base font-semibold text-white"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
-                Top Tracks
+                For You
               </h2>
               <button
                 type="button"
@@ -425,7 +425,7 @@ export function HomePage({
                 className="text-base font-semibold text-white"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
-                For You
+                Jump back in
               </h2>
             </div>
 

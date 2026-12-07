@@ -127,14 +127,17 @@ export async function getHomeFeed(
 
   // 1. Try local Express backend or user-configured custom proxy server
   if (!isTauriRuntime() || Boolean(base)) {
-    const refreshParam = forceRefresh ? '&refresh=1' : '';
+    const refreshParam = forceRefresh ? `&refresh=1&_ts=${Date.now()}` : '';
     const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}${refreshParam}`;
     const result = await safeFetchJson<{
       tracks?: Track[];
       playlists?: PlaylistSummary[];
       playlistRows?: PlaylistRow[];
       hasMore?: boolean;
-    }>(targetUrl, { signal: AbortSignal.timeout(15000) });
+    }>(targetUrl, {
+      cache: forceRefresh ? 'no-store' : 'default',
+      signal: AbortSignal.timeout(15000),
+    });
 
     if (result.ok && result.data) {
       const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
@@ -174,12 +177,20 @@ export async function getHomeFeed(
       : preset === 'piped_adminforge'
         ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.ducks.party']
         : ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
+  const directQueries = [
+    'Top Hits Music',
+    'Trending Music Hits',
+    'Global Top Songs',
+    'Popular Music Hits',
+  ];
+  const directQuery = directQueries[Math.floor(Math.random() * directQueries.length)];
 
   for (const mirror of mirrors) {
     try {
       const musicSearchResp = await fetch(
-        `${mirror}/search?q=${encodeURIComponent('Top Hits Music')}&filter=music_songs`,
+        `${mirror}/search?q=${encodeURIComponent(directQuery)}&filter=music_songs`,
         {
+          cache: 'no-store',
           headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(4500),
         }
@@ -223,6 +234,10 @@ export async function getHomeFeed(
       }
 
       if (tracks.length > 0) {
+        for (let i = tracks.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1));
+          [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
+        }
         return {
           tracks: tracks.slice(0, 48),
           playlists: [],
@@ -1339,3 +1354,50 @@ export async function getSuggestedQueueForTrack(
 
   return [];
 }
+
+/**
+ * Builds personalized Top Track suggestions from seed tracks derived from the user's listening history.
+ */
+export async function getPersonalizedTopTracks(
+  seeds: Track[],
+  preset: string = 'auto',
+  customProxyUrl?: string,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  if (seeds.length === 0) return [];
+  const chosenSeeds = seeds.slice(0, 3);
+  const outcomes = await Promise.allSettled(
+    chosenSeeds.map((seed) =>
+      getSuggestedQueueForTrack(seed, preset, customProxyUrl, signal)
+    )
+  );
+  if (signal?.aborted) return [];
+
+  const buckets: Track[][] = outcomes.map((res) =>
+    res.status === 'fulfilled'
+      ? res.value.filter(
+          (t) =>
+            Boolean(t?.id && t.title) &&
+            (t.durationSeconds > 0 || t.durationLabel !== '0:00')
+        )
+      : []
+  );
+
+  const seedIds = new Set(chosenSeeds.map((s) => s.id));
+  const seen = new Set<string>();
+  const combined: Track[] = [];
+  const maxLen = Math.max(0, ...buckets.map((b) => b.length));
+
+  for (let i = 0; i < maxLen; i++) {
+    for (const bucket of buckets) {
+      const candidate = bucket[i];
+      if (!candidate || seen.has(candidate.id) || seedIds.has(candidate.id)) continue;
+      seen.add(candidate.id);
+      combined.push(candidate);
+      if (combined.length >= 36) return combined;
+    }
+  }
+
+  return combined;
+}
+

@@ -1107,6 +1107,160 @@ export async function fetchArtistDetailsNative(
   }
 }
 
+export interface TrackAssetCacheFlags {
+  hasAudio: boolean;
+  hasArtwork: boolean;
+  hasLyrics: boolean;
+}
+
+function getTrackArtworkCandidates(track: Track): {
+  primaryUrl: string;
+  keys: string[];
+  primaryKey: string | null;
+} {
+  const primaryUrl = upgradeThumbnailUrl(track.thumbnail, track.id) || track.thumbnail || '';
+  const rawKeys = [
+    deriveArtworkCacheKey(track.thumbnail),
+    deriveArtworkCacheKey(primaryUrl),
+    /^[a-zA-Z0-9_-]{11}$/.test(track.id) ? `yt_${track.id}` : null,
+  ];
+  const keys: string[] = [];
+  for (const raw of rawKeys) {
+    if (!raw) continue;
+    const clean = sanitizeKeyFragment(raw);
+    if (clean && !keys.includes(clean)) {
+      keys.push(clean);
+    }
+  }
+  return {
+    primaryUrl,
+    keys,
+    primaryKey: keys[0] || null,
+  };
+}
+
+export async function cacheTrackArtwork(track: Track): Promise<boolean> {
+  const { primaryUrl, keys, primaryKey } = getTrackArtworkCandidates(track);
+  if (!primaryKey) return false;
+
+  for (const key of keys) {
+    if (getArtworkFromMemory(key) || (await readCachedArtworkUrl(key))) {
+      return true;
+    }
+  }
+
+  const urlsToTry: string[] = [];
+  if (
+    primaryUrl &&
+    !primaryUrl.startsWith('data:') &&
+    !primaryUrl.startsWith('blob:') &&
+    !primaryUrl.startsWith('/src/')
+  ) {
+    urlsToTry.push(primaryUrl);
+  }
+  if (/^[a-zA-Z0-9_-]{11}$/.test(track.id)) {
+    for (const ytUrl of [
+      `https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`,
+      `https://i.ytimg.com/vi/${track.id}/mqdefault.jpg`,
+    ]) {
+      if (!urlsToTry.includes(ytUrl)) {
+        urlsToTry.push(ytUrl);
+      }
+    }
+  }
+
+  for (const url of urlsToTry) {
+    const cached = await cacheArtworkUrl(primaryKey, url);
+    if (cached) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function getCachedAssetsForTracks(
+  tracks: Track[]
+): Promise<Map<string, TrackAssetCacheFlags>> {
+  const result = new Map<string, TrackAssetCacheFlags>();
+  if (tracks.length === 0) return result;
+
+  if (!isTauriRuntime()) {
+    const db = await openVaultDb();
+    try {
+      const entries = await idbGetAllEntries(db, STORE_VAULT);
+      const audioIds = new Set<string>();
+      const artKeys = new Set<string>();
+      const lyricsIds = new Set<string>();
+
+      for (const entry of entries) {
+        if (entry.key.startsWith('track_')) {
+          const rec = entry.value as EncryptedRecord | undefined;
+          if (rec?.ciphertext) {
+            audioIds.add(entry.key.slice('track_'.length));
+          }
+        } else if (entry.key.startsWith('art_')) {
+          const rec = entry.value as { dataUrl?: string } | undefined;
+          if (rec?.dataUrl) {
+            artKeys.add(entry.key.slice('art_'.length));
+          }
+        } else if (entry.key.startsWith('state_lyrics_v4_')) {
+          const rec = entry.value as EncryptedRecord | undefined;
+          if (rec?.ciphertext) {
+            for (const prov of ALL_LYRICS_PROVIDERS) {
+              const prefix = `state_lyrics_v4_${prov}_`;
+              if (entry.key.startsWith(prefix)) {
+                lyricsIds.add(entry.key.slice(prefix.length));
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      for (const track of tracks) {
+        const { keys } = getTrackArtworkCandidates(track);
+        const hasArtwork = keys.some(
+          (k) => artKeys.has(k) || Boolean(artworkDataUrlMemory.get(k))
+        );
+        result.set(track.id, {
+          hasAudio: audioIds.has(track.id),
+          hasArtwork,
+          hasLyrics: lyricsIds.has(track.id),
+        });
+      }
+      return result;
+    } finally {
+      db.close();
+    }
+  }
+
+  const audioMap = await listCachedAudioTracks();
+  const batchSize = 10;
+  for (let i = 0; i < tracks.length; i += batchSize) {
+    const slice = tracks.slice(i, i + batchSize);
+    await Promise.all(
+      slice.map(async (track) => {
+        const hasAudio = audioMap.has(track.id);
+        const { keys } = getTrackArtworkCandidates(track);
+        let hasArtwork = keys.some((k) => Boolean(getArtworkFromMemory(k)));
+        if (!hasArtwork) {
+          for (const key of keys) {
+            if (await readCachedArtworkUrl(key)) {
+              hasArtwork = true;
+              break;
+            }
+          }
+        }
+        const hasLyrics = Boolean(await loadCachedTrackLyrics(track.id, 'lrclib'));
+        result.set(track.id, { hasAudio, hasArtwork, hasLyrics });
+      })
+    );
+  }
+
+  return result;
+}
+
+
 
 
 

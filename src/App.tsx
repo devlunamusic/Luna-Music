@@ -50,10 +50,11 @@ import {
   syncLocalUserDataToCloud,
 } from './lib/userDataService';
 import {
-  cacheArtworkUrl,
-  deriveArtworkCacheKey,
+  cacheTrackArtwork,
   downloadAndCacheTrackAudio,
+  getCachedAssetsForTracks,
   getVaultStats,
+  isTauriRuntime,
   listCachedAudioTracks,
   loadCachedTrackLyrics,
   loadEncryptedState,
@@ -63,9 +64,9 @@ import {
   saveCachedTrackLyrics,
   saveEncryptedState,
   saveTrackMetadataToCache,
-  storeEncryptedAudio,
   verifyVaultRoundtrip,
   type CachedAudioEntryInfo,
+  type TrackAssetCacheFlags,
 } from './lib/vaultBridge';
 import {
   closeAppWindow,
@@ -79,32 +80,34 @@ import {
   type AppUpdateInfo,
   type UpdateDownloadProgress,
 } from './lib/updater';
-import { isTauriRuntime } from './lib/vaultBridge';
 
 import {
   getApiStatus,
   getArtistDetails,
   getArtistImage,
   getHomeFeed,
+  getPersonalizedTopTracks,
   getPlaylistDetails,
   getSuggestedQueueForTrack,
   parseYouTubePlaylistId,
   prefetchLyricsForTrack,
 } from './lib/apiClient';
 import { stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
-import type {
-  ApiStatus,
-  AppSettings,
-  ArtistDetails,
-  LikedTrackEntry,
-  PageId,
-  PlaylistRow,
-  PlaylistSummary,
-  StreamHistoryStat,
-  SubscribedArtist,
-  Track,
-  UserPlaylist,
-  VaultStats,
+import {
+  isTrackAudioCached,
+  isTrackFullyDownloaded,
+  type ApiStatus,
+  type AppSettings,
+  type ArtistDetails,
+  type LikedTrackEntry,
+  type PageId,
+  type PlaylistRow,
+  type PlaylistSummary,
+  type StreamHistoryStat,
+  type SubscribedArtist,
+  type Track,
+  type UserPlaylist,
+  type VaultStats,
 } from './types/music';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -141,8 +144,7 @@ function getVaultScope(uid?: string | null): string {
   return cleaned || 'guest';
 }
 
-const HOME_FEED_CACHE_KEY = 'luna_home_feed_cache_v1';
-const HOME_FEED_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const PREV_TOP_TRACK_IDS_KEY = 'luna_prev_top_track_ids_v1';
 const LAST_ACTIVE_SCOPE_KEY = 'luna_last_active_scope';
 
 interface LastPlaybackSnapshot {
@@ -199,60 +201,118 @@ function writeLastPlaybackSnapshot(scope: string, track: Track, positionSeconds:
   }
 }
 
-interface CachedHomeFeed {
-  tracks: Track[];
-  playlistRows: PlaylistRow[];
-  playlists: PlaylistSummary[];
-  savedAt: number;
-}
-
-function readCachedHomeFeed(): CachedHomeFeed | null {
+function rotateFreshTopTracks(tracks: Track[]): Track[] {
+  if (tracks.length <= 1) return tracks;
+  let prevIds = new Set<string>();
   try {
-    const raw = localStorage.getItem(HOME_FEED_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<CachedHomeFeed>;
-    if (!parsed || typeof parsed.savedAt !== 'number') return null;
-    if (Date.now() - parsed.savedAt > HOME_FEED_CACHE_TTL_MS) return null;
-    const tracks = Array.isArray(parsed.tracks)
-      ? parsed.tracks.filter(
-          (t): t is Track =>
-            Boolean(t && typeof t.id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(t.id) && t.title)
-        )
-      : [];
-    const playlistRows = Array.isArray(parsed.playlistRows) ? parsed.playlistRows : [];
-    const playlists = Array.isArray(parsed.playlists) ? parsed.playlists : [];
-    // Never treat a tracks-only partial snapshot without playlist collections as a complete home cache
-    if (tracks.length === 0 || (playlistRows.length === 0 && playlists.length === 0)) return null;
-    return { tracks, playlistRows, playlists, savedAt: parsed.savedAt };
-  } catch {
-    return null;
-  }
-}
-
-function writeCachedHomeFeed(data: Omit<CachedHomeFeed, 'savedAt'>): void {
-  try {
-    if (
-      data.tracks.length === 0 ||
-      (data.playlistRows.length === 0 && data.playlists.length === 0)
-    ) {
-      return;
+    const raw = localStorage.getItem(PREV_TOP_TRACK_IDS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        prevIds = new Set(parsed.filter((id): id is string => typeof id === 'string'));
+      }
     }
+  } catch {
+    // ignore
+  }
+
+  const shuffled = [...tracks];
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  const freshFirst = shuffled.filter((t) => !prevIds.has(t.id));
+  const repeatedAfter = shuffled.filter((t) => prevIds.has(t.id));
+  const ordered = [...freshFirst, ...repeatedAfter];
+
+  try {
     localStorage.setItem(
-      HOME_FEED_CACHE_KEY,
-      JSON.stringify({
-        tracks: data.tracks.slice(0, 48),
-        playlistRows: data.playlistRows.slice(0, 4),
-        playlists: data.playlists.slice(0, 96),
-        savedAt: Date.now(),
-      })
+      PREV_TOP_TRACK_IDS_KEY,
+      JSON.stringify(ordered.slice(0, 15).map((t) => t.id))
     );
   } catch {
     // ignore storage quota errors
   }
+
+  return ordered;
+}
+
+function pickHistorySeedTracks(
+  recent: Track[],
+  stats: StreamHistoryStat[],
+  liked: LikedTrackEntry[]
+): Track[] {
+  const now = Date.now();
+  const likedSet = new Set(liked.map((e) => e.track.id));
+  const statsById = new Map<string, StreamHistoryStat>();
+  for (const s of stats) {
+    if (s.track?.id) statsById.set(s.track.id, s);
+  }
+
+  const scoredMap = new Map<string, { track: Track; score: number }>();
+  const upsert = (track: Track, bonus: number) => {
+    if (!track?.id || !track.title) return;
+    const prev = scoredMap.get(track.id);
+    if (prev) {
+      prev.score += bonus;
+      return;
+    }
+    const st = statsById.get(track.id);
+    let baseScore = bonus;
+    if (st) {
+      baseScore += Math.min(st.playCount || 1, 20) * 2;
+      const ageMs = Math.max(0, now - (st.playedAt || 0));
+      if (ageMs < 24 * 60 * 60 * 1000) baseScore += 20;
+      else if (ageMs < 7 * 24 * 60 * 60 * 1000) baseScore += 10;
+    }
+    if (likedSet.has(track.id)) baseScore += 8;
+    // Slight jitter rotates seeds across app opens while honoring recent/frequent listening behavior
+    baseScore += Math.random() * 14;
+    scoredMap.set(track.id, { track, score: baseScore });
+  };
+
+  recent.slice(0, 25).forEach((t, idx) => {
+    const recencyWeight = idx < 15 ? (15 - idx) * 3 : 2;
+    upsert(t, recencyWeight);
+  });
+
+  stats
+    .slice()
+    .sort((a, b) => (b.playCount || 0) - (a.playCount || 0))
+    .slice(0, 20)
+    .forEach((s) => upsert(s.track, 6));
+
+  if (scoredMap.size === 0) {
+    liked.slice(0, 10).forEach((e) => upsert(e.track, 5));
+  }
+
+  const ranked = Array.from(scoredMap.values()).sort((a, b) => b.score - a.score);
+  const picked: Track[] = [];
+  const seenArtists = new Set<string>();
+
+  for (const entry of ranked) {
+    const artistKey = stripTopicSuffix(entry.track.artist).toLowerCase().trim();
+    if (artistKey && seenArtists.has(artistKey)) continue;
+    if (artistKey) seenArtists.add(artistKey);
+    picked.push(entry.track);
+    if (picked.length >= 3) break;
+  }
+
+  if (picked.length < 3) {
+    for (const entry of ranked) {
+      if (picked.some((p) => p.id === entry.track.id)) continue;
+      picked.push(entry.track);
+      if (picked.length >= 3) break;
+    }
+  }
+
+  return picked;
 }
 
 function buildCachedTrackEntries(
-  cachedMap: Map<string, CachedAudioEntryInfo>
+  cachedMap: Map<string, CachedAudioEntryInfo>,
+  assetMap?: Map<string, TrackAssetCacheFlags>
 ): LikedTrackEntry[] {
   const entries: LikedTrackEntry[] = [];
   for (const [trackId, info] of cachedMap.entries()) {
@@ -271,12 +331,16 @@ function buildCachedTrackEntries(
           thumbnail: upgradeThumbnailUrl('', trackId),
           source: 'ytmusic',
         };
+    const assets = assetMap?.get(trackId);
     entries.push({
       track,
       likedAt: info.cachedAt || 0,
       cacheStatus: 'audio_encrypted',
       encryptedBytes: info.encryptedBytes,
       mimeType: info.mimeType || 'audio/mp4',
+      hasAudio: true,
+      hasArtwork: Boolean(assets?.hasArtwork),
+      hasLyrics: Boolean(assets?.hasLyrics),
     });
   }
   entries.sort((a, b) => b.likedAt - a.likedAt);
@@ -302,27 +366,18 @@ export default function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
   const [vaultReady, setVaultReady] = useState(false);
 
-  const initialHomeCache = useMemo(() => readCachedHomeFeed(), []);
-  const [homeTracks, setHomeTracks] = useState<Track[]>(() => initialHomeCache?.tracks || []);
-  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>(
-    () => initialHomeCache?.playlistRows || []
-  );
-  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>(
-    () => initialHomeCache?.playlists || []
-  );
-  const [homeLoading, setHomeLoading] = useState(() => !initialHomeCache);
+  const [homeTracks, setHomeTracks] = useState<Track[]>([]);
+  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>([]);
+  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>([]);
+  const [homeLoading, setHomeLoading] = useState(true);
   const [homeLoadingMore, setHomeLoadingMore] = useState(false);
   const [homeHasMore, setHomeHasMore] = useState(true);
   const [homeError, setHomeError] = useState<string | null>(null);
-  const hasHomeContentRef = useRef(
-    Boolean(
-      initialHomeCache &&
-        initialHomeCache.tracks.length > 0 &&
-        (initialHomeCache.playlistRows.length > 0 || initialHomeCache.playlists.length > 0)
-    )
-  );
+  const hasHomeContentRef = useRef(false);
   hasHomeContentRef.current =
     homeTracks.length > 0 && (homePlaylistRows.length > 0 || homePlaylists.length > 0);
   const [profileStatsLoading, setProfileStatsLoading] = useState(false);
@@ -330,6 +385,8 @@ export default function App() {
   const lastArtistsRefreshAtRef = useRef(0);
 
   const [likedEntries, setLikedEntries] = useState<LikedTrackEntry[]>([]);
+  const likedEntriesRef = useRef<LikedTrackEntry[]>([]);
+  likedEntriesRef.current = likedEntries;
   const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>([]);
   const [subscribedArtists, setSubscribedArtists] = useState<SubscribedArtist[]>([]);
   const subscribedArtistMap = useMemo(() => {
@@ -369,8 +426,16 @@ export default function App() {
     }
     return [];
   });
+  const recentTracksRef = useRef<Track[]>(recentTracks);
+  recentTracksRef.current = recentTracks;
   const [streamStats, setStreamStats] = useState<StreamHistoryStat[]>([]);
+  const streamStatsRef = useRef<StreamHistoryStat[]>(streamStats);
+  streamStatsRef.current = streamStats;
   const [recentSearches, setRecentSearches] = useState<Track[]>([]);
+  const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
+  const personalizedSignatureRef = useRef<string | null>(null);
+  const homeTracksRef = useRef<Track[]>(homeTracks);
+  homeTracksRef.current = homeTracks;
   const forYouTracks = useMemo(() => recentTracks.slice(0, 10), [recentTracks]);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [remotePlaylist, setRemotePlaylist] = useState<{
@@ -498,29 +563,71 @@ export default function App() {
 
   const refreshVaultStats = useCallback(async () => {
     try {
-      const stats = await getVaultStats();
+      const [stats, cachedMap] = await Promise.all([
+        getVaultStats(),
+        listCachedAudioTracks(),
+      ]);
       setVaultStats(stats);
-      const cachedMap = await listCachedAudioTracks();
       if (!currentUserRef.current) {
-        setLikedEntries(buildCachedTrackEntries(cachedMap));
+        const guestTracks: Track[] = [];
+        for (const [trackId, info] of cachedMap.entries()) {
+          guestTracks.push(
+            info.track
+              ? { ...info.track, id: info.track.id || trackId }
+              : {
+                  id: trackId,
+                  title: trackId,
+                  artist: 'Downloaded Offline Track',
+                  durationSeconds: 0,
+                  durationLabel: '--:--',
+                  thumbnail: upgradeThumbnailUrl('', trackId),
+                  source: 'ytmusic',
+                }
+          );
+        }
+        const assetMap = await getCachedAssetsForTracks(guestTracks);
+        setLikedEntries(buildCachedTrackEntries(cachedMap, assetMap));
         return;
       }
+      const assetMap = await getCachedAssetsForTracks(
+        likedEntriesRef.current.map((e) => e.track)
+      );
       setLikedEntries((prev) =>
         prev.map((entry) => {
           const cached = cachedMap.get(entry.track.id);
-          if (cached) {
-            if (!cached.track) {
-              void saveTrackMetadataToCache(entry.track).catch(() => {});
-            }
+          const assets = assetMap.get(entry.track.id);
+          const hasAudio = Boolean(cached || assets?.hasAudio);
+          const hasArtwork = Boolean(assets?.hasArtwork ?? entry.hasArtwork);
+          const hasLyrics = Boolean(assets?.hasLyrics ?? entry.hasLyrics);
+          if (cached && !cached.track) {
+            void saveTrackMetadataToCache(entry.track).catch(() => {});
+          }
+          if (hasAudio) {
             return {
               ...entry,
-              cacheStatus: 'audio_encrypted' as const,
-              encryptedBytes: cached.encryptedBytes,
-              mimeType: cached.mimeType,
-              cacheNote: undefined,
+              cacheStatus: entry.cachingAudio
+                ? ('encrypting' as const)
+                : ('audio_encrypted' as const),
+              encryptedBytes: cached?.encryptedBytes ?? entry.encryptedBytes,
+              mimeType: cached?.mimeType ?? entry.mimeType,
+              hasAudio: true,
+              hasArtwork,
+              hasLyrics,
+              cacheNote: hasArtwork && hasLyrics ? undefined : entry.cacheNote,
             };
           }
-          return entry;
+          return {
+            ...entry,
+            cacheStatus: entry.cachingAudio
+              ? ('encrypting' as const)
+              : entry.cacheStatus === 'audio_encrypted'
+                ? ('metadata_encrypted' as const)
+                : entry.cacheStatus,
+            encryptedBytes: 0,
+            hasAudio: false,
+            hasArtwork,
+            hasLyrics,
+          };
         })
       );
     } catch {
@@ -638,9 +745,45 @@ export default function App() {
         const cachedMap = await listCachedAudioTracks();
         if (!active) return;
 
-        const reconcileLiked = (list: LikedTrackEntry[]): LikedTrackEntry[] =>
+        const tracksToInspect: Track[] = [];
+        const seenInspectIds = new Set<string>();
+        if (Array.isArray(savedLiked)) {
+          for (const e of savedLiked) {
+            if (e?.track?.id && !seenInspectIds.has(e.track.id)) {
+              seenInspectIds.add(e.track.id);
+              tracksToInspect.push(e.track);
+            }
+          }
+        }
+        for (const [tid, info] of cachedMap.entries()) {
+          if (!seenInspectIds.has(tid)) {
+            seenInspectIds.add(tid);
+            tracksToInspect.push(
+              info.track || {
+                id: tid,
+                title: tid,
+                artist: 'Downloaded Offline Track',
+                durationSeconds: 0,
+                durationLabel: '--:--',
+                thumbnail: upgradeThumbnailUrl('', tid),
+                source: 'ytmusic',
+              }
+            );
+          }
+        }
+        const localAssetMap = await getCachedAssetsForTracks(tracksToInspect);
+        if (!active) return;
+
+        const reconcileLiked = (
+          list: LikedTrackEntry[],
+          resolvedAssets: Map<string, TrackAssetCacheFlags>
+        ): LikedTrackEntry[] =>
           list.map((entry) => {
             const cached = cachedMap.get(entry.track.id);
+            const assets = resolvedAssets.get(entry.track.id);
+            const hasAudio = Boolean(cached || assets?.hasAudio);
+            const hasArtwork = Boolean(assets?.hasArtwork);
+            const hasLyrics = Boolean(assets?.hasLyrics);
             if (cached) {
               if (!cached.track) {
                 void saveTrackMetadataToCache(entry.track).catch(() => {});
@@ -650,22 +793,34 @@ export default function App() {
                 cacheStatus: 'audio_encrypted' as const,
                 encryptedBytes: cached.encryptedBytes,
                 mimeType: cached.mimeType,
-                cacheNote: undefined,
+                hasAudio: true,
+                hasArtwork,
+                hasLyrics,
+                cachingAudio: false,
+                cachingArtwork: false,
+                cachingLyrics: false,
+                cacheNote: hasArtwork && hasLyrics ? undefined : entry.cacheNote,
               };
             }
-            if (entry.cacheStatus === 'encrypting' || entry.cacheStatus === 'audio_encrypted') {
-              return {
-                ...entry,
-                cacheStatus: 'metadata_encrypted' as const,
-                encryptedBytes: 0,
-              };
-            }
-            return entry;
+            return {
+              ...entry,
+              cacheStatus:
+                entry.cacheStatus === 'encrypting' || entry.cacheStatus === 'audio_encrypted'
+                  ? ('metadata_encrypted' as const)
+                  : entry.cacheStatus,
+              encryptedBytes: 0,
+              hasAudio: false,
+              hasArtwork,
+              hasLyrics,
+              cachingAudio: false,
+              cachingArtwork: false,
+              cachingLyrics: false,
+            };
           });
 
         const localLiked = currentUser
-          ? reconcileLiked(Array.isArray(savedLiked) ? savedLiked : [])
-          : buildCachedTrackEntries(cachedMap);
+          ? reconcileLiked(Array.isArray(savedLiked) ? savedLiked : [], localAssetMap)
+          : buildCachedTrackEntries(cachedMap, localAssetMap);
         const localPlaylists =
           currentUser && Array.isArray(savedPlaylists)
             ? savedPlaylists.filter((pl) => !(pl.id === 'luna-late-night' && pl.tracks.length === 0))
@@ -687,6 +842,10 @@ export default function App() {
         setRecentTracks(localRecent);
         setStreamStats(localStats);
         setRecentSearches(localSearches);
+        likedEntriesRef.current = localLiked;
+        recentTracksRef.current = localRecent;
+        streamStatsRef.current = localStats;
+        setLocalHistoryReadyScope(storageScope);
 
         // Restore last listened track immediately from local IndexedDB before waiting on Firestore network sync
         if (!userInteractedPlaybackRef.current) {
@@ -762,13 +921,62 @@ export default function App() {
               // ignore storage errors
             }
 
-            const enrichedLiked = reconcileLiked(cloud.likedEntries);
+            const cloudAssetMap = await getCachedAssetsForTracks(
+              cloud.likedEntries.map((e) => e.track)
+            );
+            if (!active) return;
+            const enrichedLiked = reconcileLiked(cloud.likedEntries, cloudAssetMap);
             setLikedEntries(enrichedLiked);
             setUserPlaylists(cloud.playlists);
             setSubscribedArtists(cloud.subscribedArtists || []);
             setRecentTracks(cloud.streamHistory);
             setStreamStats(cloud.streamStats);
             setRecentSearches(cloud.recentSearches);
+            likedEntriesRef.current = enrichedLiked;
+            recentTracksRef.current = cloud.streamHistory;
+            streamStatsRef.current = cloud.streamStats;
+
+            const cloudHasHistory =
+              cloud.streamHistory.length > 0 ||
+              cloud.streamStats.length > 0 ||
+              enrichedLiked.length > 0;
+            const cloudTopChanged =
+              (Boolean(cloud.streamHistory[0]?.id) &&
+                cloud.streamHistory[0]?.id !== localRecent[0]?.id) ||
+              (Boolean(cloud.streamStats[0]?.track.id) &&
+                cloud.streamStats[0]?.track.id !== localStats[0]?.track.id);
+            if (
+              !effectiveOffline &&
+              cloudHasHistory &&
+              (!personalizedSignatureRef.current || cloudTopChanged)
+            ) {
+              const cloudSeeds = pickHistorySeedTracks(
+                cloud.streamHistory,
+                cloud.streamStats,
+                enrichedLiked
+              );
+              if (cloudSeeds.length > 0) {
+                void getPersonalizedTopTracks(
+                  cloudSeeds,
+                  settingsRef.current.instancePreset,
+                  settingsRef.current.proxyServerUrl
+                )
+                  .then((suggested) => {
+                    if (!active || suggested.length === 0) return;
+                    personalizedSignatureRef.current = cloudSeeds.map((s) => s.id).join(',');
+                    const seenIds = new Set(suggested.map((t) => t.id));
+                    const merged =
+                      suggested.length >= 15
+                        ? suggested
+                        : [
+                            ...suggested,
+                            ...homeTracksRef.current.filter((t) => !seenIds.has(t.id)),
+                          ];
+                    setHomeTracks(rotateFreshTopTracks(merged));
+                  })
+                  .catch(() => {});
+              }
+            }
 
             if (cloud.streamHistory.length > 0 && !userInteractedPlaybackRef.current) {
               const cloudTop = cloud.streamHistory[0];
@@ -966,7 +1174,29 @@ export default function App() {
       .catch(() => {});
 
     try {
-      let data = await getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, forceSpinner);
+      const historySeeds = currentUserRef.current
+        ? pickHistorySeedTracks(
+            recentTracksRef.current,
+            streamStatsRef.current,
+            likedEntriesRef.current
+          )
+        : [];
+      const [homeOutcome, personalizedOutcome] = await Promise.allSettled([
+        getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, forceSpinner),
+        historySeeds.length > 0
+          ? getPersonalizedTopTracks(
+              historySeeds,
+              settings.instancePreset,
+              settings.proxyServerUrl
+            )
+          : Promise.resolve([] as Track[]),
+      ]);
+
+      let data =
+        homeOutcome.status === 'fulfilled'
+          ? homeOutcome.value
+          : { tracks: [], playlists: [], playlistRows: [], hasMore: false, source: 'unavailable' };
+
       // If initial attempt returned only tracks without playlist collections, retry once with refresh
       if (
         (data.tracks || []).length > 0 &&
@@ -983,27 +1213,35 @@ export default function App() {
         }
       }
 
-      const nextTracks = data.tracks || [];
+      const nextChartTracks = data.tracks || [];
+      const personalizedTracks =
+        personalizedOutcome.status === 'fulfilled' ? personalizedOutcome.value : [];
       const nextRows = data.playlistRows || [];
       const nextPlaylists = data.playlists || [];
       const hasCollections = nextRows.length > 0 || nextPlaylists.length > 0;
-      const hasLiveContent = nextTracks.length > 0 || hasCollections;
+      const hasLiveContent =
+        personalizedTracks.length > 0 || nextChartTracks.length > 0 || hasCollections;
 
       if (hasLiveContent) {
-        if (nextTracks.length > 0) {
-          setHomeTracks(nextTracks);
+        if (personalizedTracks.length > 0) {
+          personalizedSignatureRef.current = historySeeds.map((s) => s.id).join(',');
+          const seenIds = new Set(personalizedTracks.map((t) => t.id));
+          const mergedTracks =
+            personalizedTracks.length >= 15
+              ? personalizedTracks
+              : [
+                  ...personalizedTracks,
+                  ...nextChartTracks.filter((t) => !seenIds.has(t.id)),
+                ];
+          setHomeTracks(rotateFreshTopTracks(mergedTracks));
+        } else if (nextChartTracks.length > 0) {
+          personalizedSignatureRef.current = null;
+          setHomeTracks(rotateFreshTopTracks(nextChartTracks));
         }
         if (hasCollections) {
           setHomePlaylistRows(nextRows);
           setHomePlaylists(nextPlaylists);
           setHomeHasMore(Boolean(data.hasMore));
-          if (nextTracks.length > 0) {
-            writeCachedHomeFeed({
-              tracks: nextTracks,
-              playlistRows: nextRows,
-              playlists: nextPlaylists,
-            });
-          }
         }
       } else if (!hasHomeContentRef.current) {
         setHomeTracks([]);
@@ -1063,12 +1301,13 @@ export default function App() {
   }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset, settings.proxyServerUrl]);
 
   useEffect(() => {
-    if (!effectiveOffline) {
-      void fetchHomeFeed(false);
-    } else {
+    if (effectiveOffline) {
       setHomeLoading(false);
+      return;
     }
-  }, [effectiveOffline, fetchHomeFeed]);
+    if (localHistoryReadyScope !== storageScope) return;
+    void fetchHomeFeed(true);
+  }, [effectiveOffline, fetchHomeFeed, localHistoryReadyScope, storageScope]);
 
   useEffect(() => {
     if (!profileOpen || !cloudUid || effectiveOffline) return;
@@ -1146,12 +1385,33 @@ export default function App() {
     return map;
   }, [currentUser, likedEntries]);
 
-  const activeCachingIdsRef = useRef<Set<string>>(new Set());
+  const activeAudioIdsRef = useRef<Set<string>>(new Set());
+  const activeArtworkIdsRef = useRef<Set<string>>(new Set());
+  const activeLyricsIdsRef = useRef<Set<string>>(new Set());
   const autoAttemptedIdsRef = useRef<Set<string>>(new Set());
+  const [bulkDownloading, setBulkDownloading] = useState(false);
+  const [downloadsPaused, setDownloadsPaused] = useState(false);
+  const downloadsPausedRef = useRef(false);
+  downloadsPausedRef.current = downloadsPaused;
+  const bulkDownloadRunIdRef = useRef(0);
 
-  const cacheTrackAudioToVault = useCallback(
-    async (track: Track) => {
-      if (activeCachingIdsRef.current.has(track.id)) return;
+  const isAnyLikedCaching = useMemo(
+    () =>
+      likedEntries.some(
+        (e) =>
+          !isTrackFullyDownloaded(e) &&
+          (e.cacheStatus === 'encrypting' ||
+            e.cachingAudio ||
+            e.cachingArtwork ||
+            e.cachingLyrics)
+      ),
+    [likedEntries]
+  );
+  const isOfflineDownloadActive = (bulkDownloading || isAnyLikedCaching) && !downloadsPaused;
+
+  const cacheAudioOnlyToVault = useCallback(
+    async (track: Track): Promise<boolean> => {
+      if (activeAudioIdsRef.current.has(track.id)) return false;
       if (settings.downloadLimitGb) {
         const limitBytes = settings.downloadLimitGb * 1024 * 1024 * 1024;
         const usedAudioBytes = vaultStatsRef.current?.audio_bytes ?? 0;
@@ -1159,51 +1419,23 @@ export default function App() {
           setNotice(
             `Download limit (${settings.downloadLimitGb} GB) reached. Adjust Space for downloads in Settings.`
           );
-          return;
+          return false;
         }
       }
-      activeCachingIdsRef.current.add(track.id);
+      activeAudioIdsRef.current.add(track.id);
 
       setLikedEntries((prev) =>
         prev.map((e) =>
-          e.track.id === track.id ? { ...e, cacheStatus: 'encrypting', cacheNote: undefined } : e
+          e.track.id === track.id
+            ? { ...e, cacheStatus: 'encrypting', cachingAudio: true, cacheNote: undefined }
+            : e
         )
       );
 
-      // Save track metadata JSON, artwork, artist avatar, and lyrics in parallel with audio download
       void saveTrackMetadataToCache(track).catch(() => {});
 
-      const artUrl = upgradeThumbnailUrl(track.thumbnail) || track.thumbnail;
-      const artKey = deriveArtworkCacheKey(artUrl);
-      if (artUrl && artKey) {
-        void cacheArtworkUrl(artKey, artUrl).catch(() => {});
-      }
-
-      const cleanArtist = track.artist
-        .split(/[,&]/)[0]
-        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-        .trim();
-      if (cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
-        void getArtistImage(cleanArtist, settings.proxyServerUrl)
-          .then((res) => {
-            if (res.url) {
-              return saveCachedArtistImageUrl(cleanArtist, res.url);
-            }
-          })
-          .catch(() => {});
-      }
-
-      void loadCachedTrackLyrics(track.id, 'lrclib')
-        .then(async (existing) => {
-          if (existing) return;
-          const fetched = await prefetchLyricsForTrack(track, settings.proxyServerUrl);
-          if (fetched) {
-            await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
-          }
-        })
-        .catch(() => {});
-
       let success = false;
+      let errorMsg: string | undefined;
       try {
         const res = await downloadAndCacheTrackAudio(
           track.id,
@@ -1219,18 +1451,24 @@ export default function App() {
                 ? {
                     ...e,
                     cacheStatus: 'audio_encrypted',
+                    hasAudio: true,
+                    cachingAudio: false,
                     encryptedBytes: res.encryptedBytes!,
                     mimeType,
-                    cacheNote: undefined,
+                    cacheNote: e.hasArtwork && e.hasLyrics ? undefined : e.cacheNote,
                   }
                 : e
             )
           );
           void refreshVaultStats();
           success = true;
+        } else {
+          errorMsg = res.error;
         }
       } catch {
         // fallback handled below
+      } finally {
+        activeAudioIdsRef.current.delete(track.id);
       }
 
       if (!success) {
@@ -1240,21 +1478,157 @@ export default function App() {
               ? {
                   ...e,
                   cacheStatus: 'metadata_encrypted',
-                  cacheNote: 'Audio download restricted by YouTube bot protection; attach audio file or play online',
+                  hasAudio: false,
+                  cachingAudio: false,
+                  cacheNote:
+                    errorMsg ||
+                    'Audio download restricted or unavailable; try downloading audio again.',
                 }
               : e
           )
         );
       }
-      activeCachingIdsRef.current.delete(track.id);
+      return success;
     },
     [
       refreshVaultStats,
       settings.audioQuality,
       settings.downloadLimitGb,
+      settings.downloadQuality,
       settings.instancePreset,
       settings.proxyServerUrl,
     ]
+  );
+
+  const cacheArtworkOnlyToVault = useCallback(
+    async (track: Track): Promise<boolean> => {
+      if (activeArtworkIdsRef.current.has(track.id)) return false;
+      activeArtworkIdsRef.current.add(track.id);
+      setLikedEntries((prev) =>
+        prev.map((e) =>
+          e.track.id === track.id ? { ...e, cachingArtwork: true } : e
+        )
+      );
+
+      void saveTrackMetadataToCache(track).catch(() => {});
+
+      const cleanArtist = track.artist
+        .split(/[,&]/)[0]
+        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+        .trim();
+      if (cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
+        void getArtistImage(cleanArtist, settings.proxyServerUrl)
+          .then((res) => {
+            if (res.url) {
+              return saveCachedArtistImageUrl(cleanArtist, res.url);
+            }
+          })
+          .catch(() => {});
+      }
+
+      let success = false;
+      try {
+        success = await cacheTrackArtwork(track);
+      } catch {
+        success = false;
+      } finally {
+        activeArtworkIdsRef.current.delete(track.id);
+      }
+
+      setLikedEntries((prev) =>
+        prev.map((e) => {
+          if (e.track.id !== track.id) return e;
+          const nextArtwork = success || Boolean(e.hasArtwork);
+          return {
+            ...e,
+            cachingArtwork: false,
+            hasArtwork: nextArtwork,
+            cacheNote:
+              isTrackAudioCached(e) && nextArtwork && e.hasLyrics
+                ? undefined
+                : !success
+                  ? e.cacheNote || 'Artwork download failed; click Artwork in the menu to retry.'
+                  : e.cacheNote,
+          };
+        })
+      );
+      if (success) {
+        void refreshVaultStats();
+      }
+      return success;
+    },
+    [refreshVaultStats, settings.proxyServerUrl]
+  );
+
+  const cacheLyricsOnlyToVault = useCallback(
+    async (track: Track): Promise<boolean> => {
+      if (activeLyricsIdsRef.current.has(track.id)) return false;
+      activeLyricsIdsRef.current.add(track.id);
+      setLikedEntries((prev) =>
+        prev.map((e) =>
+          e.track.id === track.id ? { ...e, cachingLyrics: true } : e
+        )
+      );
+
+      let success = false;
+      try {
+        const existing = await loadCachedTrackLyrics(track.id, 'lrclib');
+        if (existing) {
+          success = true;
+        } else {
+          const fetched = await prefetchLyricsForTrack(track, settings.proxyServerUrl);
+          if (fetched) {
+            await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
+            success = true;
+          }
+        }
+      } catch {
+        success = false;
+      } finally {
+        activeLyricsIdsRef.current.delete(track.id);
+      }
+
+      setLikedEntries((prev) =>
+        prev.map((e) => {
+          if (e.track.id !== track.id) return e;
+          const nextLyrics = success || Boolean(e.hasLyrics);
+          return {
+            ...e,
+            cachingLyrics: false,
+            hasLyrics: nextLyrics,
+            cacheNote:
+              isTrackAudioCached(e) && e.hasArtwork && nextLyrics
+                ? undefined
+                : !success
+                  ? e.cacheNote || 'Lyrics could not be found or downloaded.'
+                  : e.cacheNote,
+          };
+        })
+      );
+      if (success) {
+        void refreshVaultStats();
+      }
+      return success;
+    },
+    [refreshVaultStats, settings.proxyServerUrl]
+  );
+
+  const cacheTrackAudioToVault = useCallback(
+    async (track: Track) => {
+      const existing = likedEntriesRef.current.find((e) => e.track.id === track.id);
+      const hasAudio = isTrackAudioCached(existing);
+      const hasArtwork = Boolean(existing?.hasArtwork);
+      const hasLyrics = Boolean(existing?.hasLyrics);
+
+      const tasks: Promise<boolean>[] = [];
+      if (!hasAudio) tasks.push(cacheAudioOnlyToVault(track));
+      if (!hasArtwork) tasks.push(cacheArtworkOnlyToVault(track));
+      if (!hasLyrics) tasks.push(cacheLyricsOnlyToVault(track));
+      if (tasks.length === 0) return;
+
+      await Promise.all(tasks);
+    },
+    [cacheArtworkOnlyToVault, cacheAudioOnlyToVault, cacheLyricsOnlyToVault]
   );
 
   const requireLogin = useCallback(
@@ -1281,12 +1655,18 @@ export default function App() {
       }
 
       const likedAt = Date.now();
+      const autoStart = settings.autoCacheLiked && !effectiveOffline;
       const newEntry: LikedTrackEntry = {
         track,
         likedAt,
-        cacheStatus:
-          settings.autoCacheLiked && !effectiveOffline ? 'encrypting' : 'metadata_encrypted',
+        cacheStatus: autoStart ? 'encrypting' : 'metadata_encrypted',
         encryptedBytes: 0,
+        hasAudio: false,
+        hasArtwork: false,
+        hasLyrics: false,
+        cachingAudio: autoStart,
+        cachingArtwork: autoStart,
+        cachingLyrics: autoStart,
       };
       setLikedEntries((prev) => [newEntry, ...prev]);
 
@@ -1296,7 +1676,7 @@ export default function App() {
         markPendingCloudSync(storageScope);
       }
 
-      if (settings.autoCacheLiked && !effectiveOffline) {
+      if (autoStart) {
         void cacheTrackAudioToVault(track);
       }
     },
@@ -1315,83 +1695,99 @@ export default function App() {
     ]
   );
 
-  const handleAttachOfflineAudio = useCallback(
-    async (track: Track, file: File) => {
-      if (!requireLogin('like and cache offline tracks')) return;
-      if (file.size > 10 * 1024 * 1024) {
-        setNotice('File is too large. Maximum upload size limit is 10 MB.');
-        return;
-      }
-      try {
-        setLikedEntries((prev) =>
-          prev.map((e) =>
-            e.track.id === track.id ? { ...e, cacheStatus: 'encrypting' } : e
-          )
-        );
-        const buf = await file.arrayBuffer();
-        const encryptedBytes = await storeEncryptedAudio(
-          track.id,
-          new Uint8Array(buf),
-          file.type || 'audio/mpeg'
-        );
-        void saveTrackMetadataToCache(track).catch(() => {});
-        setLikedEntries((prev) =>
-          prev.map((e) =>
-            e.track.id === track.id
-              ? {
-                  ...e,
-                  cacheStatus: 'audio_encrypted',
-                  encryptedBytes,
-                  mimeType: file.type || 'audio/mpeg',
-                }
-              : e
-          )
-        );
-        await refreshVaultStats();
-        setNotice(`Encrypted "${track.title}" into AES-256-GCM offline vault.`);
-      } catch {
-        setNotice('Failed encrypting local audio file.');
-      }
-    },
-    [refreshVaultStats, requireLogin]
-  );
-
   const handleSyncUncached = useCallback(() => {
     if (!requireLogin('sync liked songs offline')) return;
-    const uncached = likedEntries.filter((e) => e.cacheStatus !== 'audio_encrypted');
-    if (uncached.length === 0) return;
-    for (const e of uncached) {
+
+    if (isOfflineDownloadActive) {
+      bulkDownloadRunIdRef.current += 1;
+      setBulkDownloading(false);
+      setDownloadsPaused(true);
+      downloadsPausedRef.current = true;
+      return;
+    }
+
+    setDownloadsPaused(false);
+    downloadsPausedRef.current = false;
+
+    const incomplete = likedEntries.filter((e) => !isTrackFullyDownloaded(e));
+    if (incomplete.length === 0) {
+      setBulkDownloading(false);
+      return;
+    }
+    for (const e of incomplete) {
       autoAttemptedIdsRef.current.delete(e.track.id);
     }
+
+    const runId = ++bulkDownloadRunIdRef.current;
+    setBulkDownloading(true);
+
     void (async () => {
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(3, uncached.length) }, async () => {
-        while (cursor < uncached.length) {
-          const entry = uncached[cursor++];
-          if (entry) {
+      try {
+        let cursor = 0;
+        const workers = Array.from({ length: Math.min(3, incomplete.length) }, async () => {
+          while (
+            cursor < incomplete.length &&
+            bulkDownloadRunIdRef.current === runId &&
+            !downloadsPausedRef.current
+          ) {
+            const entry = incomplete[cursor++];
+            if (!entry) continue;
+            const latest = likedEntriesRef.current.find((e) => e.track.id === entry.track.id);
+            if (latest && isTrackFullyDownloaded(latest)) continue;
             await cacheTrackAudioToVault(entry.track);
           }
+        });
+        await Promise.all(workers);
+      } finally {
+        if (bulkDownloadRunIdRef.current === runId) {
+          setBulkDownloading(false);
         }
-      });
-      await Promise.all(workers);
+      }
     })();
-  }, [cacheTrackAudioToVault, likedEntries, requireLogin]);
+  }, [cacheTrackAudioToVault, isOfflineDownloadActive, likedEntries, requireLogin]);
 
   useEffect(() => {
     if (!effectiveOffline) {
       autoAttemptedIdsRef.current.clear();
+    } else {
+      bulkDownloadRunIdRef.current += 1;
+      setBulkDownloading(false);
     }
   }, [effectiveOffline]);
 
   useEffect(() => {
-    if (!currentUser || loadedScope !== storageScope || effectiveOffline || !settings.autoCacheLiked) return;
-    const availableSlots = Math.max(0, 3 - activeCachingIdsRef.current.size);
+    bulkDownloadRunIdRef.current += 1;
+    setBulkDownloading(false);
+    setDownloadsPaused(false);
+  }, [storageScope]);
+
+  useEffect(() => {
+    if (
+      !currentUser ||
+      loadedScope !== storageScope ||
+      effectiveOffline ||
+      !settings.autoCacheLiked ||
+      downloadsPaused
+    ) {
+      return;
+    }
+    const inFlightCount = new Set([
+      ...activeAudioIdsRef.current,
+      ...activeArtworkIdsRef.current,
+      ...activeLyricsIdsRef.current,
+    ]).size;
+    const availableSlots = Math.max(0, 3 - inFlightCount);
     if (availableSlots === 0) return;
     const pending = likedEntries.filter(
       (e) =>
-        e.cacheStatus !== 'audio_encrypted' &&
+        !isTrackFullyDownloaded(e) &&
         e.cacheStatus !== 'encrypting' &&
-        !activeCachingIdsRef.current.has(e.track.id) &&
+        !e.cachingAudio &&
+        !e.cachingArtwork &&
+        !e.cachingLyrics &&
+        !activeAudioIdsRef.current.has(e.track.id) &&
+        !activeArtworkIdsRef.current.has(e.track.id) &&
+        !activeLyricsIdsRef.current.has(e.track.id) &&
         !autoAttemptedIdsRef.current.has(e.track.id)
     );
     if (pending.length === 0) return;
@@ -1403,6 +1799,7 @@ export default function App() {
   }, [
     cacheTrackAudioToVault,
     currentUser,
+    downloadsPaused,
     effectiveOffline,
     likedEntries,
     loadedScope,
@@ -1808,6 +2205,13 @@ export default function App() {
           cacheStatus: 'metadata_encrypted',
           encryptedBytes: 0,
           mimeType: undefined,
+          hasAudio: false,
+          hasArtwork: false,
+          hasLyrics: false,
+          cachingAudio: false,
+          cachingArtwork: false,
+          cachingLyrics: false,
+          cacheNote: undefined,
         }))
       );
     } else {
@@ -1829,6 +2233,8 @@ export default function App() {
         cacheStatus: 'metadata_encrypted',
         encryptedBytes: 0,
         mimeType: undefined,
+        hasAudio: false,
+        cachingAudio: false,
       }))
     );
     await refreshVaultStats();
@@ -2275,8 +2681,12 @@ export default function App() {
                     onTogglePlay={player.togglePlay}
                     onToggleLike={handleToggleLike}
                     onSyncUncached={handleSyncUncached}
+                    isDownloadingOffline={isOfflineDownloadActive}
+                    downloadsPaused={downloadsPaused}
                     onCacheTrack={(t) => void cacheTrackAudioToVault(t)}
-                    onAttachOfflineAudio={handleAttachOfflineAudio}
+                    onCacheAudio={(t) => void cacheAudioOnlyToVault(t)}
+                    onCacheArtwork={(t) => void cacheArtworkOnlyToVault(t)}
+                    onCacheLyrics={(t) => void cacheLyricsOnlyToVault(t)}
                     onAddToQueue={handleAddTracksToQueue}
                     userPlaylists={userPlaylists}
                     onAddToPlaylist={handleAddToPlaylist}
@@ -2378,7 +2788,7 @@ export default function App() {
                     isCloudSynced={Boolean(cloudUid)}
                     likedCount={likedEntries.length}
                     downloadedCount={
-                      likedEntries.filter((e) => e.cacheStatus === 'audio_encrypted').length
+                      likedEntries.filter((e) => isTrackFullyDownloaded(e)).length
                     }
                     playlistsCount={userPlaylists.length}
                     onOpenAuth={() => setAuthModalOpen(true)}

@@ -106,7 +106,7 @@ export function ProfileModal({
     return list.slice(0, 5);
   }, [effectiveStats]);
 
-  // Derived user top artists (ranked by how many tracks played from each artist)
+  // Derived user top artists (ranked by total streams from each artist in listening history)
   const topArtists: RankedArtist[] = useMemo(() => {
     const map = new Map<
       string,
@@ -145,8 +145,8 @@ export function ProfileModal({
     }));
     list.sort(
       (a, b) =>
-        b.trackCount - a.trackCount ||
         b.totalPlays - a.totalPlays ||
+        b.trackCount - a.trackCount ||
         b.latestPlayedAt - a.latestPlayedAt
     );
     return list.slice(0, 5);
@@ -561,7 +561,7 @@ export function ProfileModal({
                     <div
                       key={`${item.artist}-${idx}`}
                       className="bg-[#242424]/90 hover:bg-[#2E2E2E] border border-white/5 px-2.5 py-1 rounded-full flex items-center gap-2 transition-colors select-none max-w-fit"
-                      title={`${item.artist} (${item.trackCount} ${item.trackCount === 1 ? 'track' : 'tracks'} played)`}
+                      title={`${item.artist} (${item.totalPlays} ${item.totalPlays === 1 ? 'stream' : 'streams'})`}
                     >
                       <span className="text-xs font-semibold text-zinc-400 w-2.5 text-center tabular-nums">
                         {idx + 1}

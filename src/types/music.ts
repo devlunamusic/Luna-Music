@@ -83,6 +83,22 @@ export interface LikedTrackEntry {
   encryptedBytes: number;
   mimeType?: string;
   cacheNote?: string;
+  hasAudio?: boolean;
+  hasArtwork?: boolean;
+  hasLyrics?: boolean;
+  cachingAudio?: boolean;
+  cachingArtwork?: boolean;
+  cachingLyrics?: boolean;
+}
+
+export function isTrackAudioCached(entry?: LikedTrackEntry | null): boolean {
+  if (!entry) return false;
+  return entry.hasAudio ?? entry.cacheStatus === 'audio_encrypted';
+}
+
+export function isTrackFullyDownloaded(entry?: LikedTrackEntry | null): boolean {
+  if (!entry) return false;
+  return Boolean(isTrackAudioCached(entry) && entry.hasArtwork && entry.hasLyrics);
 }
 
 export interface UserPlaylist {

@@ -928,6 +928,14 @@ async function createApp() {
   const homeFeedCache = new Map<number, { data: HomeFeedPayload; expiresAt: number }>();
   const homeFeedInFlight = new Map<number, Promise<HomeFeedPayload>>();
 
+  const shuffleInPlace = <T,>(arr: T[]): T[] => {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = crypto.randomInt(0, i + 1);
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  };
+
   app.get('/api/newpipe/status', (_req, res) => {
     const configuredBase = getConfiguredNewpipeBase();
     res.json({
@@ -939,6 +947,7 @@ async function createApp() {
   });
 
   app.get('/api/newpipe/home', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const batch = Number(req.query.batch || 1);
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
@@ -947,7 +956,10 @@ async function createApp() {
       if (!forceRefresh) {
         const cached = homeFeedCache.get(batch);
         if (cached && cached.expiresAt > now) {
-          return res.json(cached.data);
+          return res.json({
+            ...cached.data,
+            tracks: shuffleInPlace([...cached.data.tracks]),
+          });
         }
       }
 
@@ -966,24 +978,23 @@ async function createApp() {
         const playlistRows: PlaylistRow[] = [];
 
       if (batch <= 1) {
-        // Fetch US Top Music Charts & Moods/Genres concurrently so app open doesn't pay two sequential RTTs
-        const [initialChartPage, moodsGenresPage] = await Promise.all([
+        // Fetch US Top Music Charts, Charts/Trending, & Moods/Genres concurrently so every open gets fresh tracks
+        const [initialChartPage, moodsGenresPage, chartsPage, viralPage] = await Promise.all([
           fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj),
           fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj),
+          fetchYtMusicBrowse('FEmusic_charts').catch(emptyObj),
+          fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj),
         ]);
 
         let usTopPlaylistPage = initialChartPage;
         const chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
         if (chartNodes.length === 0) {
-          const [chartsFallback, viralFallback] = await Promise.all([
-            fetchYtMusicBrowse('FEmusic_charts').catch(emptyObj),
-            fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj),
-          ]);
           usTopPlaylistPage =
-            collectNodesByKey(chartsFallback, 'musicResponsiveListItemRenderer').length > 0
-              ? chartsFallback
-              : viralFallback;
+            collectNodesByKey(chartsPage, 'musicResponsiveListItemRenderer').length > 0
+              ? chartsPage
+              : viralPage;
         }
+        pages.push(chartsPage, viralPage);
 
         // Extract category buttons from Moods & Genres for US English playlist collections
         const navButtons = collectNodesByKey(moodsGenresPage, 'musicNavigationButtonRenderer');
@@ -1181,11 +1192,19 @@ async function createApp() {
         const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
         const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
 
+        const mirrorQueries = [
+          'Top Hits Music',
+          'Trending Music Hits',
+          'Global Top Songs',
+          'Popular Music Hits',
+        ];
+        const pickedQuery = mirrorQueries[crypto.randomInt(0, mirrorQueries.length)];
+
         try {
           const mirrorTracks = await Promise.any(
             musicMirrors.map(async (mirror) => {
               const npResp = await fetch(
-                `${mirror}/search?q=Top+Hits+Music&filter=music_songs${keyQuery}`,
+                `${mirror}/search?q=${encodeURIComponent(pickedQuery)}&filter=music_songs${keyQuery}`,
                 {
                   headers: mirror === configuredBase ? buildNewpipeHeaders() : { Accept: 'application/json' },
                   signal: AbortSignal.timeout(4500),
@@ -1248,6 +1267,8 @@ async function createApp() {
           }
         }
       }
+
+      shuffleInPlace(tracks);
 
       const payload: HomeFeedPayload = {
         tracks: tracks.slice(0, 48),

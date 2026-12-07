@@ -2,10 +2,12 @@ import {
   ArrowDownUp,
   Check,
   Download,
+  FileText,
   Heart,
-  ListPlus,
+  Image,
   Lock,
   MoreVertical,
+  Music,
   Pause,
   Play,
   Plus,
@@ -13,10 +15,15 @@ import {
   Search,
   Shuffle,
   Trash2,
-  Upload,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { LikedTrackEntry, Track, UserPlaylist } from '../../types/music';
+import {
+  isTrackAudioCached,
+  isTrackFullyDownloaded,
+  type LikedTrackEntry,
+  type Track,
+  type UserPlaylist,
+} from '../../types/music';
 import { ArtworkImage } from '../ArtworkImage';
 
 interface LikedPageProps {
@@ -31,8 +38,12 @@ interface LikedPageProps {
   onTogglePlay: () => void;
   onToggleLike: (track: Track) => void;
   onSyncUncached: () => void;
+  isDownloadingOffline?: boolean;
+  downloadsPaused?: boolean;
   onCacheTrack?: (track: Track) => void;
-  onAttachOfflineAudio: (track: Track, file: File) => void;
+  onCacheAudio?: (track: Track) => void;
+  onCacheArtwork?: (track: Track) => void;
+  onCacheLyrics?: (track: Track) => void;
   onAddToQueue: (tracks: Track[]) => void;
   userPlaylists: UserPlaylist[];
   onAddToPlaylist: (playlistId: string, track: Track) => void;
@@ -64,8 +75,12 @@ export function LikedPage({
   onTogglePlay,
   onToggleLike,
   onSyncUncached,
+  isDownloadingOffline = false,
+  downloadsPaused = false,
   onCacheTrack,
-  onAttachOfflineAudio,
+  onCacheAudio,
+  onCacheArtwork,
+  onCacheLyrics,
   onAddToQueue,
   userPlaylists,
   onAddToPlaylist,
@@ -78,8 +93,6 @@ export function LikedPage({
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const attachTargetRef = useRef<Track | null>(null);
 
   useEffect(() => {
     scrollRef.current?.focus({ preventScroll: true });
@@ -120,10 +133,10 @@ export function LikedPage({
     [filteredEntries]
   );
 
-  const audioEncryptedCount = likedEntries.filter(
-    (e) => e.cacheStatus === 'audio_encrypted'
+  const fullyDownloadedCount = likedEntries.filter((e) =>
+    isTrackFullyDownloaded(e)
   ).length;
-  const hasUncached = likedEntries.some((e) => e.cacheStatus !== 'audio_encrypted');
+  const hasUncached = likedEntries.some((e) => !isTrackFullyDownloaded(e));
   const totalDurationLabel = useMemo(() => formatTotalDuration(likedEntries), [likedEntries]);
 
   const isLikedPlaying =
@@ -173,21 +186,6 @@ export function LikedPage({
         }`}
       />
 
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept="audio/*"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          const target = attachTargetRef.current;
-          if (file && target) {
-            onAttachOfflineAudio(target, file);
-          }
-          e.target.value = '';
-        }}
-      />
-
       {/* Scrollable Inner Content */}
       <div
         ref={scrollRef}
@@ -215,7 +213,7 @@ export function LikedPage({
                     {' · '}
                     {totalDurationLabel}
                     {' · '}
-                    {audioEncryptedCount} of {likedEntries.length} downloaded
+                    {fullyDownloadedCount} of {likedEntries.length} downloaded
                   </>
                 ) : likedEntries.length > 0 ? (
                   <>
@@ -260,15 +258,39 @@ export function LikedPage({
                 <Shuffle className="w-4 h-4" />
               </button>
 
-              {isLoggedIn && hasUncached && !isOffline && (
+              {isLoggedIn && !isOffline && (hasUncached || isDownloadingOffline) && (
                 <button
                   type="button"
                   onClick={onSyncUncached}
-                  title="Download uncached liked songs, artwork, and lyrics into local cache folder"
-                  className="h-9 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                  title={
+                    isDownloadingOffline
+                      ? 'Pause offline downloads'
+                      : downloadsPaused
+                        ? 'Resume downloading liked songs, artwork, and lyrics'
+                        : 'Download uncached liked songs, artwork, and lyrics into local cache folder'
+                  }
+                  className={`h-9 px-3 rounded-lg text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    isDownloadingOffline
+                      ? 'bg-white/20 hover:bg-white/25'
+                      : 'bg-white/10 hover:bg-white/15'
+                  }`}
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Download Offline</span>
+                  {isDownloadingOffline ? (
+                    <>
+                      <Pause className="w-3.5 h-3.5" fill="currentColor" />
+                      <span>Pause download</span>
+                    </>
+                  ) : downloadsPaused ? (
+                    <>
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Resume download</span>
+                    </>
+                  ) : (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Download Offline</span>
+                    </>
+                  )}
                 </button>
               )}
 
@@ -365,6 +387,22 @@ export function LikedPage({
                 const isLiked = likedMap.has(track.id);
                 const menuOpen = openMenuId === track.id;
 
+                const hasAudio = isTrackAudioCached(entry);
+                const hasArtwork = Boolean(entry.hasArtwork);
+                const hasLyrics = Boolean(entry.hasLyrics);
+                const fullyDownloaded = isTrackFullyDownloaded(entry);
+                const cachingAudio = Boolean(
+                  entry.cachingAudio || entry.cacheStatus === 'encrypting'
+                );
+                const cachingArtwork = Boolean(entry.cachingArtwork);
+                const cachingLyrics = Boolean(entry.cachingLyrics);
+                const isAnyCaching = cachingAudio || cachingArtwork || cachingLyrics;
+
+                const missingParts: string[] = [];
+                if (!hasAudio) missingParts.push('track');
+                if (!hasArtwork) missingParts.push('artwork');
+                if (!hasLyrics) missingParts.push('lyrics');
+
                 return (
                   <div
                     key={track.id}
@@ -405,13 +443,13 @@ export function LikedPage({
                           {track.title}
                         </p>
                         <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
-                          {entry.cacheStatus === 'audio_encrypted' && (
+                          {fullyDownloaded && (
                             <Lock
                               className="w-3 h-3 text-zinc-400 shrink-0"
-                              aria-label="Encrypted offline"
+                              aria-label="Downloaded offline (track, artwork & lyrics)"
                             />
                           )}
-                          {entry.cacheStatus === 'encrypting' && (
+                          {!fullyDownloaded && isAnyCaching && (
                             <RefreshCw
                               className="w-3 h-3 text-zinc-300 animate-spin shrink-0"
                               aria-label="Downloading to offline cache"
@@ -423,8 +461,8 @@ export function LikedPage({
                     </button>
 
                     <div className="flex items-center gap-2 shrink-0 relative" data-liked-menu>
-                      {entry.cacheStatus !== 'audio_encrypted' &&
-                        entry.cacheStatus !== 'encrypting' &&
+                      {!fullyDownloaded &&
+                        !isAnyCaching &&
                         !isOffline &&
                         onCacheTrack && (
                           <button
@@ -433,8 +471,8 @@ export function LikedPage({
                               e.stopPropagation();
                               onCacheTrack(track);
                             }}
-                            title={entry.cacheNote || 'Download audio to offline cache'}
-                            aria-label={`Download ${track.title} to offline cache`}
+                            title={`Download missing: ${missingParts.join(', ')}${entry.cacheNote ? ` · ${entry.cacheNote}` : ''}`}
+                            aria-label={`Download ${track.title} (${missingParts.join(', ')}) to offline cache`}
                             className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
@@ -458,49 +496,134 @@ export function LikedPage({
                       </button>
 
                       {menuOpen && (
-                        <div className="absolute right-0 top-10 z-30 w-56 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5">
+                        <div className="absolute right-0 top-10 z-30 w-64 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5">
+                          <p className="px-2.5 pt-1.5 pb-1 text-[11px] text-zinc-500">
+                            Offline downloads
+                          </p>
+
                           <button
                             type="button"
+                            disabled={hasAudio || cachingAudio || isOffline || !onCacheAudio}
                             onClick={() => {
-                              onAddToQueue([track]);
-                              setOpenMenuId(null);
+                              if (!hasAudio && !cachingAudio && !isOffline) {
+                                onCacheAudio?.(track);
+                              }
                             }}
-                            className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                            className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
+                              hasAudio || cachingAudio || isOffline
+                                ? 'text-zinc-300 cursor-default'
+                                : 'text-white hover:bg-white/10 cursor-pointer'
+                            }`}
                           >
-                            <ListPlus className="w-3.5 h-3.5 text-zinc-400" />
-                            <span>Add to queue</span>
+                            <span className="flex items-center gap-2 min-w-0">
+                              <Music className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate">Track audio</span>
+                            </span>
+                            {cachingAudio ? (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                <span>Downloading</span>
+                              </span>
+                            ) : hasAudio ? (
+                              <span className="flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Downloaded</span>
+                              </span>
+                            ) : (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <Download className="w-3 h-3" />
+                                <span>{isOffline ? 'Offline' : 'Download'}</span>
+                              </span>
+                            )}
                           </button>
 
-                          {entry.cacheStatus !== 'audio_encrypted' &&
-                            entry.cacheStatus !== 'encrypting' &&
-                            !isOffline &&
-                            onCacheTrack && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  onCacheTrack(track);
-                                }}
-                                className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
-                              >
-                                <Download className="w-3.5 h-3.5 text-zinc-400" />
-                                <span>Download audio to offline cache</span>
-                              </button>
+                          <button
+                            type="button"
+                            disabled={hasArtwork || cachingArtwork || isOffline || !onCacheArtwork}
+                            onClick={() => {
+                              if (!hasArtwork && !cachingArtwork && !isOffline) {
+                                onCacheArtwork?.(track);
+                              }
+                            }}
+                            className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
+                              hasArtwork || cachingArtwork || isOffline
+                                ? 'text-zinc-300 cursor-default'
+                                : 'text-white hover:bg-white/10 cursor-pointer'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <Image className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate">Artwork</span>
+                            </span>
+                            {cachingArtwork ? (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                <span>Downloading</span>
+                              </span>
+                            ) : hasArtwork ? (
+                              <span className="flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Downloaded</span>
+                              </span>
+                            ) : (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <Download className="w-3 h-3" />
+                                <span>{isOffline ? 'Offline' : 'Download'}</span>
+                              </span>
                             )}
+                          </button>
 
-                          {entry.cacheStatus !== 'audio_encrypted' && (
+                          <button
+                            type="button"
+                            disabled={hasLyrics || cachingLyrics || isOffline || !onCacheLyrics}
+                            onClick={() => {
+                              if (!hasLyrics && !cachingLyrics && !isOffline) {
+                                onCacheLyrics?.(track);
+                              }
+                            }}
+                            className={`w-full text-left px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors ${
+                              hasLyrics || cachingLyrics || isOffline
+                                ? 'text-zinc-300 cursor-default'
+                                : 'text-white hover:bg-white/10 cursor-pointer'
+                            }`}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate">Lyrics</span>
+                            </span>
+                            {cachingLyrics ? (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                                <span>Downloading</span>
+                              </span>
+                            ) : hasLyrics ? (
+                              <span className="flex items-center gap-1 text-[11px] text-emerald-400 shrink-0">
+                                <Check className="w-3.5 h-3.5" />
+                                <span>Downloaded</span>
+                              </span>
+                            ) : (
+                              <span className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                                <Download className="w-3 h-3" />
+                                <span>{isOffline ? 'Offline' : 'Download'}</span>
+                              </span>
+                            )}
+                          </button>
+
+                          {missingParts.length > 1 && !isAnyCaching && !isOffline && onCacheTrack && (
                             <button
                               type="button"
-                              onClick={() => {
-                                attachTargetRef.current = track;
-                                setOpenMenuId(null);
-                                fileInputRef.current?.click();
-                              }}
-                              className="w-full text-left px-2.5 py-2 rounded-lg text-xs text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
+                              onClick={() => onCacheTrack(track)}
+                              className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-white/10 flex items-center gap-2 cursor-pointer"
                             >
-                              <Upload className="w-3.5 h-3.5 text-zinc-400" />
-                              <span>Attach local audio to vault</span>
+                              <Download className="w-3.5 h-3.5 text-zinc-400" />
+                              <span>Download all missing</span>
                             </button>
+                          )}
+
+                          {entry.cacheNote && !fullyDownloaded && (
+                            <p className="px-2.5 py-1 text-[11px] text-zinc-400 leading-snug">
+                              {entry.cacheNote}
+                            </p>
                           )}
 
                           <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-white/10 mt-1">

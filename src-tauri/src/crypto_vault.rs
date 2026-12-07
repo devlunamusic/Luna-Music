@@ -3921,7 +3921,8 @@ pub async fn vault_fetch_home_feed(
                 parsed_url
                     .query_pairs_mut()
                     .append_pair("batch", &batch_num.to_string())
-                    .append_pair("preset", &preset_val);
+                    .append_pair("preset", &preset_val)
+                    .append_pair("refresh", "1");
                 if let Ok(resp) = client
                     .get(parsed_url)
                     .header("Accept", "application/json")
@@ -3944,11 +3945,19 @@ pub async fn vault_fetch_home_feed(
     let mut seen_tracks: HashSet<String> = HashSet::new();
     let mut playlist_rows: Vec<HomePlaylistRow> = Vec::new();
 
+    let mut charts_extra_page = serde_json::Value::Null;
+    let mut viral_extra_page = serde_json::Value::Null;
+
     if batch_num <= 1 {
-        let (top_opt, moods_opt) = tokio::join!(
+        let (top_opt, moods_opt, charts_opt, fallback_pl_opt) = tokio::join!(
             fetch_ytm_browse_json(&client, "VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks", None),
-            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres", None)
+            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres", None),
+            fetch_ytm_browse_json(&client, "FEmusic_charts", None),
+            fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None)
         );
+
+        charts_extra_page = charts_opt.unwrap_or(serde_json::Value::Null);
+        viral_extra_page = fallback_pl_opt.unwrap_or(serde_json::Value::Null);
 
         let mut us_top_page = top_opt.unwrap_or(serde_json::Value::Null);
         let mut chart_nodes = Vec::new();
@@ -3958,20 +3967,12 @@ pub async fn vault_fetch_home_feed(
             &mut chart_nodes,
         );
         if chart_nodes.is_empty() {
-            let (charts_opt, fallback_pl_opt) = tokio::join!(
-                fetch_ytm_browse_json(&client, "FEmusic_charts", None),
-                fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None)
-            );
-            if let Some(charts_page) = charts_opt {
-                let mut cn = Vec::new();
-                collect_objects_by_key(&charts_page, "musicResponsiveListItemRenderer", &mut cn);
-                if !cn.is_empty() {
-                    us_top_page = charts_page;
-                } else if let Some(fallback_pl) = fallback_pl_opt {
-                    us_top_page = fallback_pl;
-                }
-            } else if let Some(fallback_pl) = fallback_pl_opt {
-                us_top_page = fallback_pl;
+            let mut cn = Vec::new();
+            collect_objects_by_key(&charts_extra_page, "musicResponsiveListItemRenderer", &mut cn);
+            if !cn.is_empty() {
+                us_top_page = charts_extra_page.clone();
+            } else if !viral_extra_page.is_null() {
+                us_top_page = viral_extra_page.clone();
             }
         }
 
@@ -4150,7 +4151,15 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        for page in [&us_top_page, &pop_page, &chill_page, &dance_page, &fourth_page] {
+        for page in [
+            &us_top_page,
+            &charts_extra_page,
+            &viral_extra_page,
+            &pop_page,
+            &chill_page,
+            &dance_page,
+            &fourth_page,
+        ] {
             let mut nodes = Vec::new();
             collect_objects_by_key(page, "musicResponsiveListItemRenderer", &mut nodes);
             for node in nodes {
@@ -4177,8 +4186,15 @@ pub async fn vault_fetch_home_feed(
 
     // Music-only Piped fallback if YouTube Music browse returned 0 tracks (never general /trending)
     if tracks.is_empty() {
+        let queries = [
+            "Top+Hits+Music",
+            "Trending+Music+Hits",
+            "Global+Top+Songs",
+            "Popular+Music+Hits",
+        ];
+        let picked_query = queries[(OsRng.next_u32() as usize) % queries.len()];
         for node in piped_nodes_for_preset(&preset_val) {
-            let endpoint = format!("{node}/search?q=Top+Hits+Music&filter=music_songs");
+            let endpoint = format!("{node}/search?q={picked_query}&filter=music_songs");
             let Ok(resp) = client
                 .get(&endpoint)
                 .header("Accept", "application/json")
@@ -4243,6 +4259,12 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
+    if tracks.len() > 1 {
+        for i in (1..tracks.len()).rev() {
+            let j = (OsRng.next_u64() as usize) % (i + 1);
+            tracks.swap(i, j);
+        }
+    }
     tracks.truncate(48);
     playlist_rows.truncate(4);
 
