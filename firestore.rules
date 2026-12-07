@@ -149,6 +149,26 @@ service cloud.firestore {
         && data.playedAt >= 0;
     }
 
+    function isValidSubscribedArtist(data, userId, artistId) {
+      return data.keys().hasAll(['uid', 'artistId', 'name', 'subscribedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'artistId', 'name', 'thumbnail', 'subscriberText', 'subscribedAt', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid.size() <= 128
+        && data.uid == userId
+        && data.artistId is string
+        && data.artistId.size() <= 128
+        && data.artistId == artistId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 200
+        && isValidOptionalString(data, 'thumbnail', 1000)
+        && isValidOptionalString(data, 'subscriberText', 120)
+        && data.subscribedAt is int
+        && data.subscribedAt >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -289,6 +309,28 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
       }
+
+      match /subscribedArtists/{artistId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(artistId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(artistId)
+          && isValidSubscribedArtist(incoming(), userId, artistId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(artistId)
+          && isValidSubscribedArtist(incoming(), userId, artistId)
+          && incoming().uid == existing().uid
+          && incoming().artistId == existing().artistId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'thumbnail', 'subscriberText', 'subscribedAt', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(artistId);
+      }
     }
   }
 }
+

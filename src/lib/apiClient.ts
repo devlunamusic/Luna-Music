@@ -8,8 +8,9 @@ import type {
   PlaylistSummary,
   Track,
 } from '../types/music';
-import { upgradeAvatarUrl, upgradeThumbnailUrl } from '../utils/format';
+import { stripTopicSuffix, upgradeAvatarUrl, upgradeThumbnailUrl } from '../utils/format';
 import {
+  fetchArtistDetailsNative,
   fetchHomeFeedNative,
   fetchQueueSuggestionsNative,
   fetchSearchNative,
@@ -298,6 +299,7 @@ export async function searchMusic(
     ) {
       const normalizedTracks = (result.data.tracks || []).map((t) => ({
         ...t,
+        artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
         thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       }));
       return {
@@ -308,6 +310,7 @@ export async function searchMusic(
         })),
         artists: (result.data.artists || []).map((a) => ({
           ...a,
+          name: stripTopicSuffix(a.name) || a.name,
           thumbnail: upgradeAvatarUrl(a.thumbnail),
         })),
       };
@@ -372,7 +375,7 @@ export async function searchMusic(
                 : undefined;
             return {
               id,
-              name: ch.name,
+              name: stripTopicSuffix(ch.name) || ch.name,
               thumbnail: upgradeAvatarUrl(ch.avatarUrl || ch.thumbnail || ''),
               ...(sub ? { subscriberText: sub } : {}),
             };
@@ -403,7 +406,7 @@ export async function searchMusic(
             return {
               id,
               title: item.title || trimmed,
-              artist: item.uploaderName || 'Unknown Artist',
+              artist: stripTopicSuffix(item.uploaderName) || 'Unknown Artist',
               durationSeconds: dur,
               durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
               thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
@@ -437,38 +440,64 @@ export async function getArtistDetails(
   customProxyUrl?: string
 ): Promise<ArtistDetails> {
   const base = getCleanBaseUrl(customProxyUrl);
-  const qs = new URLSearchParams();
-  if (params.id) qs.set('id', params.id);
-  if (params.name) qs.set('name', params.name);
-  if (params.preset) qs.set('preset', params.preset);
+  const cleanParamName = stripTopicSuffix(params.name) || params.name;
 
-  const result = await safeFetchJson<ArtistDetails>(`${base}/api/newpipe/artist?${qs.toString()}`);
-  if (result.ok && result.data) {
-    return {
-      ...result.data,
-      thumbnail: upgradeAvatarUrl(result.data.thumbnail || ''),
-      bannerUrl: upgradeThumbnailUrl(result.data.bannerUrl || result.data.thumbnail || ''),
-      topTracks: (result.data.topTracks || []).map((t) => ({
-        ...t,
-        thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
-      })),
-      albums: (result.data.albums || []).map((al) => ({
-        ...al,
-        thumbnail: upgradeThumbnailUrl(al.thumbnail),
-      })),
-      playlists: (result.data.playlists || []).map((pl) => ({
-        ...pl,
-        thumbnail: upgradeThumbnailUrl(pl.thumbnail),
-      })),
-      relatedArtists: (result.data.relatedArtists || []).map((ra) => ({
-        ...ra,
-        thumbnail: upgradeAvatarUrl(ra.thumbnail),
-      })),
-    };
+  // 1. Try local Express backend or user-configured custom proxy server
+  if (!isTauriRuntime() || Boolean(base)) {
+    const qs = new URLSearchParams();
+    if (params.id) qs.set('id', params.id);
+    if (cleanParamName) qs.set('name', cleanParamName);
+    if (params.preset) qs.set('preset', params.preset);
+
+    const result = await safeFetchJson<ArtistDetails>(`${base}/api/newpipe/artist?${qs.toString()}`);
+    if (result.ok && result.data) {
+      return {
+        ...result.data,
+        name: stripTopicSuffix(result.data.name) || result.data.name,
+        thumbnail: upgradeAvatarUrl(result.data.thumbnail || ''),
+        bannerUrl: upgradeThumbnailUrl(result.data.bannerUrl || result.data.thumbnail || ''),
+        topTracks: (result.data.topTracks || []).map((t) => ({
+          ...t,
+          artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
+          thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+        })),
+        albums: (result.data.albums || []).map((al) => ({
+          ...al,
+          thumbnail: upgradeThumbnailUrl(al.thumbnail),
+        })),
+        playlists: (result.data.playlists || []).map((pl) => ({
+          ...pl,
+          thumbnail: upgradeThumbnailUrl(pl.thumbnail),
+        })),
+        relatedArtists: (result.data.relatedArtists || []).map((ra) => ({
+          ...ra,
+          name: stripTopicSuffix(ra.name) || ra.name,
+          thumbnail: upgradeAvatarUrl(ra.thumbnail),
+        })),
+      };
+    }
   }
 
-  // Browser direct Piped mirror fallback
-  const fallbackName = (params.name || params.id || 'Artist').split(',')[0].trim();
+  // 2. Tauri Desktop native YouTube Music artist resolver (Top Songs, Albums & Singles, Featured On, Fans Might Also Like)
+  if (isTauriRuntime()) {
+    const native = await fetchArtistDetailsNative(
+      { id: params.id, name: cleanParamName },
+      customProxyUrl
+    );
+    if (
+      native &&
+      (native.topTracks.length > 0 ||
+        native.albums.length > 0 ||
+        native.playlists.length > 0 ||
+        native.relatedArtists.length > 0)
+    ) {
+      return native;
+    }
+  }
+
+  // 3. Browser direct Piped mirror fallback
+  const fallbackName =
+    stripTopicSuffix((cleanParamName || params.id || 'Artist').split(',')[0]) || 'Artist';
   const mirrors = [
     'https://api.piped.private.coffee',
     'https://pipedapi.adminforge.de',
@@ -498,7 +527,7 @@ export async function getArtistDetails(
           const m = hit?.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
           if (m?.[1]) {
             channelId = m[1];
-            if (hit?.name) resolvedName = hit.name;
+            if (hit?.name) resolvedName = stripTopicSuffix(hit.name) || resolvedName;
             if (hit?.avatarUrl || hit?.thumbnail) {
               thumbnail = upgradeAvatarUrl(hit.avatarUrl || hit.thumbnail || '');
             }
@@ -527,7 +556,7 @@ export async function getArtistDetails(
               type?: string;
             }>;
           };
-          if (ch.name) resolvedName = ch.name;
+          if (ch.name) resolvedName = stripTopicSuffix(ch.name) || resolvedName;
           if (ch.avatarUrl) thumbnail = upgradeAvatarUrl(ch.avatarUrl);
           if (ch.bannerUrl) bannerUrl = upgradeThumbnailUrl(ch.bannerUrl);
           if (ch.description) description = ch.description;
@@ -545,7 +574,7 @@ export async function getArtistDetails(
             topTracks.push({
               id,
               title: s.title?.trim() || 'Untitled Track',
-              artist: s.uploaderName?.trim() || resolvedName,
+              artist: stripTopicSuffix(s.uploaderName) || resolvedName,
               durationSeconds: dur,
               durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
               thumbnail: upgradeThumbnailUrl(s.thumbnail, id),
@@ -573,7 +602,7 @@ export async function getArtistDetails(
 
   return {
     id: channelId || resolvedName,
-    name: resolvedName,
+    name: stripTopicSuffix(resolvedName) || resolvedName,
     thumbnail: thumbnail || topTracks[0]?.thumbnail || '',
     bannerUrl: bannerUrl || thumbnail || topTracks[0]?.thumbnail || '',
     description,
@@ -681,6 +710,7 @@ export async function getPlaylistDetails(
       thumbnail: upgradeThumbnailUrl(result.data.thumbnail),
       tracks: result.data.tracks.map((t) => ({
         ...t,
+        artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
         thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       })),
     };
@@ -1124,70 +1154,64 @@ export async function getStreamAudioBlob(
   customProxyUrl?: string
 ): Promise<{ ok: boolean; buffer?: ArrayBuffer; mimeType?: string; error?: string }> {
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
-
-  try {
-    const resp = await fetch(targetUrl);
-    const contentType = resp.headers.get('content-type') || '';
-    if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
-      const buffer = await resp.arrayBuffer();
-      if (buffer.byteLength > 4096) {
-        return { ok: true, buffer, mimeType: contentType.split(';')[0] || 'audio/mp4' };
+  if (!isTauriRuntime() || Boolean(base)) {
+    const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+    try {
+      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(18000) });
+      const contentType = resp.headers.get('content-type') || '';
+      if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
+        const buffer = await resp.arrayBuffer();
+        if (buffer.byteLength > 4096) {
+          return { ok: true, buffer, mimeType: contentType.split(';')[0] || 'audio/mp4' };
+        }
       }
+    } catch {
+      // continue to Piped browser fallback
     }
-  } catch {
-    // continue to Piped browser fallback
   }
 
   const mirrors = [
     'https://api.piped.private.coffee',
     'https://pipedapi.adminforge.de',
     'https://pipedapi.kavin.rocks',
-    'https://pipedapi.ducks.party',
-    'https://pipedapi.leptons.xyz',
-    'https://pipedapi.nosebs.ru',
     'https://pipedapi-libre.kavin.rocks',
-    'https://pipedapi.darkness.services',
   ];
 
-  for (const mirror of mirrors) {
-    try {
-      const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(6000),
-      });
-      if (!streamResp.ok) continue;
-      const json = (await streamResp.json()) as {
-        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-      };
-      const audioStreams = (json.audioStreams || []).filter((s) => Boolean(s.url));
-      audioStreams.sort((a, b) => {
-        const aMp4 = (a.mimeType || '').includes('mp4') ? 1 : 0;
-        const bMp4 = (b.mimeType || '').includes('mp4') ? 1 : 0;
-        if (aMp4 !== bMp4) return bMp4 - aMp4;
-        return (b.bitrate || 0) - (a.bitrate || 0);
-      });
-      for (const candidate of audioStreams.slice(0, 2)) {
-        if (!candidate.url) continue;
-        try {
-          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(25000) });
+  try {
+    return await Promise.any(
+      mirrors.map(async (mirror) => {
+        const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!streamResp.ok) throw new Error('Mirror failed');
+        const json = (await streamResp.json()) as {
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        };
+        const audioStreams = (json.audioStreams || []).filter((s) => Boolean(s.url));
+        audioStreams.sort((a, b) => {
+          const aMp4 = (a.mimeType || '').includes('mp4') ? 1 : 0;
+          const bMp4 = (b.mimeType || '').includes('mp4') ? 1 : 0;
+          if (aMp4 !== bMp4) return bMp4 - aMp4;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
+        for (const candidate of audioStreams.slice(0, 2)) {
+          if (!candidate.url) continue;
+          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(18000) });
           if (!audioResp.ok) continue;
           const ct = audioResp.headers.get('content-type') || candidate.mimeType || 'audio/mp4';
           if (ct.includes('text/html')) continue;
           const buffer = await audioResp.arrayBuffer();
           if (buffer.byteLength > 4096) {
-            return { ok: true, buffer, mimeType: ct.split(';')[0].trim() || 'audio/mp4' };
+            return { ok: true as const, buffer, mimeType: ct.split(';')[0].trim() || 'audio/mp4' };
           }
-        } catch {
-          // try next stream candidate
         }
-      }
-    } catch {
-      // try next mirror
-    }
+        throw new Error('No playable stream candidate');
+      })
+    );
+  } catch {
+    return { ok: false, error: 'Raw stream proxy unavailable in current browser environment' };
   }
-
-  return { ok: false, error: 'Raw stream proxy unavailable in current browser environment' };
 }
 
 /**

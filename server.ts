@@ -111,6 +111,11 @@ function extractText(node: unknown): string {
   return '';
 }
 
+function stripTopicSuffix(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/\s*[-–—]\s*Topic$/i, '').trim();
+}
+
 function unwrapImageProxyUrl(rawUrl: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
   let trimmed = rawUrl.trim();
@@ -312,7 +317,7 @@ function parseResponsiveTrack(item: Record<string, unknown>): NormalizedTrack | 
   return {
     id: videoId,
     title: titleText,
-    artist,
+    artist: stripTopicSuffix(artist) || 'Unknown Artist',
     album,
     durationSeconds,
     durationLabel: durationLabel || '0:00',
@@ -531,7 +536,9 @@ async function executeYtMusicSearch(
         pageType === 'MUSIC_PAGE_TYPE_ARTIST')
     ) {
       const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
-      const name = extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text).trim();
+      const name = stripTopicSuffix(
+        extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text)
+      );
       const rawSub = extractText((flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text).trim();
       const subscriberText = rawSub
         .replace(/^Artist\s*[•·-]\s*/i, '')
@@ -2814,11 +2821,12 @@ async function createApp() {
       return res.status(400).json({ error: 'Artist id or name is required.' });
     }
 
+    const baseName = stripTopicSuffix(rawName);
     const cleanName =
-      rawName
+      baseName
         .split(',')[0]
         .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-        .trim() || rawName;
+        .trim() || baseName;
 
     const configuredBase = getConfiguredNewpipeBase();
     const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
@@ -2838,7 +2846,7 @@ async function createApp() {
 
     try {
       let channelId = /^UC[a-zA-Z0-9_-]{10,}$/.test(rawId) ? rawId : '';
-      let resolvedName = cleanName || rawId;
+      let resolvedName = cleanName || (channelId ? '' : rawId);
       let thumbnail = '';
       let bannerUrl = '';
       let description = '';
@@ -2873,14 +2881,14 @@ async function createApp() {
                 };
                 const items = json.items || [];
                 const exact =
-                  items.find((it) => it.name?.trim().toLowerCase() === cleanName.toLowerCase()) ||
+                  items.find((it) => stripTopicSuffix(it.name).toLowerCase() === cleanName.toLowerCase()) ||
                   items.find((it) => it.verified) ||
                   items[0];
                 const match = exact?.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
                 if (match?.[1]) {
                   return {
                     id: match[1],
-                    name: exact?.name?.trim() || cleanName,
+                    name: stripTopicSuffix(exact?.name) || cleanName,
                     thumbnail: exact?.avatarUrl || exact?.thumbnail || '',
                     subscribers: exact?.subscribers,
                     description: exact?.description || '',
@@ -2897,18 +2905,18 @@ async function createApp() {
 
         const ytmArtists = ytmArtistSearch.status === 'fulfilled' ? ytmArtistSearch.value.artists : [];
         const ytmBest =
-          ytmArtists.find((a) => a.name.trim().toLowerCase() === cleanName.toLowerCase()) || ytmArtists[0];
+          ytmArtists.find((a) => stripTopicSuffix(a.name).toLowerCase() === cleanName.toLowerCase()) || ytmArtists[0];
         const npBest = newpipeChannelLookup.status === 'fulfilled' ? newpipeChannelLookup.value : null;
 
         if (ytmBest) {
           channelId = ytmBest.id;
-          resolvedName = ytmBest.name || resolvedName;
+          resolvedName = stripTopicSuffix(ytmBest.name) || resolvedName;
           thumbnail = ytmBest.thumbnail || thumbnail;
           subscriberText = ytmBest.subscriberText || subscriberText;
         }
         if (npBest) {
           if (!channelId) channelId = npBest.id;
-          if (!resolvedName || resolvedName === cleanName) resolvedName = npBest.name || resolvedName;
+          if (!resolvedName || resolvedName === cleanName) resolvedName = stripTopicSuffix(npBest.name) || resolvedName;
           if (!thumbnail && npBest.thumbnail) thumbnail = cleanArtistAvatarUrl(npBest.thumbnail);
           if (!description && npBest.description) description = npBest.description;
           if (!subscriberText && typeof npBest.subscribers === 'number' && npBest.subscribers > 0) {
@@ -2985,17 +2993,15 @@ async function createApp() {
         channelId ? fetchYtMusicBrowse(channelId).catch(() => null) : Promise.resolve(null),
       ]);
 
-      // Extract from YouTube Music artist browse payload
-      const ytmPage = ytmBrowseData.status === 'fulfilled' ? ytmBrowseData.value : null;
-      if (ytmPage) {
+      const extractYtmArtistPage = (ytmPage: Record<string, unknown>, activeChannelId: string): string => {
         const immersiveHeaders = [
           ...collectNodesByKey(ytmPage, 'musicImmersiveHeaderRenderer'),
           ...collectNodesByKey(ytmPage, 'musicVisualHeaderRenderer'),
           ...collectNodesByKey(ytmPage, 'c4TabbedHeaderRenderer'),
         ];
         for (const h of immersiveHeaders) {
-          const rawTitle = extractText(h.title).trim().replace(/\s*-\s*Topic$/i, '').trim();
-          if (rawTitle && (!resolvedName || resolvedName === cleanName || !resolvedName.toLowerCase().includes('topic'))) {
+          const rawTitle = stripTopicSuffix(extractText(h.title));
+          if (rawTitle) {
             resolvedName = rawTitle;
           }
           const desc = extractText(h.description).trim();
@@ -3011,12 +3017,11 @@ async function createApp() {
             extractText(subBtn?.longSubscriberCountText).trim() ||
             extractText(subBtn?.subscriberCountText).trim() ||
             extractText(h.subscriberCountText).trim();
-          if (subTxt) subscriberText = subTxt;
+          if (subTxt && !subscriberText) subscriberText = subTxt;
         }
 
-        // Top Songs shelves
         const shelves = collectNodesByKey(ytmPage, 'musicShelfRenderer');
-        let songsBrowseId = '';
+        let pageSongsBrowseId = '';
         for (const shelf of shelves) {
           const shelfTitle = extractText(shelf.title).trim().toLowerCase();
           const contents = (shelf.contents as Array<Record<string, unknown>> | undefined) || [];
@@ -3026,42 +3031,22 @@ async function createApp() {
               const parsed = parseResponsiveTrack(listRenderer);
               if (parsed) {
                 if (parsed.artist === 'Unknown Artist' && resolvedName) {
-                  parsed.artist = resolvedName;
+                  parsed.artist = stripTopicSuffix(resolvedName) || parsed.artist;
                 }
                 if (parsed.isAudio === undefined) parsed.isAudio = true;
                 pushTrack(parsed);
               }
             }
           }
-          if (!songsBrowseId && (shelfTitle.includes('song') || shelfTitle === 'top songs' || !shelfTitle)) {
+          if (!pageSongsBrowseId && (shelfTitle.includes('song') || shelfTitle === 'top songs' || !shelfTitle)) {
             const ep = (shelf.bottomEndpoint as Record<string, unknown> | undefined)
               ?.browseEndpoint as Record<string, unknown> | undefined;
             if (typeof ep?.browseId === 'string') {
-              songsBrowseId = ep.browseId;
+              pageSongsBrowseId = ep.browseId;
             }
           }
         }
 
-        // Expand full Top Songs shelf if artist has a "See all" songs browse endpoint
-        // or if top overview songs omitted track durations
-        const hasMissingDurations = topTracks.some((t) => !t.durationSeconds || t.durationSeconds <= 0);
-        if (songsBrowseId && (topTracks.length < 20 || hasMissingDurations)) {
-          const songsPage = await fetchYtMusicBrowse(songsBrowseId).catch(() => null);
-          if (songsPage) {
-            for (const lr of collectNodesByKey(songsPage, 'musicResponsiveListItemRenderer')) {
-              const parsed = parseResponsiveTrack(lr);
-              if (parsed) {
-                if (parsed.artist === 'Unknown Artist' && resolvedName) {
-                  parsed.artist = resolvedName;
-                }
-                if (parsed.isAudio === undefined) parsed.isAudio = true;
-                pushTrack(parsed);
-              }
-            }
-          }
-        }
-
-        // Carousel shelves: Albums, Singles, Playlists, Related Artists
         const carousels = collectNodesByKey(ytmPage, 'musicCarouselShelfRenderer');
         for (const shelf of carousels) {
           const header = (shelf.header as Record<string, unknown> | undefined)
@@ -3077,8 +3062,8 @@ async function createApp() {
             const browseId = typeof browseEp?.browseId === 'string' ? browseEp.browseId : '';
 
             if (browseId.startsWith('UC') && /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId)) {
-              if (browseId !== channelId && !seenRelatedIds.has(browseId)) {
-                const name = extractText(twoRow.title).trim();
+              if (browseId !== activeChannelId && !seenRelatedIds.has(browseId)) {
+                const name = stripTopicSuffix(extractText(twoRow.title));
                 const thumb = cleanArtistAvatarUrl(pickLargestThumbnail(twoRow.thumbnailRenderer));
                 const sub = extractText(twoRow.subtitle).trim();
                 if (name) {
@@ -3110,14 +3095,16 @@ async function createApp() {
             }
           }
         }
-      }
 
-      // Extract & merge NewPipe /channel/:id profile + streams
+        return pageSongsBrowseId;
+      };
+
+      // Extract & merge NewPipe /channel/:id profile + streams first so Topic channel name is known if needed
       const npCh = npChannelData.status === 'fulfilled' ? npChannelData.value : null;
       if (npCh?.data) {
         if (npCh.source === 'configured_newpipe') sourceLabel = 'newpipe';
         if (npCh.data.name && (!resolvedName || resolvedName === cleanName)) {
-          resolvedName = npCh.data.name.replace(/\s*-\s*Topic$/i, '').trim() || npCh.data.name;
+          resolvedName = stripTopicSuffix(npCh.data.name) || npCh.data.name;
         }
         if (npCh.data.avatarUrl) {
           const cleanAv = cleanArtistAvatarUrl(npCh.data.avatarUrl);
@@ -3141,12 +3128,65 @@ async function createApp() {
           pushTrack({
             id,
             title: s.title?.trim() || 'Untitled Track',
-            artist: s.uploaderName?.trim() || resolvedName || 'Artist',
+            artist: stripTopicSuffix(s.uploaderName) || stripTopicSuffix(resolvedName) || 'Artist',
             durationSeconds: dur,
             durationLabel: formatSeconds(dur),
             thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
             source: 'newpipe',
           });
+        }
+      }
+
+      // Extract from YouTube Music artist browse payload
+      let songsBrowseId = '';
+      const ytmPage = ytmBrowseData.status === 'fulfilled' ? ytmBrowseData.value : null;
+      if (ytmPage) {
+        songsBrowseId = extractYtmArtistPage(ytmPage, channelId);
+      }
+
+      // Topic-channel recovery: if caller passed a Topic/non-YTMusic UC channel ID lacking carousels,
+      // resolve official YTMusic artist channel by resolvedName and merge its header, songs, albums, playlists & related artists.
+      if (albums.length === 0 && playlists.length === 0 && relatedArtists.length === 0 && resolvedName) {
+        try {
+          const ytmSearch = await executeYtMusicSearch(resolvedName, 'artists');
+          const targetLower = resolvedName.toLowerCase();
+          const best =
+            ytmSearch.artists.find((a) => stripTopicSuffix(a.name).toLowerCase() === targetLower) ||
+            ytmSearch.artists[0];
+          if (best && best.id !== channelId) {
+            channelId = best.id;
+            resolvedName = stripTopicSuffix(best.name) || resolvedName;
+            if (!thumbnail && best.thumbnail) thumbnail = best.thumbnail;
+            if (!subscriberText && best.subscriberText) subscriberText = best.subscriberText;
+            const officialPage = await fetchYtMusicBrowse(channelId).catch(() => null);
+            if (officialPage) {
+              const officialSongsBrowseId = extractYtmArtistPage(officialPage, channelId);
+              if (!songsBrowseId && officialSongsBrowseId) {
+                songsBrowseId = officialSongsBrowseId;
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // Expand full Top Songs shelf if artist has a "See all" songs browse endpoint
+      // or if top overview songs omitted track durations
+      const hasMissingDurations = topTracks.some((t) => !t.durationSeconds || t.durationSeconds <= 0);
+      if (songsBrowseId && (topTracks.length < 20 || hasMissingDurations)) {
+        const songsPage = await fetchYtMusicBrowse(songsBrowseId).catch(() => null);
+        if (songsPage) {
+          for (const lr of collectNodesByKey(songsPage, 'musicResponsiveListItemRenderer')) {
+            const parsed = parseResponsiveTrack(lr);
+            if (parsed) {
+              if (parsed.artist === 'Unknown Artist' && resolvedName) {
+                parsed.artist = stripTopicSuffix(resolvedName) || parsed.artist;
+              }
+              if (parsed.isAudio === undefined) parsed.isAudio = true;
+              pushTrack(parsed);
+            }
+          }
         }
       }
 

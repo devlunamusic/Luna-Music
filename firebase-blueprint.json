@@ -116,6 +116,22 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "trackId", "title", "artist", "durationSeconds", "durationLabel", "thumbnail", "source", "playCount", "playedAt", "createdAt", "updatedAt"]
+    },
+    "SubscribedArtist": {
+      "title": "SubscribedArtist",
+      "description": "User subscribed artist entry in their library",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "artistId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "thumbnail": { "type": "string", "maxLength": 1000 },
+        "subscriberText": { "type": "string", "maxLength": 120 },
+        "subscribedAt": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "artistId", "name", "subscribedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -142,6 +158,11 @@
     "/users/{userId}/streamHistory/{trackId}": {
       "schema": "StreamHistoryItem",
       "description": "User stream history and listening stats collection"
+    },
+    "/users/{userId}/subscribedArtists/{artistId}": {
+      "schema": "SubscribedArtist",
+      "description": "User subscribed artists collection"
     }
   }
 }
+

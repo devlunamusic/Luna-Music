@@ -14,7 +14,13 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import type { LikedTrackEntry, StreamHistoryStat, Track, UserPlaylist } from '../types/music';
+import type {
+  LikedTrackEntry,
+  StreamHistoryStat,
+  SubscribedArtist,
+  Track,
+  UserPlaylist,
+} from '../types/music';
 import { db, handleFirestoreError, isFirestoreOfflineError, OperationType } from './firebase';
 
 export class FirestoreOfflineError extends Error {
@@ -138,6 +144,7 @@ export interface CloudUserData {
   recentSearches: Track[];
   streamHistory: Track[];
   streamStats: StreamHistoryStat[];
+  subscribedArtists: SubscribedArtist[];
 }
 
 export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData> {
@@ -147,6 +154,7 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
   const playlistsPath = `users/${uid}/playlists`;
   const searchPath = `users/${uid}/searchHistory`;
   const streamPath = `users/${uid}/streamHistory`;
+  const artistsPath = `users/${uid}/subscribedArtists`;
 
   let likedSnap;
   try {
@@ -186,6 +194,16 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
     handleFirestoreError(error, OperationType.LIST, streamPath);
+  }
+
+  let artistsSnap;
+  try {
+    artistsSnap = await getDocs(
+      query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, artistsPath);
   }
 
   const likedEntries: LikedTrackEntry[] = likedSnap.docs.map((d) => {
@@ -291,12 +309,24 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
 
   const streamHistory: Track[] = streamStats.map((s) => s.track);
 
+  const subscribedArtists: SubscribedArtist[] = (artistsSnap?.docs || []).map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.artistId || d.id),
+      name: String(data.name || 'Artist'),
+      thumbnail: typeof data.thumbnail === 'string' ? data.thumbnail : undefined,
+      subscriberText: typeof data.subscriberText === 'string' ? data.subscriberText : undefined,
+      subscribedAt: Number(data.subscribedAt || Date.now()),
+    };
+  });
+
   return {
     likedEntries,
     playlists,
     recentSearches,
     streamHistory,
     streamStats,
+    subscribedArtists,
   };
 }
 
@@ -794,6 +824,65 @@ export async function recordStreamHistoryInCloud(
   }
 }
 
+export async function saveSubscribedArtistToCloud(
+  uidRaw: string,
+  artist: { id?: string; name: string; thumbnail?: string; subscriberText?: string },
+  subscribedAt = Date.now()
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const artistId = sanitizeId(artist.id || artist.name);
+  const path = `users/${uid}/subscribedArtists/${artistId}`;
+  const ref = doc(db, 'users', uid, 'subscribedArtists', artistId);
+
+  const name = clampString(artist.name, MAX_ARTIST_LEN, 'Artist');
+  const thumbnail = clampString(artist.thumbnail, MAX_URL_LEN);
+  const subscriberText = clampString(artist.subscriberText, 120);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        artistId,
+        name,
+        ...(thumbnail ? { thumbnail } : {}),
+        ...(subscriberText ? { subscriberText } : {}),
+        subscribedAt,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        name,
+        ...(thumbnail ? { thumbnail } : {}),
+        ...(subscriberText ? { subscriberText } : {}),
+        subscribedAt,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeSubscribedArtistFromCloud(
+  uidRaw: string,
+  artistIdRaw: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const artistId = sanitizeId(artistIdRaw);
+  const path = `users/${uid}/subscribedArtists/${artistId}`;
+  const ref = doc(db, 'users', uid, 'subscribedArtists', artistId);
+
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function syncLocalUserDataToCloud(
   uidRaw: string,
   local: {
@@ -801,6 +890,7 @@ export async function syncLocalUserDataToCloud(
     playlists: UserPlaylist[];
     streamStats: StreamHistoryStat[];
     recentSearches: Track[];
+    subscribedArtists?: SubscribedArtist[];
   },
   cloud: CloudUserData
 ): Promise<CloudUserData> {
@@ -893,9 +983,18 @@ export async function syncLocalUserDataToCloud(
     }
   }
 
+  const cloudArtistMap = new Map((cloud.subscribedArtists || []).map((a) => [a.id, a]));
+  for (const artist of local.subscribedArtists || []) {
+    if (!cloudArtistMap.has(artist.id)) {
+      await saveSubscribedArtistToCloud(uid, artist, artist.subscribedAt || Date.now());
+      cloudArtistMap.set(artist.id, artist);
+    }
+  }
+
   const mergedLiked = Array.from(cloudLikedMap.values()).sort((a, b) => b.likedAt - a.likedAt);
   const mergedPlaylists = Array.from(cloudPlaylistMap.values()).sort((a, b) => b.createdAt - a.createdAt);
   const mergedStats = Array.from(cloudStatMap.values()).sort((a, b) => b.playedAt - a.playedAt);
+  const mergedArtists = Array.from(cloudArtistMap.values()).sort((a, b) => b.subscribedAt - a.subscribedAt);
 
   return {
     likedEntries: mergedLiked,
@@ -903,5 +1002,6 @@ export async function syncLocalUserDataToCloud(
     recentSearches: mergedSearches.slice(0, 30),
     streamHistory: mergedStats.map((s) => s.track),
     streamStats: mergedStats,
+    subscribedArtists: mergedArtists,
   };
 }

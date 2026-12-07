@@ -4,9 +4,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
-  LogOut,
   Mail,
-  ShieldCheck,
   User as UserIcon,
   X,
 } from 'lucide-react';
@@ -18,7 +16,6 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
-  signOut,
   updateProfile,
   type User,
 } from '../lib/firebase';
@@ -27,11 +24,12 @@ import { ensureUserProfile } from '../lib/userDataService';
 interface AuthModalProps {
   isOpen: boolean;
   user: User | null;
-  likedCount: number;
-  playlistsCount: number;
-  searchHistoryCount: number;
-  streamHistoryCount: number;
   onClose: () => void;
+  // Optional backwards-compatibility props
+  likedCount?: number;
+  playlistsCount?: number;
+  searchHistoryCount?: number;
+  streamHistoryCount?: number;
 }
 
 function GoogleMark() {
@@ -95,10 +93,6 @@ function formatAuthError(err: unknown): string {
 export function AuthModal({
   isOpen,
   user,
-  likedCount,
-  playlistsCount,
-  searchHistoryCount,
-  streamHistoryCount,
   onClose,
 }: AuthModalProps) {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -120,6 +114,12 @@ export function AuthModal({
   }, [isOpen]);
 
   useEffect(() => {
+    if (isOpen && user) {
+      onCloseRef.current();
+    }
+  }, [isOpen, user]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onCloseRef.current();
@@ -128,7 +128,7 @@ export function AuthModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [isOpen]);
 
-  if (!isOpen) return null;
+  if (!isOpen || user) return null;
 
   const handleGoogleLogin = async () => {
     setBusy(true);
@@ -136,15 +136,10 @@ export function AuthModal({
     setInfo(null);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      try {
-        await ensureUserProfile(cred.user, 'google');
-      } catch {
-        // App.tsx handles background profile/cloud sync retries and error reporting
-      }
       onClose();
+      void ensureUserProfile(cred.user, 'google').catch(() => {});
     } catch (err) {
       setError(formatAuthError(err));
-    } finally {
       setBusy(false);
     }
   };
@@ -159,25 +154,17 @@ export function AuthModal({
       if (mode === 'signup') {
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         const cleanName = displayName.trim() || email.trim().split('@')[0] || 'Luna Listener';
-        await updateProfile(cred.user, { displayName: cleanName });
-        try {
-          await ensureUserProfile(cred.user, 'password', cleanName);
-        } catch {
-          // App.tsx handles background profile/cloud sync retries and error reporting
-        }
         onClose();
+        void updateProfile(cred.user, { displayName: cleanName })
+          .then(() => ensureUserProfile(cred.user, 'password', cleanName))
+          .catch(() => {});
       } else {
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-        try {
-          await ensureUserProfile(cred.user, 'password');
-        } catch {
-          // App.tsx handles background profile/cloud sync retries and error reporting
-        }
         onClose();
+        void ensureUserProfile(cred.user, 'password').catch(() => {});
       }
     } catch (err) {
       setError(formatAuthError(err));
-    } finally {
       setBusy(false);
     }
   };
@@ -200,21 +187,6 @@ export function AuthModal({
     }
   };
 
-  const handleSignOut = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await signOut(auth);
-      onClose();
-    } catch (err) {
-      setError(formatAuthError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const providerId = user?.providerData?.[0]?.providerId === 'google.com' ? 'Google' : 'Email & Password';
-
   return (
     <div
       className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
@@ -223,7 +195,7 @@ export function AuthModal({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={user ? 'Account Settings' : 'Sign in to Luna Music'}
+        aria-label="Sign in to Luna Music"
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-md rounded-2xl bg-[#141414] border border-white/10 shadow-2xl overflow-hidden text-white"
       >
@@ -234,13 +206,13 @@ export function AuthModal({
               className="text-base font-semibold tracking-tight"
               style={{ fontFamily: 'var(--font-display)' }}
             >
-              {user ? 'Your Luna Account' : mode === 'signin' ? 'Sign in to Luna Music' : 'Create Account'}
+              {mode === 'signin' ? 'Sign in to Luna Music' : 'Create Account'}
             </h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close account modal"
+            aria-label="Close sign in modal"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -262,196 +234,132 @@ export function AuthModal({
             </div>
           )}
 
-          {user ? (
-            <>
-              <div className="flex items-center gap-4">
-                {user.photoURL ? (
-                  <img
-                    src={user.photoURL}
-                    alt={user.displayName || 'User'}
-                    referrerPolicy="no-referrer"
-                    className="w-14 h-14 rounded-full object-cover border border-white/15 shrink-0"
+          <div className="grid grid-cols-2 p-1 rounded-xl bg-black/60 border border-white/10">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('signin');
+                setError(null);
+                setInfo(null);
+              }}
+              className={`h-8 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+                mode === 'signin' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('signup');
+                setError(null);
+                setInfo(null);
+              }}
+              className={`h-8 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
+                mode === 'signup' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              Create account
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleGoogleLogin()}
+            className="h-10 px-4 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleMark />}
+            <span>Continue with Google</span>
+          </button>
+
+          <div className="flex items-center gap-3 text-[11px] text-zinc-500">
+            <span className="h-px flex-1 bg-white/10" />
+            <span>or with email</span>
+            <span className="h-px flex-1 bg-white/10" />
+          </div>
+
+          <form onSubmit={(e) => void handleEmailSubmit(e)} className="flex flex-col gap-3">
+            {mode === 'signup' && (
+              <div className="flex flex-col gap-1">
+                <label className="text-xs text-zinc-400">Name</label>
+                <div className="relative">
+                  <UserIcon className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="Display name"
+                    maxLength={120}
+                    className="w-full h-10 pl-9 pr-3 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
                   />
-                ) : (
-                  <div className="w-14 h-14 rounded-full bg-white/10 border border-white/15 flex items-center justify-center text-lg font-semibold shrink-0">
-                    {(user.displayName || user.email || 'L').charAt(0).toUpperCase()}
-                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-col gap-1">
+              <label className="text-xs text-zinc-400">Email</label>
+              <div className="relative">
+                <Mail className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  maxLength={320}
+                  className="w-full h-10 pl-9 pr-3 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between">
+                <label className="text-xs text-zinc-400">Password</label>
+                {mode === 'signin' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleResetPassword()}
+                    className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Forgot password?
+                  </button>
                 )}
-                <div className="min-w-0 flex-1">
-                  <p className="text-base font-semibold text-white truncate">
-                    {user.displayName || user.email?.split('@')[0] || 'Luna Listener'}
-                  </p>
-                  <p className="text-xs text-zinc-400 truncate mt-0.5">{user.email}</p>
-                  <p className="text-[11px] text-zinc-500 mt-1">Signed in with {providerId}</p>
-                </div>
               </div>
-
-              <div className="p-3.5 rounded-xl bg-white/[0.04] border border-white/10 flex items-center gap-2.5 text-xs text-zinc-200">
-                <ShieldCheck className="w-4 h-4 text-white shrink-0" />
-                <span>
-                  Personal Firebase cloud sync active for liked songs, playlists, searches &amp; stream history.
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5 text-xs">
-                <div className="p-3 rounded-xl bg-[#1A1A1A] border border-white/[0.06]">
-                  <p className="text-zinc-400">Liked songs</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums mt-0.5">{likedCount}</p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#1A1A1A] border border-white/[0.06]">
-                  <p className="text-zinc-400">Your playlists</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums mt-0.5">{playlistsCount}</p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#1A1A1A] border border-white/[0.06]">
-                  <p className="text-zinc-400">Search history</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums mt-0.5">{searchHistoryCount}</p>
-                </div>
-                <div className="p-3 rounded-xl bg-[#1A1A1A] border border-white/[0.06]">
-                  <p className="text-zinc-400">Stream history</p>
-                  <p className="text-lg font-semibold font-mono tabular-nums mt-0.5">{streamHistoryCount}</p>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleSignOut()}
-                className="h-10 px-4 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Sign out</span>
-              </button>
-            </>
-          ) : (
-            <>
-              <div className="grid grid-cols-2 p-1 rounded-xl bg-black/60 border border-white/10">
+              <div className="relative">
+                <input
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={6}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full h-10 pl-3 pr-9 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
+                />
                 <button
                   type="button"
-                  onClick={() => {
-                    setMode('signin');
-                    setError(null);
-                    setInfo(null);
-                  }}
-                  className={`h-8 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
-                    mode === 'signin' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
-                  }`}
+                  onClick={() => setShowPassword((s) => !s)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
                 >
-                  Sign in
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('signup');
-                    setError(null);
-                    setInfo(null);
-                  }}
-                  className={`h-8 rounded-lg text-xs font-medium cursor-pointer transition-colors ${
-                    mode === 'signup' ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
-                  }`}
-                >
-                  Create account
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+            </div>
 
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => void handleGoogleLogin()}
-                className="h-10 px-4 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
-              >
-                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleMark />}
-                <span>Continue with Google</span>
-              </button>
+            <button
+              type="submit"
+              disabled={busy}
+              className="h-10 mt-1 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+            >
+              {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{mode === 'signin' ? 'Sign in with Email' : 'Create Email Account'}</span>
+            </button>
+          </form>
 
-              <div className="flex items-center gap-3 text-[11px] text-zinc-500">
-                <span className="h-px flex-1 bg-white/10" />
-                <span>or with email</span>
-                <span className="h-px flex-1 bg-white/10" />
-              </div>
-
-              <form onSubmit={(e) => void handleEmailSubmit(e)} className="flex flex-col gap-3">
-                {mode === 'signup' && (
-                  <div className="flex flex-col gap-1">
-                    <label className="text-xs text-zinc-400">Name</label>
-                    <div className="relative">
-                      <UserIcon className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Display name"
-                        maxLength={120}
-                        className="w-full h-10 pl-9 pr-3 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs text-zinc-400">Email</label>
-                  <div className="relative">
-                    <Mail className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <input
-                      type="email"
-                      required
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="you@example.com"
-                      maxLength={320}
-                      className="w-full h-10 pl-9 pr-3 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-1">
-                  <div className="flex items-center justify-between">
-                    <label className="text-xs text-zinc-400">Password</label>
-                    {mode === 'signin' && (
-                      <button
-                        type="button"
-                        onClick={() => void handleResetPassword()}
-                        className="text-[11px] text-zinc-400 hover:text-white cursor-pointer"
-                      >
-                        Forgot password?
-                      </button>
-                    )}
-                  </div>
-                  <div className="relative">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Minimum 6 characters"
-                      className="w-full h-10 pl-3 pr-9 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((s) => !s)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="h-10 mt-1 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-semibold text-white flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-                  <span>{mode === 'signin' ? 'Sign in with Email' : 'Create Email Account'}</span>
-                </button>
-              </form>
-
-              <p className="text-[11px] text-zinc-500 leading-relaxed text-center">
-                Liked songs, created playlists, search history, and stream history stay personal to your signed-in account.
-              </p>
-            </>
-          )}
+          <p className="text-[11px] text-zinc-500 leading-relaxed text-center">
+            Liked songs, created playlists, search history, stream history, and subscribed artists stay synced to your account.
+          </p>
         </div>
       </div>
     </div>

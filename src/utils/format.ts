@@ -121,3 +121,9 @@ export function upgradeAvatarUrl(url?: string): string {
   }
   return unwrapped;
 }
+
+export function stripTopicSuffix(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw.replace(/\s*[-–—]\s*Topic$/i, '').trim();
+}
+

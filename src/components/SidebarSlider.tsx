@@ -1,4 +1,5 @@
-import { User as UserIcon } from 'lucide-react';
+import { Fragment } from 'react';
+import { User as UserIcon, WifiOff } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type { PageId } from '../types/music';
 
@@ -11,7 +12,10 @@ interface SidebarSliderProps {
   onOpenAuth: () => void;
   profileOpen: boolean;
   onToggleProfile: () => void;
+  offlineMode?: boolean;
+  onToggleOfflineMode?: () => void;
 }
+
 
 function NavHomeIcon() {
   return (
@@ -96,6 +100,8 @@ export function SidebarSlider({
   onOpenAuth: _onOpenAuth,
   profileOpen,
   onToggleProfile,
+  offlineMode = false,
+  onToggleOfflineMode,
 }: SidebarSliderProps) {
   const initial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase();
 
@@ -121,31 +127,59 @@ export function SidebarSlider({
             const isSearch = item.id === 'search';
             const isActive = isSearch ? searchOpen : !searchOpen && activePage === item.id;
             return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  if (isSearch) {
-                    onOpenSearch();
-                  } else {
-                    onSelectPage(item.id as PageId);
-                  }
-                }}
-                title={item.label}
-                aria-label={item.label}
-                aria-current={isActive ? 'page' : undefined}
-                className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
-                  isActive
-                    ? 'bg-[#1F1F1F] text-white'
-                    : 'text-[#9E9E9E] hover:text-white hover:bg-[#161616]'
-                }`}
-              >
-                {item.renderIcon()}
-              </button>
+              <Fragment key={item.id}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSearch) {
+                      onOpenSearch();
+                    } else {
+                      onSelectPage(item.id as PageId);
+                    }
+                  }}
+                  title={item.label}
+                  aria-label={item.label}
+                  aria-current={isActive ? 'page' : undefined}
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+                    isActive
+                      ? 'bg-[#1F1F1F] text-white'
+                      : 'text-[#9E9E9E] hover:text-white hover:bg-[#161616]'
+                  }`}
+                >
+                  {item.renderIcon()}
+                </button>
+
+                {item.id === 'library' && (
+                  <button
+                    type="button"
+                    onClick={onToggleOfflineMode}
+                    title={
+                      offlineMode
+                        ? 'Offline Mode (Active) • Click to go online'
+                        : 'Offline Mode • Click to play from offline cache'
+                    }
+                    aria-label={offlineMode ? 'Turn off Offline Mode' : 'Turn on Offline Mode'}
+                    className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+                      offlineMode
+                        ? 'bg-[#1F1F1F] text-white hover:bg-[#282828]'
+                        : 'text-[#9E9E9E] hover:text-white hover:bg-[#161616]'
+                    }`}
+                  >
+                    <WifiOff className="w-[19px] h-[19px]" />
+                    {offlineMode && (
+                      <span
+                        className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-white ring-1 ring-black"
+                        title="Offline Mode Active"
+                      />
+                    )}
+                  </button>
+                )}
+              </Fragment>
             );
           })}
         </nav>
       </div>
+
 
       {/* Bottom-left User Profile Slot aligned horizontally with the 74px floating miniplayer */}
       <div className="h-[74px] w-full flex items-center justify-center shrink-0">

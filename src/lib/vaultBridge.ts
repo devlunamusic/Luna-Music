@@ -1,13 +1,19 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  ArtistDetails,
   LyricsCandidate,
   LyricsProviderId,
   Track,
   VaultStats,
 } from '../types/music';
 import { getStreamAudioBlob } from './apiClient';
-import { unwrapImageProxyUrl, upgradeThumbnailUrl } from '../utils/format';
+import {
+  stripTopicSuffix,
+  unwrapImageProxyUrl,
+  upgradeAvatarUrl,
+  upgradeThumbnailUrl,
+} from '../utils/format';
 
 const DB_NAME = 'LunaMusicEncryptedVault';
 const DB_VERSION = 1;
@@ -800,7 +806,7 @@ export async function fetchYouTubePlaylistNative(
     const tracks: Track[] = res.tracks.map((t) => ({
       id: t.id,
       title: t.title || 'Untitled Track',
-      artist: t.artist || 'Unknown Artist',
+      artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
       ...(t.album ? { album: t.album } : {}),
       durationSeconds: Number(t.duration_seconds || 0),
       durationLabel: t.duration_label || '0:00',
@@ -850,7 +856,7 @@ export async function fetchQueueSuggestionsNative(
       .map((t) => ({
         id: t.id,
         title: t.title || 'Untitled Track',
-        artist: t.artist || 'Unknown Artist',
+        artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
         ...(t.album ? { album: t.album } : {}),
         durationSeconds: Number(t.duration_seconds || 0),
         durationLabel: t.duration_label || '0:00',
@@ -908,7 +914,7 @@ export async function fetchHomeFeedNative(
     const tracks: Track[] = (res.tracks || []).map((t) => ({
       id: t.id,
       title: t.title || 'Untitled Track',
-      artist: t.artist || 'Unknown Artist',
+      artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
       ...(t.album ? { album: t.album } : {}),
       durationSeconds: Number(t.duration_seconds || 0),
       durationLabel: t.duration_label || '0:00',
@@ -983,7 +989,7 @@ export async function fetchSearchNative(
     const tracks: Track[] = (res.tracks || []).map((t) => ({
       id: t.id,
       title: t.title || 'Untitled Track',
-      artist: t.artist || 'Unknown Artist',
+      artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
       ...(t.album ? { album: t.album } : {}),
       durationSeconds: Number(t.duration_seconds || 0),
       durationLabel: t.duration_label || '0:00',
@@ -996,7 +1002,7 @@ export async function fetchSearchNative(
     }));
     const artists = (res.artists || []).map((a) => ({
       id: a.id,
-      name: a.name,
+      name: stripTopicSuffix(a.name) || a.name,
       thumbnail: upgradeThumbnailUrl(a.thumbnail),
       ...(a.subscriber_text ? { subscriberText: a.subscriber_text } : {}),
     }));
@@ -1010,6 +1016,97 @@ export async function fetchSearchNative(
     return null;
   }
 }
+
+export async function fetchArtistDetailsNative(
+  params: { id?: string; name?: string },
+  customProxyUrl?: string
+): Promise<ArtistDetails | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{
+      id: string;
+      name: string;
+      thumbnail: string;
+      banner_url: string;
+      description: string;
+      subscriber_text: string;
+      top_tracks: Array<{
+        id: string;
+        title: string;
+        artist: string;
+        album?: string | null;
+        duration_seconds: number;
+        duration_label: string;
+        thumbnail: string;
+        source: string;
+      }>;
+      albums: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+      playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+      related_artists: Array<{
+        id: string;
+        name: string;
+        thumbnail: string;
+        subscriber_text?: string | null;
+      }>;
+      source: string;
+    }>('vault_fetch_artist_details', {
+      id: params.id || null,
+      name: params.name || null,
+      customProxyUrl: customProxyUrl || null,
+    });
+
+    if (!res) return null;
+
+    const topTracks: Track[] = (res.top_tracks || []).map((t) => ({
+      id: t.id,
+      title: t.title || 'Untitled Track',
+      artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
+      ...(t.album ? { album: t.album } : {}),
+      durationSeconds: Number(t.duration_seconds || 0),
+      durationLabel: t.duration_label || '0:00',
+      thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+    }));
+
+    const albums = (res.albums || []).map((al) => ({
+      ...al,
+      thumbnail: upgradeThumbnailUrl(al.thumbnail),
+    }));
+
+    const playlists = (res.playlists || []).map((pl) => ({
+      ...pl,
+      thumbnail: upgradeThumbnailUrl(pl.thumbnail),
+    }));
+
+    const relatedArtists = (res.related_artists || []).map((ra) => ({
+      id: ra.id,
+      name: stripTopicSuffix(ra.name) || ra.name,
+      thumbnail: upgradeAvatarUrl(ra.thumbnail),
+      ...(ra.subscriber_text ? { subscriberText: ra.subscriber_text } : {}),
+    }));
+
+    const cleanName = stripTopicSuffix(res.name) || res.name || 'Artist';
+    const thumb = upgradeAvatarUrl(res.thumbnail || '') || topTracks[0]?.thumbnail || '';
+    const banner = upgradeThumbnailUrl(res.banner_url || '') || thumb;
+
+    return {
+      id: res.id || params.id || cleanName,
+      name: cleanName,
+      thumbnail: thumb,
+      bannerUrl: banner,
+      description: res.description || '',
+      subscriberText: res.subscriber_text || '',
+      topTracks,
+      albums,
+      playlists,
+      relatedArtists,
+      source: res.source || 'ytmusic',
+    };
+  } catch {
+    return null;
+  }
+}
+
 
 
 

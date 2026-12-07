@@ -15,9 +15,17 @@ import {
   Search,
   Shuffle,
   Trash2,
+  User as UserIcon,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { LikedTrackEntry, PageId, Track, UserPlaylist, VaultStats } from '../../types/music';
+import type {
+  LikedTrackEntry,
+  PageId,
+  SubscribedArtist,
+  Track,
+  UserPlaylist,
+  VaultStats,
+} from '../../types/music';
 import { formatBytes } from '../../utils/format';
 import { ArtworkImage } from '../ArtworkImage';
 
@@ -25,6 +33,7 @@ interface LibraryPageProps {
   likedEntries: LikedTrackEntry[];
   userPlaylists: UserPlaylist[];
   recentTracks: Track[];
+  subscribedArtists?: SubscribedArtist[];
   vaultStats: VaultStats | null;
   currentTrackId?: string;
   isPlaying: boolean;
@@ -37,6 +46,7 @@ interface LibraryPageProps {
   onNavigate: (page: PageId) => void;
   onOpenSearch: () => void;
   onSelectPlaylist: (playlistId: string) => void;
+  onOpenArtist?: (artist: { id?: string; name: string }) => void;
   onRemoveFromRecent?: (trackId: string) => void;
   onClearAllRecent?: () => void;
   isLoggedIn?: boolean;
@@ -45,6 +55,7 @@ interface LibraryPageProps {
   onOpenAuth?: () => void;
   monochromeArtwork: boolean;
 }
+
 
 type SortMode = 'recent' | 'title' | 'artist';
 
@@ -62,6 +73,7 @@ export function LibraryPage({
   likedEntries,
   userPlaylists,
   recentTracks,
+  subscribedArtists = [],
   vaultStats,
   currentTrackId,
   isPlaying,
@@ -74,6 +86,7 @@ export function LibraryPage({
   onNavigate,
   onOpenSearch,
   onSelectPlaylist,
+  onOpenArtist,
   onRemoveFromRecent,
   onClearAllRecent,
   isLoggedIn = true,
@@ -86,6 +99,7 @@ export function LibraryPage({
   const [sortMode, setSortMode] = useState<SortMode>('recent');
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
+
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -166,6 +180,13 @@ export function LibraryPage({
     return list;
   }, [filterText, recentTracks, sortMode]);
 
+  const filteredArtists = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    const list = subscribedArtists || [];
+    if (!q) return list;
+    return list.filter((a) => a.name.toLowerCase().includes(q));
+  }, [filterText, subscribedArtists]);
+
   const playableTracks = filteredRecentTracks.length > 0 ? filteredRecentTracks : combinedLibraryTracks;
   const isLibraryPlaying = isPlaying && playableTracks.some((t) => t.id === currentTrackId);
   const isLikedPlaying = isPlaying && likedTracks.some((t) => t.id === currentTrackId);
@@ -242,6 +263,8 @@ export function LibraryPage({
                 {' · '}
                 {userPlaylists.length} {userPlaylists.length === 1 ? 'playlist' : 'playlists'}
                 {' · '}
+                {subscribedArtists.length} {subscribedArtists.length === 1 ? 'artist' : 'artists'}
+                {' · '}
                 {cachedOfflineCount} downloaded
                 {' · '}
                 {formatBytes(vaultStats?.total_encrypted_bytes || 0)}
@@ -294,6 +317,20 @@ export function LibraryPage({
                 <ListMusic className="w-3.5 h-3.5" />
                 <span>Playlists</span>
               </button>
+
+              {subscribedArtists.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const el = document.getElementById('subscribed-artists-section');
+                    el?.scrollIntoView({ behavior: 'smooth' });
+                  }}
+                  className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <UserIcon className="w-3.5 h-3.5" />
+                  <span>Artists ({subscribedArtists.length})</span>
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -484,6 +521,62 @@ export function LibraryPage({
                   );
                 })}
               </div>
+            </section>
+          )}
+
+          {/* Subscribed Artists Section */}
+          {subscribedArtists.length > 0 && (
+            <section id="subscribed-artists-section" className="flex flex-col gap-3">
+              <div className="flex items-center justify-between px-1">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Subscribed Artists
+                  </h2>
+                  <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                    {filteredArtists.length} {filteredArtists.length === 1 ? 'artist' : 'artists'}
+                  </span>
+                </div>
+              </div>
+
+              {filteredArtists.length === 0 ? (
+                <div className="p-6 rounded-2xl bg-black/35 border border-white/[0.06] text-center text-xs text-zinc-400">
+                  No subscribed artists match &ldquo;{filterText}&rdquo;.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                  {filteredArtists.map((artist) => {
+                    return (
+                      <button
+                        key={artist.id || artist.name}
+                        type="button"
+                        onClick={() => onOpenArtist?.({ id: artist.id, name: artist.name })}
+                        className="group flex flex-col items-center text-center p-2 rounded-xl hover:bg-white/[0.06] transition-all duration-200 cursor-pointer"
+                      >
+                        <div className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden bg-white/10 mb-2.5 shadow-md group-hover:scale-105 transition-transform duration-200">
+                          {artist.thumbnail ? (
+                            <ArtworkImage
+                              src={artist.thumbnail}
+                              alt={artist.name}
+                              className="w-full h-full object-cover rounded-full"
+                              monochrome={monochromeArtwork}
+                            />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center bg-zinc-800 text-zinc-400">
+                              <UserIcon className="w-8 h-8" />
+                            </div>
+                          )}
+                        </div>
+                        <p className="text-xs font-medium text-white truncate max-w-full group-hover:text-[#E4F0CC] transition-colors">
+                          {artist.name}
+                        </p>
+                        <p className="text-[11px] text-zinc-400 truncate max-w-full mt-0.5">
+                          {artist.subscriberText || 'Artist'}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           )}
 

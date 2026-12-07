@@ -18,6 +18,7 @@ import type {
   Track,
   UserPlaylist,
 } from '../../types/music';
+import { stripTopicSuffix } from '../../utils/format';
 import { ArtworkImage } from '../ArtworkImage';
 
 interface ArtistPageProps {
@@ -40,7 +41,10 @@ interface ArtistPageProps {
   isLoggedIn: boolean;
   onOpenAuth: () => void;
   monochromeArtwork: boolean;
+  isSubscribed?: boolean;
+  onToggleSubscribe?: () => void;
 }
+
 
 export function ArtistPage({
   artistName,
@@ -62,7 +66,10 @@ export function ArtistPage({
   isLoggedIn,
   onOpenAuth,
   monochromeArtwork,
+  isSubscribed = false,
+  onToggleSubscribe,
 }: ArtistPageProps) {
+
   const [showAllSongs, setShowAllSongs] = useState(false);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -114,7 +121,8 @@ export function ArtistPage({
     onPlayTrack(shuffled[0], shuffled);
   };
 
-  const displayTitle = details?.name || artistName;
+  const rawDisplayTitle = details?.name || artistName;
+  const displayTitle = stripTopicSuffix(rawDisplayTitle) || rawDisplayTitle;
   const heroArt = details?.bannerUrl || details?.thumbnail;
 
   return (
@@ -204,8 +212,8 @@ export function ArtistPage({
                   </div>
                 )}
 
-                {topTracks.length > 0 && (
-                  <div className="flex items-center gap-2.5 mt-3">
+                <div className="flex items-center gap-2.5 mt-3 flex-wrap">
+                  {topTracks.length > 0 && (
                     <button
                       type="button"
                       onClick={handlePlayAll}
@@ -218,7 +226,43 @@ export function ArtistPage({
                       )}
                       <span>{isArtistPlaying ? 'Pause' : 'Play'}</span>
                     </button>
+                  )}
 
+                  {onToggleSubscribe && (
+                    <button
+                      type="button"
+                      onClick={onToggleSubscribe}
+                      title={
+                        isSubscribed
+                          ? 'Subscribed to artist • Added to Library'
+                          : 'Subscribe to artist • Add to Library'
+                      }
+                      aria-label={
+                        isSubscribed
+                          ? `Subscribed to ${displayTitle}`
+                          : `Subscribe to ${displayTitle}`
+                      }
+                      className={`h-9 px-4 rounded-full text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-all ${
+                        isSubscribed
+                          ? 'bg-white/15 text-white hover:bg-white/20 border border-white/20'
+                          : 'bg-[#242424] hover:bg-[#303030] text-white hover:text-white border border-transparent'
+                      }`}
+                    >
+                      {isSubscribed ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Subscribed</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Subscribe</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+
+                  {topTracks.length > 0 && (
                     <button
                       type="button"
                       onClick={handleShuffle}
@@ -227,8 +271,9 @@ export function ArtistPage({
                       <Shuffle className="w-3.5 h-3.5" />
                       <span>Shuffle</span>
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
+
               </div>
             </div>
           )}
@@ -326,7 +371,10 @@ export function ArtistPage({
                           <div className="min-w-0 flex-1">
                             <p className="text-[13px] font-medium text-white truncate">{track.title}</p>
                             <p className="text-xs text-[#9E9E9E] truncate mt-0.5">
-                              {track.album ? `${track.artist} • ${track.album}` : track.artist}
+                              {(() => {
+                                const cleanTrackArtist = stripTopicSuffix(track.artist) || track.artist;
+                                return track.album ? `${cleanTrackArtist} • ${track.album}` : cleanTrackArtist;
+                              })()}
                             </p>
                           </div>
                         </button>
@@ -505,23 +553,25 @@ export function ArtistPage({
                   Fans Might Also Like
                 </h2>
                 <div className="flex gap-3 overflow-x-auto overscroll-x-contain no-scrollbar pb-1">
-                  {relatedArtists.map((ra) => (
+                  {relatedArtists.map((ra) => {
+                    const cleanRaName = stripTopicSuffix(ra.name) || ra.name;
+                    return (
                     <button
                       key={ra.id}
                       type="button"
-                      onClick={() => onOpenArtist({ id: ra.id, name: ra.name })}
+                      onClick={() => onOpenArtist({ id: ra.id, name: cleanRaName })}
                       className="group w-[140px] shrink-0 p-2 rounded-xl hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col items-center text-center gap-2"
                     >
                       <div className="w-[112px] h-[112px] rounded-full overflow-hidden bg-[#1D1D1D] border border-white/5">
                         <ArtworkImage
                           src={ra.thumbnail}
-                          alt={ra.name}
+                          alt={cleanRaName}
                           className="w-full h-full object-cover"
                           monochrome={monochromeArtwork}
                         />
                       </div>
                       <div className="w-full min-w-0">
-                        <p className="text-[13px] font-medium text-white truncate">{ra.name}</p>
+                        <p className="text-[13px] font-medium text-white truncate">{cleanRaName}</p>
                         {ra.subscriberText && (
                           <p className="text-[11px] text-[#9E9E9E] truncate mt-0.5">
                             {ra.subscriberText}
@@ -529,7 +579,8 @@ export function ArtistPage({
                         )}
                       </div>
                     </button>
-                  ))}
+                    );
+                  })}
                 </div>
               </section>
             )}

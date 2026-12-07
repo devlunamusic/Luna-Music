@@ -96,6 +96,15 @@ export interface UserPlaylist {
   sourcePlaylistId?: string;
 }
 
+export interface SubscribedArtist {
+  id: string;
+  name: string;
+  thumbnail?: string;
+  subscriberText?: string;
+  subscribedAt: number;
+}
+
+
 export interface VaultStats {
   runtime: string;
   cipher: string;

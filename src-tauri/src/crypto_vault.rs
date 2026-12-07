@@ -12,7 +12,10 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,6 +28,19 @@ const MAX_YTDLP_BYTES: usize = 65 * 1024 * 1024; // 65 MB safety cap
 
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
+static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> = OnceLock::new();
+
+fn strip_topic_suffix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [" - topic", " – topic", " — topic", "- topic"] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VaultStats {
@@ -276,8 +292,9 @@ fn decrypt_bytes(master_key: &[u8; 32], aad: &[u8], blob: &[u8]) -> Result<Vec<u
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout_secs))
+        .pool_max_idle_per_host(8)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
@@ -483,6 +500,10 @@ fn save_encrypted_audio_files(
 }
 
 fn consolidate_audio_cache(audio_dir: &Path) {
+    let flag = AUDIO_CONSOLIDATED.get_or_init(|| AtomicBool::new(false));
+    if flag.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(audio_dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -694,6 +715,17 @@ fn pick_innertube_audio_candidates(
 }
 
 async fn fetch_youtube_visitor_data(client: &reqwest::Client) -> Option<String> {
+    let cache = VISITOR_DATA_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    let now = now_millis();
+    {
+        let guard = cache.read().await;
+        if let Some((ref vd, expires_at)) = *guard {
+            if expires_at > now && !vd.is_empty() {
+                return Some(vd.clone());
+            }
+        }
+    }
+
     let body = serde_json::json!({
         "context": {
             "client": {
@@ -704,23 +736,33 @@ async fn fetch_youtube_visitor_data(client: &reqwest::Client) -> Option<String> 
             }
         }
     });
-    let resp = client
-        .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("Origin", "https://www.youtube.com")
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
+    let resp = tokio::time::timeout(
+        Duration::from_millis(2500),
+        client
+            .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("Origin", "https://www.youtube.com")
+            .json(&body)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let json: serde_json::Value = resp.json().await.ok()?;
-    json.pointer("/responseContext/visitorData")
+    let vd = json
+        .pointer("/responseContext/visitorData")
         .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .map(|s| s.to_string())?;
+
+    let mut guard = cache.write().await;
+    *guard = Some((vd.clone(), now_millis().saturating_add(15 * 60 * 1000)));
+    Some(vd)
 }
 
+#[derive(Clone, Copy)]
 struct InnertubeClientProfile {
     name: &'static str,
     version: &'static str,
@@ -733,128 +775,159 @@ struct InnertubeClientProfile {
     android_sdk: Option<u32>,
 }
 
+async fn fetch_innertube_player_candidates(
+    api_client: &reqwest::Client,
+    track_id: &str,
+    quality: &str,
+    visitor_data: Option<&str>,
+    prof: InnertubeClientProfile,
+) -> Option<(&'static str, &'static str, Vec<(String, String)>)> {
+    let mut client_obj = serde_json::json!({
+        "clientName": prof.name,
+        "clientVersion": prof.version,
+        "hl": "en",
+        "gl": "US"
+    });
+    if let Some(map) = client_obj.as_object_mut() {
+        if let Some(vd) = visitor_data {
+            map.insert("visitorData".into(), serde_json::json!(vd));
+        }
+        if let Some(v) = prof.device_make {
+            map.insert("deviceMake".into(), serde_json::json!(v));
+        }
+        if let Some(v) = prof.device_model {
+            map.insert("deviceModel".into(), serde_json::json!(v));
+        }
+        if let Some(v) = prof.os_name {
+            map.insert("osName".into(), serde_json::json!(v));
+        }
+        if let Some(v) = prof.os_version {
+            map.insert("osVersion".into(), serde_json::json!(v));
+        }
+        if let Some(v) = prof.android_sdk {
+            map.insert("androidSdkVersion".into(), serde_json::json!(v));
+        }
+    }
+
+    let body = serde_json::json!({
+        "videoId": track_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "context": {
+            "client": client_obj
+        }
+    });
+
+    let mut req = api_client
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", prof.user_agent)
+        .header("Content-Type", "application/json")
+        .header("Origin", "https://www.youtube.com")
+        .header("Referer", "https://www.youtube.com/")
+        .header("X-YouTube-Client-Name", prof.id)
+        .header("X-YouTube-Client-Version", prof.version);
+    if let Some(vd) = visitor_data {
+        req = req.header("X-Goog-Visitor-Id", vd);
+    }
+
+    let resp = req.json(&body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let candidates = pick_innertube_audio_candidates(&json, quality);
+    if candidates.is_empty() {
+        None
+    } else {
+        Some((prof.name, prof.user_agent, candidates))
+    }
+}
+
 async fn try_innertube_download(
-    client: &reqwest::Client,
+    api_client: &reqwest::Client,
+    dl_client: &reqwest::Client,
     track_id: &str,
     quality: &str,
 ) -> Option<(Vec<u8>, String, String)> {
-    let visitor_data = fetch_youtube_visitor_data(client).await;
+    let visitor_data = fetch_youtube_visitor_data(api_client).await;
+    let vd_ref = visitor_data.as_deref();
 
-    let clients = [
-        InnertubeClientProfile {
-            name: "ANDROID_VR",
-            version: "1.60.19",
-            id: "28",
-            user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-            device_make: Some("Oculus"),
-            device_model: Some("Quest 3"),
-            os_name: Some("Android"),
-            os_version: Some("12L"),
-            android_sdk: Some(32),
-        },
-        InnertubeClientProfile {
-            name: "IOS",
-            version: "20.10.4",
-            id: "5",
-            user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-            device_make: Some("Apple"),
-            device_model: Some("iPhone16,2"),
-            os_name: Some("iPhone"),
-            os_version: Some("18.3.2.22D82"),
-            android_sdk: None,
-        },
-        InnertubeClientProfile {
-            name: "ANDROID_MUSIC",
-            version: "8.05.51",
-            id: "21",
-            user_agent: "com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip",
-            device_make: Some("Google"),
-            device_model: Some("Pixel 8"),
-            os_name: Some("Android"),
-            os_version: Some("14"),
-            android_sdk: Some(34),
-        },
-        InnertubeClientProfile {
-            name: "ANDROID",
-            version: "20.10.38",
-            id: "3",
-            user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-            device_make: Some("Google"),
-            device_model: Some("Pixel 8"),
-            os_name: Some("Android"),
-            os_version: Some("14"),
-            android_sdk: Some(34),
-        },
-    ];
+    let p_vr = InnertubeClientProfile {
+        name: "ANDROID_VR",
+        version: "1.60.19",
+        id: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        os_name: Some("Android"),
+        os_version: Some("12L"),
+        android_sdk: Some(32),
+    };
+    let p_ios = InnertubeClientProfile {
+        name: "IOS",
+        version: "20.10.4",
+        id: "5",
+        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+        device_make: Some("Apple"),
+        device_model: Some("iPhone16,2"),
+        os_name: Some("iPhone"),
+        os_version: Some("18.3.2.22D82"),
+        android_sdk: None,
+    };
+    let p_music = InnertubeClientProfile {
+        name: "ANDROID_MUSIC",
+        version: "8.05.51",
+        id: "21",
+        user_agent: "com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip",
+        device_make: Some("Google"),
+        device_model: Some("Pixel 8"),
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        android_sdk: Some(34),
+    };
 
-    for prof in clients {
-        let mut client_obj = serde_json::json!({
-            "clientName": prof.name,
-            "clientVersion": prof.version,
-            "hl": "en",
-            "gl": "US"
-        });
-        if let Some(map) = client_obj.as_object_mut() {
-            if let Some(ref vd) = visitor_data {
-                map.insert("visitorData".into(), serde_json::json!(vd));
-            }
-            if let Some(v) = prof.device_make {
-                map.insert("deviceMake".into(), serde_json::json!(v));
-            }
-            if let Some(v) = prof.device_model {
-                map.insert("deviceModel".into(), serde_json::json!(v));
-            }
-            if let Some(v) = prof.os_name {
-                map.insert("osName".into(), serde_json::json!(v));
-            }
-            if let Some(v) = prof.os_version {
-                map.insert("osVersion".into(), serde_json::json!(v));
-            }
-            if let Some(v) = prof.android_sdk {
-                map.insert("androidSdkVersion".into(), serde_json::json!(v));
-            }
-        }
+    // Probe the 3 primary Innertube audio clients concurrently
+    let (r_vr, r_ios, r_music) = tokio::join!(
+        fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_vr),
+        fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_ios),
+        fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_music),
+    );
 
-        let body = serde_json::json!({
-            "videoId": track_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-            "context": {
-                "client": client_obj
-            }
-        });
-
-        let mut req = client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", prof.user_agent)
-            .header("Content-Type", "application/json")
-            .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .header("X-YouTube-Client-Name", prof.id)
-            .header("X-YouTube-Client-Version", prof.version);
-        if let Some(ref vd) = visitor_data {
-            req = req.header("X-Goog-Visitor-Id", vd.as_str());
-        }
-
-        let resp = match req.json(&body).send().await {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
-
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let candidates = pick_innertube_audio_candidates(&json, quality);
-        for (url, mime) in candidates.into_iter().take(4) {
+    for res in [r_vr, r_ios, r_music].into_iter().flatten() {
+        let (prof_name, ua, candidates) = res;
+        for (url, mime) in candidates.into_iter().take(2) {
             if let Ok((bytes, resolved_mime)) =
-                download_audio_url(client, &url, false, Some(&mime), Some(prof.user_agent)).await
+                download_audio_url(dl_client, &url, false, Some(&mime), Some(ua)).await
             {
-                return Some((bytes, resolved_mime, format!("innertube_{}", prof.name)));
+                return Some((bytes, resolved_mime, format!("innertube_{prof_name}")));
             }
         }
     }
+
+    // Fallback to standard ANDROID profile only if none of the 3 above succeeded
+    let p_android = InnertubeClientProfile {
+        name: "ANDROID",
+        version: "20.10.38",
+        id: "3",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        device_make: Some("Google"),
+        device_model: Some("Pixel 8"),
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        android_sdk: Some(34),
+    };
+    if let Some((prof_name, ua, candidates)) =
+        fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_android).await
+    {
+        for (url, mime) in candidates.into_iter().take(2) {
+            if let Ok((bytes, resolved_mime)) =
+                download_audio_url(dl_client, &url, false, Some(&mime), Some(ua)).await
+            {
+                return Some((bytes, resolved_mime, format!("innertube_{prof_name}")));
+            }
+        }
+    }
+
     None
 }
 
@@ -863,16 +936,15 @@ fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
         "piped_kavin" => vec![
             "https://pipedapi.kavin.rocks",
             "https://api.piped.private.coffee",
-            "https://pipedapi.ducks.party",
+            "https://pipedapi.adminforge.de",
         ],
         "piped_adminforge" => vec![
             "https://pipedapi.adminforge.de",
             "https://api.piped.private.coffee",
-            "https://pipedapi.ducks.party",
+            "https://pipedapi.kavin.rocks",
         ],
         _ => vec![
             "https://api.piped.private.coffee",
-            "https://pipedapi.ducks.party",
             "https://pipedapi.adminforge.de",
             "https://pipedapi.kavin.rocks",
         ],
@@ -921,96 +993,126 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
     candidates.into_iter().map(|c| (c.2, c.3)).collect()
 }
 
+async fn probe_piped_node(
+    api_client: &reqwest::Client,
+    node: &'static str,
+    track_id: &str,
+    quality: &str,
+) -> Option<(&'static str, Vec<(String, String)>)> {
+    let endpoint = format!("{node}/streams/{track_id}");
+    let resp = api_client
+        .get(&endpoint)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let candidates = pick_piped_audio_candidates(&json, quality);
+    if candidates.is_empty() {
+        None
+    } else {
+        Some((node, candidates))
+    }
+}
+
+async fn probe_invidious_node(
+    api_client: &reqwest::Client,
+    node: &'static str,
+    track_id: &str,
+) -> Option<(&'static str, Vec<(String, String)>)> {
+    let endpoint = format!("{node}/api/v1/videos/{track_id}");
+    let resp = api_client
+        .get(&endpoint)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let adaptive = json.get("adaptiveFormats")?.as_array()?;
+    let mut candidates: Vec<(i64, bool, String, String)> = Vec::new();
+    for fmt in adaptive {
+        let mime_full = fmt
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !mime_full.starts_with("audio/") {
+            continue;
+        }
+        let url = match fmt.get("url").and_then(|v| v.as_str()) {
+            Some(u) if u.starts_with("https://") => u.to_string(),
+            _ => continue,
+        };
+        let mime = mime_full
+            .split(';')
+            .next()
+            .unwrap_or("audio/mp4")
+            .trim()
+            .to_string();
+        let bitrate = fmt
+            .get("bitrate")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
+            .unwrap_or(128000);
+        let is_mp4 = mime.contains("mp4");
+        candidates.push((bitrate, is_mp4, url, mime));
+    }
+    candidates.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    let list: Vec<(String, String)> = candidates.into_iter().map(|c| (c.2, c.3)).collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some((node, list))
+    }
+}
+
 async fn try_piped_download(
-    client: &reqwest::Client,
+    api_client: &reqwest::Client,
+    dl_client: &reqwest::Client,
     track_id: &str,
     preset: &str,
     quality: &str,
 ) -> Option<(Vec<u8>, String, String)> {
-    for node in piped_nodes_for_preset(preset) {
-        let endpoint = format!("{node}/streams/{track_id}");
-        let resp = match client
-            .get(&endpoint)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
+    let nodes = piped_nodes_for_preset(preset);
+    let n0 = nodes.first().copied().unwrap_or("https://api.piped.private.coffee");
+    let n1 = nodes.get(1).copied().unwrap_or("https://pipedapi.adminforge.de");
+    let n2 = nodes.get(2).copied().unwrap_or("https://pipedapi.kavin.rocks");
 
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-
-        let candidates = pick_piped_audio_candidates(&json, quality);
-        for (url, mime) in candidates.into_iter().take(3) {
+    // Probe all Piped nodes concurrently with fast 5s timeout
+    let (p0, p1, p2) = tokio::join!(
+        probe_piped_node(api_client, n0, track_id, quality),
+        probe_piped_node(api_client, n1, track_id, quality),
+        probe_piped_node(api_client, n2, track_id, quality),
+    );
+    for (node, candidates) in [p0, p1, p2].into_iter().flatten() {
+        for (url, mime) in candidates.into_iter().take(2) {
             if let Ok((bytes, resolved_mime)) =
-                download_audio_url(client, &url, false, Some(&mime), None).await
+                download_audio_url(dl_client, &url, false, Some(&mime), None).await
             {
                 return Some((bytes, resolved_mime, node.to_string()));
             }
         }
     }
 
-    let invidious_nodes = [
-        "https://inv.nadeko.net",
-        "https://invidious.nerdvpn.de",
-        "https://yewtu.be",
-    ];
-    for node in invidious_nodes {
-        let endpoint = format!("{node}/api/v1/videos/{track_id}");
-        let resp = match client
-            .get(&endpoint)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            _ => continue,
-        };
-        let json: serde_json::Value = match resp.json().await {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if let Some(adaptive) = json.get("adaptiveFormats").and_then(|v| v.as_array()) {
-            let mut candidates: Vec<(i64, bool, String, String)> = Vec::new();
-            for fmt in adaptive {
-                let mime_full = fmt
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                if !mime_full.starts_with("audio/") {
-                    continue;
-                }
-                let url = match fmt.get("url").and_then(|v| v.as_str()) {
-                    Some(u) if u.starts_with("https://") => u.to_string(),
-                    _ => continue,
-                };
-                let mime = mime_full
-                    .split(';')
-                    .next()
-                    .unwrap_or("audio/mp4")
-                    .trim()
-                    .to_string();
-                let bitrate = fmt
-                    .get("bitrate")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
-                    .unwrap_or(128000);
-                let is_mp4 = mime.contains("mp4");
-                candidates.push((bitrate, is_mp4, url, mime));
-            }
-            candidates.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-            for (_, _, url, mime) in candidates.into_iter().take(3) {
-                if let Ok((bytes, resolved_mime)) =
-                    download_audio_url(client, &url, false, Some(&mime), None).await
-                {
-                    return Some((bytes, resolved_mime, node.to_string()));
-                }
+    // Probe Invidious nodes concurrently if Piped failed
+    let (i0, i1, i2) = tokio::join!(
+        probe_invidious_node(api_client, "https://inv.nadeko.net", track_id),
+        probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id),
+        probe_invidious_node(api_client, "https://yewtu.be", track_id),
+    );
+    for (node, candidates) in [i0, i1, i2].into_iter().flatten() {
+        for (url, mime) in candidates.into_iter().take(2) {
+            if let Ok((bytes, resolved_mime)) =
+                download_audio_url(dl_client, &url, false, Some(&mime), None).await
+            {
+                return Some((bytes, resolved_mime, node.to_string()));
             }
         }
     }
@@ -1346,7 +1448,8 @@ pub async fn vault_download_liked_audio(
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
-    let client = build_http_client(120)?;
+    let api_client = build_http_client(6)?;
+    let dl_client = build_http_client(35)?;
 
     // 1. User-configured custom proxy server (if provided)
     if let Some(proxy_raw) = custom_proxy_url {
@@ -1356,7 +1459,7 @@ pub async fn vault_download_liked_audio(
                 "{trimmed}/api/newpipe/stream-audio/{id}?preset={preset_val}"
             );
             if let Ok((bytes, mime)) =
-                download_audio_url(&client, &proxy_stream, true, None, None).await
+                download_audio_url(&dl_client, &proxy_stream, true, None, None).await
             {
                 let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
                 return Ok(DownloadAudioResult {
@@ -1368,9 +1471,9 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2. Direct YouTube Innertube (ANDROID_VR, IOS, ANDROID_MUSIC, ANDROID + visitorData)
+    // 2. Direct YouTube Innertube (concurrent ANDROID_VR / IOS / ANDROID_MUSIC + cached visitorData)
     if let Some((bytes, mime, provider)) =
-        try_innertube_download(&client, id, &quality_val).await
+        try_innertube_download(&api_client, &dl_client, id, &quality_val).await
     {
         let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
         return Ok(DownloadAudioResult {
@@ -1380,9 +1483,9 @@ pub async fn vault_download_liked_audio(
         });
     }
 
-    // 3. Public Piped / Invidious extractor nodes fallback
+    // 3. Public Piped / Invidious extractor nodes fallback (concurrent probes)
     if let Some((bytes, mime, provider)) =
-        try_piped_download(&client, id, &preset_val, &quality_val).await
+        try_piped_download(&api_client, &dl_client, id, &preset_val, &quality_val).await
     {
         let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
         return Ok(DownloadAudioResult {
@@ -1393,7 +1496,7 @@ pub async fn vault_download_liked_audio(
     }
 
     // 4. Local silent yt-dlp desktop extractor fallback (handles cipher/n-challenge/PoToken)
-    match try_ytdlp_download(&client, id, &quality_val).await {
+    match try_ytdlp_download(&dl_client, id, &quality_val).await {
         Ok((bytes, mime, provider)) => {
             let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
             Ok(DownloadAudioResult {
@@ -2389,6 +2492,8 @@ fn parse_ytm_responsive_item(item: &serde_json::Value) -> Option<PlaylistTrackRe
     }
     if artist.is_empty() {
         artist = "Unknown Artist".to_string();
+    } else {
+        artist = strip_topic_suffix(&artist);
     }
 
     let thumbnail = pick_largest_thumb_from_node(item.get("thumbnail"), Some(&video_id));
@@ -2436,6 +2541,7 @@ fn parse_yt_video_renderer(item: &serde_json::Value) -> Option<PlaylistTrackResu
             }
         }
     };
+    let artist = strip_topic_suffix(&artist);
     let dur_text = extract_yt_text(item.get("lengthText")).trim().to_string();
     let dur_sec = item
         .get("lengthSeconds")
@@ -2526,6 +2632,8 @@ fn parse_yt_lockup_item(lvm: &serde_json::Value) -> Option<PlaylistTrackResult> 
     }
     if artist.is_empty() {
         artist = "Unknown Artist".to_string();
+    } else {
+        artist = strip_topic_suffix(&artist);
     }
 
     let tvm = lvm
@@ -4244,14 +4352,12 @@ async fn execute_ytm_search_json(
                 || page_type == "MUSIC_PAGE_TYPE_ARTIST")
         {
             let flex_cols = item.get("flexColumns").and_then(|v| v.as_array());
-            let name = flex_cols
+            let name = strip_topic_suffix(&flex_cols
                 .and_then(|c| c.first())
                 .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
                 .and_then(|r| r.get("text"))
                 .map(|t| extract_yt_text(Some(t)))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+                .unwrap_or_default());
             let raw_sub = flex_cols
                 .and_then(|c| c.get(1))
                 .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
@@ -4459,6 +4565,565 @@ pub async fn vault_fetch_search(
         tracks,
         playlists,
         artists,
+        source: "ytmusic_native".to_string(),
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ArtistDetailsResult {
+    pub id: String,
+    pub name: String,
+    pub thumbnail: String,
+    pub banner_url: String,
+    pub description: String,
+    pub subscriber_text: String,
+    pub top_tracks: Vec<PlaylistTrackResult>,
+    pub albums: Vec<HomePlaylistSummary>,
+    pub playlists: Vec<HomePlaylistSummary>,
+    pub related_artists: Vec<ArtistSummaryResult>,
+    pub source: String,
+}
+
+#[tauri::command]
+pub async fn vault_fetch_artist_details(
+    id: Option<String>,
+    name: Option<String>,
+    custom_proxy_url: Option<String>,
+) -> Result<ArtistDetailsResult, String> {
+    let raw_id = id.unwrap_or_default().trim().to_string();
+    let raw_name = name.unwrap_or_default().trim().to_string();
+    if raw_id.is_empty() && raw_name.is_empty() {
+        return Err("Artist id or name is required".into());
+    }
+
+    let stripped_name = strip_topic_suffix(&raw_name);
+    let first_part = stripped_name.split(',').next().unwrap_or(&stripped_name).trim();
+    let clean_name = {
+        let lower = first_part.to_ascii_lowercase();
+        let mut cut = first_part.len();
+        for pat in [" feat. ", " ft. ", " featuring "] {
+            if let Some(pos) = lower.find(pat) {
+                cut = cut.min(pos);
+            }
+        }
+        let s = first_part[..cut].trim();
+        if s.is_empty() { stripped_name.clone() } else { s.to_string() }
+    };
+
+    let client = build_http_client(12)?;
+
+    // 0. Optional user-configured custom proxy server
+    if let Some(proxy_raw) = custom_proxy_url {
+        let base = proxy_raw.trim().trim_end_matches('/');
+        if !base.is_empty() {
+            let url_str = format!("{base}/api/newpipe/artist");
+            if let Ok(mut parsed_url) = validate_external_url(&url_str, true) {
+                {
+                    let mut qp = parsed_url.query_pairs_mut();
+                    if !raw_id.is_empty() {
+                        qp.append_pair("id", &raw_id);
+                    }
+                    if !clean_name.is_empty() {
+                        qp.append_pair("name", &clean_name);
+                    }
+                }
+                if let Ok(resp) = client
+                    .get(parsed_url)
+                    .header("Accept", "application/json")
+                    .send()
+                    .await
+                {
+                    if resp.status().is_success() {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            let parse_pl_arr = |key: &str| -> Vec<HomePlaylistSummary> {
+                                json.get(key)
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|p| {
+                                                let pid = p.get("id")?.as_str()?.to_string();
+                                                let title = p.get("title")?.as_str()?.to_string();
+                                                Some(HomePlaylistSummary {
+                                                    id: pid,
+                                                    title,
+                                                    subtitle: p
+                                                        .get("subtitle")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string(),
+                                                    thumbnail: p
+                                                        .get("thumbnail")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or("")
+                                                        .to_string(),
+                                                })
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            let top_tracks: Vec<PlaylistTrackResult> = json
+                                .get("topTracks")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| {
+                                            let tid = t.get("id")?.as_str()?.to_string();
+                                            if !is_valid_yt_video_id(&tid) {
+                                                return None;
+                                            }
+                                            Some(PlaylistTrackResult {
+                                                id: tid,
+                                                title: t.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string(),
+                                                artist: strip_topic_suffix(t.get("artist").and_then(|v| v.as_str()).unwrap_or("Artist")),
+                                                album: t.get("album").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                                duration_seconds: t.get("durationSeconds").and_then(|v| v.as_u64()).unwrap_or(0),
+                                                duration_label: t.get("durationLabel").and_then(|v| v.as_str()).unwrap_or("0:00").to_string(),
+                                                thumbnail: t.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                source: "ytmusic".to_string(),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let related_artists: Vec<ArtistSummaryResult> = json
+                                .get("relatedArtists")
+                                .and_then(|v| v.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|a| {
+                                            let aid = a.get("id")?.as_str()?.to_string();
+                                            let aname = strip_topic_suffix(a.get("name")?.as_str()?);
+                                            Some(ArtistSummaryResult {
+                                                id: aid,
+                                                name: aname,
+                                                thumbnail: a.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                                subscriber_text: a.get("subscriberText").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            return Ok(ArtistDetailsResult {
+                                id: json.get("id").and_then(|v| v.as_str()).unwrap_or(&raw_id).to_string(),
+                                name: strip_topic_suffix(json.get("name").and_then(|v| v.as_str()).unwrap_or(&clean_name)),
+                                thumbnail: json.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                banner_url: json.get("bannerUrl").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                description: json.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                subscriber_text: json.get("subscriberText").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                                top_tracks,
+                                albums: parse_pl_arr("albums"),
+                                playlists: parse_pl_arr("playlists"),
+                                related_artists,
+                                source: "proxy_server".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut channel_id = if raw_id.starts_with("UC") && raw_id.len() >= 12 {
+        raw_id.clone()
+    } else {
+        String::new()
+    };
+    let mut resolved_name = if !clean_name.is_empty() {
+        clean_name.clone()
+    } else {
+        raw_id.clone()
+    };
+    let mut thumbnail = String::new();
+    let mut banner_url = String::new();
+    let mut description = String::new();
+    let mut subscriber_text = String::new();
+
+    if channel_id.is_empty() && !clean_name.is_empty() {
+        let (_, _, ytm_artists) = execute_ytm_search_json(&client, &clean_name, "artists").await;
+        let target_lower = clean_name.to_ascii_lowercase();
+        let best = ytm_artists
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == target_lower)
+            .or_else(|| ytm_artists.first());
+        if let Some(a) = best {
+            channel_id = a.id.clone();
+            if !a.name.is_empty() {
+                resolved_name = strip_topic_suffix(&a.name);
+            }
+            if !a.thumbnail.is_empty() {
+                thumbnail = a.thumbnail.clone();
+            }
+            if let Some(ref st) = a.subscriber_text {
+                subscriber_text = st.clone();
+            }
+        }
+    }
+
+    let mut top_tracks: Vec<PlaylistTrackResult> = Vec::new();
+    let mut track_idx_by_id: HashMap<String, usize> = HashMap::new();
+    let mut albums: Vec<HomePlaylistSummary> = Vec::new();
+    let mut playlists: Vec<HomePlaylistSummary> = Vec::new();
+    let mut seen_playlist_ids: HashSet<String> = HashSet::new();
+    let mut related_artists: Vec<ArtistSummaryResult> = Vec::new();
+    let mut seen_related_ids: HashSet<String> = HashSet::new();
+
+    let push_track = |t: PlaylistTrackResult,
+                      list: &mut Vec<PlaylistTrackResult>,
+                      idx_map: &mut HashMap<String, usize>| {
+        if !is_valid_yt_video_id(&t.id) {
+            return;
+        }
+        if let Some(&idx) = idx_map.get(&t.id) {
+            if list[idx].duration_seconds == 0 && t.duration_seconds > 0 {
+                list[idx].duration_seconds = t.duration_seconds;
+                list[idx].duration_label = t.duration_label;
+            }
+            if list[idx].album.is_none() && t.album.is_some() {
+                list[idx].album = t.album;
+            }
+            return;
+        }
+        idx_map.insert(t.id.clone(), list.len());
+        list.push(t);
+    };
+
+    let parse_ytm_artist_page =
+        |ytm_page: &serde_json::Value,
+         current_channel_id: &str,
+         resolved_name: &mut String,
+         thumbnail: &mut String,
+         banner_url: &mut String,
+         description: &mut String,
+         subscriber_text: &mut String,
+         top_tracks: &mut Vec<PlaylistTrackResult>,
+         track_idx_by_id: &mut HashMap<String, usize>,
+         albums: &mut Vec<HomePlaylistSummary>,
+         playlists: &mut Vec<HomePlaylistSummary>,
+         seen_playlist_ids: &mut HashSet<String>,
+         related_artists: &mut Vec<ArtistSummaryResult>,
+         seen_related_ids: &mut HashSet<String>|
+         -> Option<String> {
+            let mut headers = Vec::new();
+            collect_objects_by_key(ytm_page, "musicImmersiveHeaderRenderer", &mut headers);
+            collect_objects_by_key(ytm_page, "musicVisualHeaderRenderer", &mut headers);
+            collect_objects_by_key(ytm_page, "c4TabbedHeaderRenderer", &mut headers);
+            for h in headers {
+                let raw_title = strip_topic_suffix(&extract_yt_text(h.get("title")));
+                if !raw_title.is_empty() {
+                    *resolved_name = raw_title;
+                }
+                let desc = extract_yt_text(h.get("description")).trim().to_string();
+                if !desc.is_empty() && description.is_empty() {
+                    *description = desc;
+                }
+                let thumb_node = h
+                    .get("thumbnail")
+                    .or_else(|| h.get("foregroundThumbnail"))
+                    .or_else(|| h.get("banner"))
+                    .or_else(|| h.get("avatar"));
+                let art = pick_largest_thumb_from_node(thumb_node, None);
+                if !art.is_empty() {
+                    if banner_url.is_empty() {
+                        *banner_url = art.clone();
+                    }
+                    if thumbnail.is_empty() {
+                        *thumbnail = normalize_avatar_url(&art);
+                    }
+                }
+                let sub_btn = h
+                    .get("subscriptionButton")
+                    .and_then(|s| s.get("subscribeButtonRenderer"));
+                let sub_txt = sub_btn
+                    .and_then(|s| {
+                        let long = extract_yt_text(s.get("longSubscriberCountText")).trim().to_string();
+                        if !long.is_empty() {
+                            Some(long)
+                        } else {
+                            let short = extract_yt_text(s.get("subscriberCountText")).trim().to_string();
+                            if !short.is_empty() { Some(short) } else { None }
+                        }
+                    })
+                    .unwrap_or_else(|| extract_yt_text(h.get("subscriberCountText")).trim().to_string());
+                if !sub_txt.is_empty() && subscriber_text.is_empty() {
+                    *subscriber_text = sub_txt;
+                }
+            }
+
+            let mut shelves = Vec::new();
+            collect_objects_by_key(ytm_page, "musicShelfRenderer", &mut shelves);
+            let mut songs_browse_id: Option<String> = None;
+            for shelf in shelves {
+                let shelf_title = extract_yt_text(shelf.get("title")).trim().to_ascii_lowercase();
+                if let Some(contents) = shelf.get("contents").and_then(|v| v.as_array()) {
+                    for item in contents {
+                        if let Some(lr) = item.get("musicResponsiveListItemRenderer") {
+                            if let Some(mut parsed) = parse_ytm_responsive_item(lr) {
+                                if parsed.artist == "Unknown Artist" && !resolved_name.is_empty() {
+                                    parsed.artist = resolved_name.clone();
+                                }
+                                push_track(parsed, top_tracks, track_idx_by_id);
+                            }
+                        }
+                    }
+                }
+                if songs_browse_id.is_none()
+                    && (shelf_title.contains("song") || shelf_title == "top songs" || shelf_title.is_empty())
+                {
+                    if let Some(bid) = shelf
+                        .get("bottomEndpoint")
+                        .and_then(|b| b.get("browseEndpoint"))
+                        .and_then(|e| e.get("browseId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        songs_browse_id = Some(bid.to_string());
+                    }
+                }
+            }
+
+            let mut carousels = Vec::new();
+            collect_objects_by_key(ytm_page, "musicCarouselShelfRenderer", &mut carousels);
+            for shelf in carousels {
+                let shelf_title = extract_yt_text(
+                    shelf
+                        .get("header")
+                        .and_then(|h| h.get("musicCarouselShelfBasicHeaderRenderer"))
+                        .and_then(|r| r.get("title")),
+                )
+                .trim()
+                .to_ascii_lowercase();
+                let Some(contents) = shelf.get("contents").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for c in contents {
+                    let Some(two_row) = c.get("musicTwoRowItemRenderer") else {
+                        continue;
+                    };
+                    let browse_id = two_row
+                        .get("navigationEndpoint")
+                        .and_then(|n| n.get("browseEndpoint"))
+                        .and_then(|b| b.get("browseId"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+
+                    if browse_id.starts_with("UC") && browse_id.len() >= 12 {
+                        if browse_id != current_channel_id && seen_related_ids.insert(browse_id.to_string()) {
+                            let ra_name = strip_topic_suffix(&extract_yt_text(two_row.get("title")));
+                            let ra_thumb = normalize_avatar_url(&pick_largest_thumb_from_node(
+                                two_row.get("thumbnailRenderer"),
+                                None,
+                            ));
+                            let ra_sub = extract_yt_text(two_row.get("subtitle")).trim().to_string();
+                            if !ra_name.is_empty() {
+                                related_artists.push(ArtistSummaryResult {
+                                    id: browse_id.to_string(),
+                                    name: ra_name,
+                                    thumbnail: ra_thumb,
+                                    subscriber_text: if ra_sub.is_empty() { None } else { Some(ra_sub) },
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    if let Some(pl) = parse_two_row_playlist(two_row) {
+                        if seen_playlist_ids.insert(pl.id.clone()) {
+                            let is_album = pl.id.starts_with("MPREb_")
+                                || pl.id.starts_with("OLAK5uy_")
+                                || shelf_title.contains("album")
+                                || shelf_title.contains("single");
+                            if is_album {
+                                albums.push(pl);
+                            } else {
+                                playlists.push(pl);
+                            }
+                        }
+                    }
+                }
+            }
+
+            songs_browse_id
+        };
+
+    let mut songs_browse_id: Option<String> = None;
+    if !channel_id.is_empty() {
+        if let Some(ytm_page) = fetch_ytm_browse_json(&client, &channel_id, None).await {
+            songs_browse_id = parse_ytm_artist_page(
+                &ytm_page,
+                &channel_id,
+                &mut resolved_name,
+                &mut thumbnail,
+                &mut banner_url,
+                &mut description,
+                &mut subscriber_text,
+                &mut top_tracks,
+                &mut track_idx_by_id,
+                &mut albums,
+                &mut playlists,
+                &mut seen_playlist_ids,
+                &mut related_artists,
+                &mut seen_related_ids,
+            );
+        }
+    }
+
+    // If caller passed a non-YTMusic UC channel ID (such as a Topic channel) that lacks Albums/Playlists/Related Artists,
+    // resolve the official YouTube Music artist channel by name and browse it too.
+    if albums.is_empty() && playlists.is_empty() && related_artists.is_empty() && !resolved_name.is_empty() {
+        let (_, _, ytm_artists) = execute_ytm_search_json(&client, &resolved_name, "artists").await;
+        let target_lower = resolved_name.to_ascii_lowercase();
+        let best = ytm_artists
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == target_lower)
+            .or_else(|| ytm_artists.first());
+        if let Some(a) = best {
+            if a.id != channel_id {
+                channel_id = a.id.clone();
+                if !a.name.is_empty() {
+                    resolved_name = strip_topic_suffix(&a.name);
+                }
+                if thumbnail.is_empty() && !a.thumbnail.is_empty() {
+                    thumbnail = a.thumbnail.clone();
+                }
+                if subscriber_text.is_empty() {
+                    if let Some(ref st) = a.subscriber_text {
+                        subscriber_text = st.clone();
+                    }
+                }
+                if let Some(ytm_page) = fetch_ytm_browse_json(&client, &channel_id, None).await {
+                    let sbid = parse_ytm_artist_page(
+                        &ytm_page,
+                        &channel_id,
+                        &mut resolved_name,
+                        &mut thumbnail,
+                        &mut banner_url,
+                        &mut description,
+                        &mut subscriber_text,
+                        &mut top_tracks,
+                        &mut track_idx_by_id,
+                        &mut albums,
+                        &mut playlists,
+                        &mut seen_playlist_ids,
+                        &mut related_artists,
+                        &mut seen_related_ids,
+                    );
+                    if songs_browse_id.is_none() {
+                        songs_browse_id = sbid;
+                    }
+                }
+            }
+        }
+    }
+
+    let has_missing_durations = top_tracks.iter().any(|t| t.duration_seconds == 0);
+    if let Some(sbid) = songs_browse_id {
+        if top_tracks.len() < 20 || has_missing_durations {
+            if let Some(songs_page) = fetch_ytm_browse_json(&client, &sbid, None).await {
+                let mut nodes = Vec::new();
+                collect_objects_by_key(&songs_page, "musicResponsiveListItemRenderer", &mut nodes);
+                for lr in nodes {
+                    if let Some(mut parsed) = parse_ytm_responsive_item(lr) {
+                        if parsed.artist == "Unknown Artist" && !resolved_name.is_empty() {
+                            parsed.artist = resolved_name.clone();
+                        }
+                        push_track(parsed, &mut top_tracks, &mut track_idx_by_id);
+                    }
+                }
+            }
+        }
+    }
+
+    if top_tracks.len() < 10 && !resolved_name.is_empty() {
+        let (song_tracks, song_playlists, _) =
+            execute_ytm_search_json(&client, &resolved_name, "songs").await;
+        for t in song_tracks {
+            push_track(t, &mut top_tracks, &mut track_idx_by_id);
+        }
+        if albums.is_empty() && playlists.is_empty() {
+            for pl in song_playlists {
+                if seen_playlist_ids.insert(pl.id.clone()) {
+                    playlists.push(pl);
+                }
+            }
+        }
+    }
+
+    let final_name = strip_topic_suffix(if !resolved_name.is_empty() {
+        &resolved_name
+    } else if !clean_name.is_empty() {
+        &clean_name
+    } else {
+        "Artist"
+    });
+
+    // Fetch crisp Deezer artist portrait if available
+    let dz_query = final_name
+        .split([',', '&'])
+        .next()
+        .unwrap_or(&final_name)
+        .trim();
+    if !dz_query.is_empty() {
+        if let Ok(resp) = client
+            .get("https://api.deezer.com/search/artist")
+            .query(&[("q", dz_query), ("limit", "5")])
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(dz) = resp.json::<serde_json::Value>().await {
+                    if let Some(items) = dz.get("data").and_then(|v| v.as_array()) {
+                        let target_lower = dz_query.to_ascii_lowercase();
+                        let best = items
+                            .iter()
+                            .find(|it| {
+                                it.get("name")
+                                    .and_then(|n| n.as_str())
+                                    .map(|s| s.trim().to_ascii_lowercase() == target_lower)
+                                    .unwrap_or(false)
+                            })
+                            .or_else(|| items.first());
+                        if let Some(item) = best {
+                            for field in ["picture_xl", "picture_big", "picture_medium", "picture"] {
+                                if let Some(u) = item.get(field).and_then(|v| v.as_str()) {
+                                    if u.starts_with("https://") && !u.contains("/artist//") {
+                                        thumbnail = u.to_string();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if thumbnail.is_empty() {
+        if let Some(first) = top_tracks.first() {
+            thumbnail = first.thumbnail.clone();
+        }
+    }
+    if banner_url.is_empty() {
+        banner_url = thumbnail.clone();
+    }
+
+    top_tracks.truncate(30);
+    albums.truncate(20);
+    playlists.truncate(20);
+    related_artists.truncate(12);
+
+    Ok(ArtistDetailsResult {
+        id: if channel_id.is_empty() { final_name.clone() } else { channel_id },
+        name: final_name,
+        thumbnail,
+        banner_url,
+        description,
+        subscriber_text,
+        top_tracks,
+        albums,
+        playlists,
+        related_artists,
         source: "ytmusic_native".to_string(),
     })
 }
