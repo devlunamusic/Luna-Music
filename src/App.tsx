@@ -35,6 +35,7 @@ import {
   ensureUserProfile,
   FirestoreOfflineError,
   loadProfileStatsFromCloud,
+  loadSubscribedArtistsFromCloud,
   loadUserAccountData,
   recordSearchHistoryInCloud,
   recordStreamHistoryInCloud,
@@ -42,6 +43,7 @@ import {
   removeSearchHistoryItemInCloud,
   removeStreamHistoryItemInCloud,
   removeTrackFromPlaylistInCloud,
+  sanitizeFirestoreId,
   saveLikedTrackToCloud,
   saveSubscribedArtistToCloud,
   removeSubscribedArtistFromCloud,
@@ -141,6 +143,61 @@ function getVaultScope(uid?: string | null): string {
 
 const HOME_FEED_CACHE_KEY = 'luna_home_feed_cache_v1';
 const HOME_FEED_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const LAST_ACTIVE_SCOPE_KEY = 'luna_last_active_scope';
+
+interface LastPlaybackSnapshot {
+  trackId: string;
+  track?: Track;
+  positionSeconds: number;
+  updatedAt?: number;
+}
+
+function readLastPlaybackSnapshot(scope: string): LastPlaybackSnapshot | null {
+  try {
+    const raw = localStorage.getItem(`luna_last_playback_pos_${scope}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LastPlaybackSnapshot>;
+    if (!parsed || typeof parsed.trackId !== 'string') return null;
+    const pos =
+      typeof parsed.positionSeconds === 'number' && Number.isFinite(parsed.positionSeconds)
+        ? Math.max(0, parsed.positionSeconds)
+        : 0;
+    const track =
+      parsed.track &&
+      typeof parsed.track.id === 'string' &&
+      typeof parsed.track.title === 'string'
+        ? {
+            ...parsed.track,
+            thumbnail: upgradeThumbnailUrl(parsed.track.thumbnail, parsed.track.id),
+          }
+        : undefined;
+    return {
+      trackId: parsed.trackId,
+      ...(track ? { track } : {}),
+      positionSeconds: pos,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeLastPlaybackSnapshot(scope: string, track: Track, positionSeconds: number): void {
+  try {
+    localStorage.setItem(LAST_ACTIVE_SCOPE_KEY, scope);
+    localStorage.setItem(
+      `luna_last_playback_pos_${scope}`,
+      JSON.stringify({
+        trackId: track.id,
+        track,
+        positionSeconds: Math.max(0, Math.floor(positionSeconds)),
+        updatedAt: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 interface CachedHomeFeed {
   tracks: Track[];
@@ -164,7 +221,8 @@ function readCachedHomeFeed(): CachedHomeFeed | null {
       : [];
     const playlistRows = Array.isArray(parsed.playlistRows) ? parsed.playlistRows : [];
     const playlists = Array.isArray(parsed.playlists) ? parsed.playlists : [];
-    if (tracks.length === 0 && playlistRows.length === 0) return null;
+    // Never treat a tracks-only partial snapshot without playlist collections as a complete home cache
+    if (tracks.length === 0 || (playlistRows.length === 0 && playlists.length === 0)) return null;
     return { tracks, playlistRows, playlists, savedAt: parsed.savedAt };
   } catch {
     return null;
@@ -173,7 +231,12 @@ function readCachedHomeFeed(): CachedHomeFeed | null {
 
 function writeCachedHomeFeed(data: Omit<CachedHomeFeed, 'savedAt'>): void {
   try {
-    if (data.tracks.length === 0 && data.playlistRows.length === 0) return;
+    if (
+      data.tracks.length === 0 ||
+      (data.playlistRows.length === 0 && data.playlists.length === 0)
+    ) {
+      return;
+    }
     localStorage.setItem(
       HOME_FEED_CACHE_KEY,
       JSON.stringify({
@@ -253,10 +316,18 @@ export default function App() {
   const [homeLoadingMore, setHomeLoadingMore] = useState(false);
   const [homeHasMore, setHomeHasMore] = useState(true);
   const [homeError, setHomeError] = useState<string | null>(null);
-  const hasHomeContentRef = useRef(Boolean(initialHomeCache));
-  hasHomeContentRef.current = homeTracks.length > 0 || homePlaylistRows.length > 0;
+  const hasHomeContentRef = useRef(
+    Boolean(
+      initialHomeCache &&
+        initialHomeCache.tracks.length > 0 &&
+        (initialHomeCache.playlistRows.length > 0 || initialHomeCache.playlists.length > 0)
+    )
+  );
+  hasHomeContentRef.current =
+    homeTracks.length > 0 && (homePlaylistRows.length > 0 || homePlaylists.length > 0);
   const [profileStatsLoading, setProfileStatsLoading] = useState(false);
   const lastProfileRefreshAtRef = useRef(0);
+  const lastArtistsRefreshAtRef = useRef(0);
 
   const [likedEntries, setLikedEntries] = useState<LikedTrackEntry[]>([]);
   const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>([]);
@@ -264,8 +335,18 @@ export default function App() {
   const subscribedArtistMap = useMemo(() => {
     const map = new Map<string, SubscribedArtist>();
     for (const a of subscribedArtists) {
-      if (a.id) map.set(a.id, a);
-      if (a.name) map.set(a.name.toLowerCase().trim(), a);
+      if (a.id) {
+        map.set(a.id, a);
+        try {
+          map.set(sanitizeFirestoreId(a.id), a);
+        } catch {
+          // ignore non-standard id
+        }
+      }
+      if (a.name) {
+        const normalizedName = stripTopicSuffix(a.name).toLowerCase().trim();
+        if (normalizedName) map.set(normalizedName, a);
+      }
     }
     return map;
   }, [subscribedArtists]);
@@ -316,6 +397,7 @@ export default function App() {
   const queueSuggestSeqRef = useRef(0);
   const queueSuggestAbortRef = useRef<AbortController | null>(null);
   const restoredScopeRef = useRef<string | null>(null);
+  const earlyRestoredScopeRef = useRef<string | null>(null);
   const userInteractedPlaybackRef = useRef(false);
   const lastSavedPosAtRef = useRef(0);
 
@@ -374,10 +456,12 @@ export default function App() {
         setUpdateBannerDismissed(false);
         setUpdateStatusText(`Update v${outcome.update.version} is available`);
       } else {
-        setAvailableUpdate((prev) => {
-          if (prev) void prev.handle.close().catch(() => {});
-          return null;
-        });
+        if (!outcome.error) {
+          setAvailableUpdate((prev) => {
+            if (prev) void prev.handle.close().catch(() => {});
+            return null;
+          });
+        }
         if (!silent) {
           setUpdateStatusText(outcome.error || 'You are on the latest version.');
         }
@@ -491,6 +575,12 @@ export default function App() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
+      const nextScope = getVaultScope(user?.uid);
+      try {
+        localStorage.setItem(LAST_ACTIVE_SCOPE_KEY, nextScope);
+      } catch {
+        // ignore
+      }
       setCurrentUser(user);
       setAuthReady(true);
     });
@@ -598,6 +688,32 @@ export default function App() {
         setStreamStats(localStats);
         setRecentSearches(localSearches);
 
+        // Restore last listened track immediately from local IndexedDB before waiting on Firestore network sync
+        if (!userInteractedPlaybackRef.current) {
+          const snap = readLastPlaybackSnapshot(storageScope);
+          const candidateTrack =
+            localRecent[0] || (snap?.track ? snap.track : null);
+          if (candidateTrack) {
+            const resumeSec =
+              snap && snap.trackId === candidateTrack.id ? snap.positionSeconds : 0;
+            if (!playerTrackRef.current || earlyRestoredScopeRef.current !== storageScope) {
+              player.restoreTrack(
+                candidateTrack,
+                resumeSec,
+                localRecent.length > 0 ? localRecent : [candidateTrack]
+              );
+              earlyRestoredScopeRef.current = storageScope;
+              restoredScopeRef.current = storageScope;
+            } else if (
+              playerTrackRef.current.id === candidateTrack.id &&
+              localRecent.length > 1
+            ) {
+              player.addToQueue(localRecent);
+              restoredScopeRef.current = storageScope;
+            }
+          }
+        }
+
         if (!effectiveOffline && currentUser) {
           const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
             ? 'google'
@@ -653,6 +769,21 @@ export default function App() {
             setRecentTracks(cloud.streamHistory);
             setStreamStats(cloud.streamStats);
             setRecentSearches(cloud.recentSearches);
+
+            if (cloud.streamHistory.length > 0 && !userInteractedPlaybackRef.current) {
+              const cloudTop = cloud.streamHistory[0];
+              const snap = readLastPlaybackSnapshot(storageScope);
+              const resumeSec =
+                snap && snap.trackId === cloudTop.id ? snap.positionSeconds : 0;
+              if (!playerTrackRef.current || restoredScopeRef.current !== storageScope) {
+                player.restoreTrack(cloudTop, resumeSec, cloud.streamHistory);
+                restoredScopeRef.current = storageScope;
+                earlyRestoredScopeRef.current = storageScope;
+                writeLastPlaybackSnapshot(storageScope, cloudTop, resumeSec);
+              } else if (playerTrackRef.current.id === cloudTop.id) {
+                player.addToQueue(cloud.streamHistory);
+              }
+            }
           } catch (err) {
             if (!active) return;
             reportCloudError(err);
@@ -714,68 +845,72 @@ export default function App() {
     void saveEncryptedState(`recent_searches_${storageScope}`, recentSearches);
   }, [loadedScope, recentSearches, storageScope]);
 
-  // Restore last listened track in the miniplayer when opening the app
+  // Instant 0ms restore of last listened track from localStorage snapshot on mount
   useEffect(() => {
+    if (userInteractedPlaybackRef.current || playerTrackRef.current) return;
+    let initialScope = 'guest';
+    try {
+      initialScope = localStorage.getItem(LAST_ACTIVE_SCOPE_KEY) || 'guest';
+    } catch {
+      initialScope = 'guest';
+    }
+    const snap = readLastPlaybackSnapshot(initialScope);
+    if (snap?.track) {
+      earlyRestoredScopeRef.current = initialScope;
+      player.restoreTrack(snap.track, snap.positionSeconds, [snap.track]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Restore last listened track in the miniplayer when scope settles (fallback if not already restored)
+  useEffect(() => {
+    if (authReady && earlyRestoredScopeRef.current !== storageScope && !userInteractedPlaybackRef.current) {
+      const snap = readLastPlaybackSnapshot(storageScope);
+      if (snap?.track && (!playerTrackRef.current || earlyRestoredScopeRef.current !== storageScope)) {
+        earlyRestoredScopeRef.current = storageScope;
+        player.restoreTrack(snap.track, snap.positionSeconds, [snap.track]);
+      }
+    }
     if (loadedScope !== storageScope) return;
     if (restoredScopeRef.current === storageScope) return;
     restoredScopeRef.current = storageScope;
 
     if (recentTracks.length === 0) return;
-    if (player.currentTrack && (userInteractedPlaybackRef.current || player.isPlaying || player.playbackOrigin !== 'idle')) {
+    if (
+      player.currentTrack &&
+      (userInteractedPlaybackRef.current || player.isPlaying || player.playbackOrigin !== 'idle')
+    ) {
       return;
     }
 
     const lastTrack = recentTracks[0];
-    let resumeSec = 0;
-    try {
-      const raw = localStorage.getItem(`luna_last_playback_pos_${storageScope}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { trackId?: string; positionSeconds?: number };
-        if (parsed?.trackId === lastTrack.id && typeof parsed.positionSeconds === 'number' && Number.isFinite(parsed.positionSeconds)) {
-          resumeSec = Math.max(0, parsed.positionSeconds);
-        }
+    if (player.currentTrack?.id === lastTrack.id) {
+      if (recentTracks.length > 1) {
+        player.addToQueue(recentTracks);
       }
-    } catch {
-      // ignore storage parse error
+      return;
     }
 
+    const snap = readLastPlaybackSnapshot(storageScope);
+    const resumeSec = snap && snap.trackId === lastTrack.id ? snap.positionSeconds : 0;
     player.restoreTrack(lastTrack, resumeSec, recentTracks);
-  }, [loadedScope, player, recentTracks, storageScope]);
+  }, [authReady, loadedScope, player, recentTracks, storageScope]);
 
-  // Persist only { trackId, positionSeconds } locally so reopen resumes where user left off
+  // Persist { trackId, track, positionSeconds } locally so reopen restores instantly
   useEffect(() => {
-    if (loadedScope !== storageScope || !player.currentTrack) return;
+    if (!player.currentTrack) return;
+    if (loadedScope !== storageScope && earlyRestoredScopeRef.current !== storageScope) return;
     const now = Date.now();
     if (player.isPlaying && now - lastSavedPosAtRef.current < 2000) return;
     lastSavedPosAtRef.current = now;
-    try {
-      localStorage.setItem(
-        `luna_last_playback_pos_${storageScope}`,
-        JSON.stringify({
-          trackId: player.currentTrack.id,
-          positionSeconds: Math.max(0, Math.floor(player.currentTime)),
-        })
-      );
-    } catch {
-      // ignore storage quota errors
-    }
+    writeLastPlaybackSnapshot(storageScope, player.currentTrack, player.currentTime);
   }, [loadedScope, player.currentTime, player.currentTrack, player.isPlaying, storageScope]);
 
   useEffect(() => {
     const flushPosition = () => {
       const t = playerTrackRef.current;
       if (!t) return;
-      try {
-        localStorage.setItem(
-          `luna_last_playback_pos_${storageScopeRef.current}`,
-          JSON.stringify({
-            trackId: t.id,
-            positionSeconds: Math.max(0, Math.floor(playerTimeRef.current)),
-          })
-        );
-      } catch {
-        // ignore
-      }
+      writeLastPlaybackSnapshot(storageScopeRef.current, t, playerTimeRef.current);
     };
     window.addEventListener('pagehide', flushPosition);
     window.addEventListener('beforeunload', flushPosition);
@@ -831,23 +966,45 @@ export default function App() {
       .catch(() => {});
 
     try {
-      const data = await getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, forceSpinner);
+      let data = await getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, forceSpinner);
+      // If initial attempt returned only tracks without playlist collections, retry once with refresh
+      if (
+        (data.tracks || []).length > 0 &&
+        (data.playlistRows || []).length === 0 &&
+        (data.playlists || []).length === 0
+      ) {
+        const retryData = await getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, true);
+        if (
+          (retryData.playlistRows || []).length > 0 ||
+          (retryData.playlists || []).length > 0 ||
+          (retryData.tracks || []).length > 0
+        ) {
+          data = retryData;
+        }
+      }
+
       const nextTracks = data.tracks || [];
       const nextRows = data.playlistRows || [];
       const nextPlaylists = data.playlists || [];
-      const hasLiveContent =
-        nextTracks.length > 0 || nextRows.length > 0 || nextPlaylists.length > 0;
+      const hasCollections = nextRows.length > 0 || nextPlaylists.length > 0;
+      const hasLiveContent = nextTracks.length > 0 || hasCollections;
 
       if (hasLiveContent) {
-        setHomeTracks(nextTracks);
-        setHomePlaylistRows(nextRows);
-        setHomePlaylists(nextPlaylists);
-        setHomeHasMore(Boolean(data.hasMore));
-        writeCachedHomeFeed({
-          tracks: nextTracks,
-          playlistRows: nextRows,
-          playlists: nextPlaylists,
-        });
+        if (nextTracks.length > 0) {
+          setHomeTracks(nextTracks);
+        }
+        if (hasCollections) {
+          setHomePlaylistRows(nextRows);
+          setHomePlaylists(nextPlaylists);
+          setHomeHasMore(Boolean(data.hasMore));
+          if (nextTracks.length > 0) {
+            writeCachedHomeFeed({
+              tracks: nextTracks,
+              playlistRows: nextRows,
+              playlists: nextPlaylists,
+            });
+          }
+        }
       } else if (!hasHomeContentRef.current) {
         setHomeTracks([]);
         setHomePlaylistRows([]);
@@ -943,6 +1100,42 @@ export default function App() {
       active = false;
     };
   }, [cloudUid, effectiveOffline, profileOpen, reportCloudError, streamStats.length]);
+
+  useEffect(() => {
+    if (
+      activePage !== 'library' ||
+      !cloudUid ||
+      effectiveOffline ||
+      loadedScope !== storageScope
+    ) {
+      return;
+    }
+    try {
+      if (localStorage.getItem(`pending_cloud_sync_${storageScope}`) === '1') {
+        return;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    const now = Date.now();
+    if (now - lastArtistsRefreshAtRef.current < 15000) return;
+    lastArtistsRefreshAtRef.current = now;
+
+    let active = true;
+    void loadSubscribedArtistsFromCloud(cloudUid)
+      .then((cloudArtists) => {
+        if (!active) return;
+        setSubscribedArtists(cloudArtists);
+      })
+      .catch((err) => {
+        if (!active) return;
+        reportCloudError(err);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [activePage, cloudUid, effectiveOffline, loadedScope, reportCloudError, storageScope]);
 
   const likedMap = useMemo(() => {
     const map = new Map<string, LikedTrackEntry>();
@@ -1689,36 +1882,84 @@ export default function App() {
   const handleToggleSubscribeArtist = useCallback(
     async (artistTarget: { id?: string; name: string; thumbnail?: string; subscriberText?: string }) => {
       if (!requireLogin('subscribe to artists')) return;
-      const cleanName = stripTopicSuffix(artistTarget.name);
-      const artistId = artistTarget.id || cleanName.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-      const existing = subscribedArtistMap.get(artistId) || subscribedArtistMap.get(cleanName.toLowerCase());
+      const cleanName = stripTopicSuffix(artistTarget.name).trim() || artistTarget.name.trim() || 'Artist';
+      const rawIdentifier = (artistTarget.id || cleanName).trim();
+      let artistId = 'artist';
+      try {
+        artistId = sanitizeFirestoreId(rawIdentifier);
+      } catch {
+        artistId = `artist_${Date.now()}`;
+      }
+      const normalizedNameKey = cleanName.toLowerCase();
+      const existing =
+        subscribedArtistMap.get(artistId) ||
+        (artistTarget.id ? subscribedArtistMap.get(artistTarget.id) : undefined) ||
+        subscribedArtistMap.get(normalizedNameKey);
 
       if (existing) {
-        setSubscribedArtists((prev) => prev.filter((a) => a.id !== existing.id && a.name.toLowerCase() !== cleanName.toLowerCase()));
+        setSubscribedArtists((prev) =>
+          prev.filter(
+            (a) =>
+              a.id !== existing.id &&
+              a.id !== artistId &&
+              stripTopicSuffix(a.name).toLowerCase().trim() !== normalizedNameKey
+          )
+        );
         if (cloudUid) {
-          void removeSubscribedArtistFromCloud(cloudUid, existing.id || artistId).catch(reportCloudError);
+          try {
+            await removeSubscribedArtistFromCloud(cloudUid, existing.id || artistId);
+            lastArtistsRefreshAtRef.current = Date.now();
+          } catch (err) {
+            if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+              markPendingCloudSync(storageScope);
+            } else {
+              reportCloudError(err);
+            }
+          }
         } else if (currentUser) {
           markPendingCloudSync(storageScope);
         }
         setNotice(`Unsubscribed from ${cleanName}`);
       } else {
+        const cleanThumb =
+          artistTarget.thumbnail &&
+          !artistTarget.thumbnail.startsWith('data:') &&
+          !artistTarget.thumbnail.startsWith('blob:')
+            ? artistTarget.thumbnail
+            : undefined;
         const newArtist: SubscribedArtist = {
           id: artistId,
-          name: cleanName || artistTarget.name,
-          thumbnail: artistTarget.thumbnail,
+          name: cleanName,
+          thumbnail: cleanThumb || artistTarget.thumbnail,
           subscriberText: artistTarget.subscriberText,
           subscribedAt: Date.now(),
         };
-        setSubscribedArtists((prev) => [newArtist, ...prev]);
+        setSubscribedArtists((prev) => [
+          newArtist,
+          ...prev.filter(
+            (a) =>
+              a.id !== artistId &&
+              stripTopicSuffix(a.name).toLowerCase().trim() !== normalizedNameKey
+          ),
+        ]);
         if (cloudUid) {
-          void saveSubscribedArtistToCloud(cloudUid, newArtist, newArtist.subscribedAt).catch(reportCloudError);
+          try {
+            await saveSubscribedArtistToCloud(cloudUid, newArtist, newArtist.subscribedAt);
+            lastArtistsRefreshAtRef.current = Date.now();
+          } catch (err) {
+            if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+              markPendingCloudSync(storageScope);
+            } else {
+              reportCloudError(err);
+            }
+          }
         } else if (currentUser) {
           markPendingCloudSync(storageScope);
         }
-        setNotice(`Subscribed to ${cleanName}. Added to your Library.`);
+        setNotice(`Subscribed to ${cleanName}. Saved to your Library.`);
       }
     },
-    [cloudUid, currentUser, markPendingCloudSync, requireLogin, storageScope, subscribedArtistMap]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, subscribedArtistMap]
   );
 
   const navigateToPage = useCallback(
@@ -2097,16 +2338,26 @@ export default function App() {
                     isLoggedIn={Boolean(currentUser)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     monochromeArtwork={settings.monochromeArtwork}
-                    isSubscribed={
-                      artistPageState.id
-                        ? subscribedArtistMap.has(artistPageState.id)
-                        : subscribedArtistMap.has(stripTopicSuffix(artistPageState.name).toLowerCase().trim())
-                    }
+                    isSubscribed={Boolean(
+                      (artistPageState.id &&
+                        (subscribedArtistMap.has(artistPageState.id) ||
+                          (() => {
+                            try {
+                              return subscribedArtistMap.has(sanitizeFirestoreId(artistPageState.id));
+                            } catch {
+                              return false;
+                            }
+                          })())) ||
+                        subscribedArtistMap.has(stripTopicSuffix(artistPageState.name).toLowerCase().trim())
+                    )}
                     onToggleSubscribe={() =>
                       void handleToggleSubscribeArtist({
                         id: artistPageState.id,
                         name: artistPageState.name,
-                        thumbnail: artistPageState.details?.thumbnail || artistPageState.details?.bannerUrl,
+                        thumbnail:
+                          artistPageState.details?.thumbnail ||
+                          artistPageState.details?.bannerUrl ||
+                          artistPageState.details?.topTracks?.[0]?.thumbnail,
                         subscriberText: artistPageState.details?.subscriberText || 'Artist',
                       })
                     }

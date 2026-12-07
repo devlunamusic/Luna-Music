@@ -92,6 +92,8 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_SIGNING_PUBLIC_KEY }}
+          UPDATER_ENDPOINT: ${{ vars.UPDATER_ENDPOINT || secrets.UPDATER_ENDPOINT }}
+          PUBLIC_RELEASES_REPO: ${{ vars.PUBLIC_RELEASES_REPO }}
         run: |
           $confPath = (Resolve-Path "src-tauri/tauri.conf.json").Path
           $cfg = Get-Content $confPath -Raw | ConvertFrom-Json
@@ -116,11 +118,33 @@ jobs:
 
           $updaterReady = (-not $isPr) -and $hasPriv -and (-not [string]::IsNullOrWhiteSpace($pubkey))
 
+          $releaseRepo = if (-not [string]::IsNullOrWhiteSpace($env:PUBLIC_RELEASES_REPO)) {
+            "$env:PUBLIC_RELEASES_REPO".Trim()
+          } else {
+            "${{ github.repository }}"
+          }
+
           if ($updaterReady) {
             $cfg.bundle | Add-Member -NotePropertyName "createUpdaterArtifacts" -NotePropertyValue $true -Force
+
+            $endpointsList = @()
+            if (-not [string]::IsNullOrWhiteSpace($env:UPDATER_ENDPOINT)) {
+              $endpointsList += "$env:UPDATER_ENDPOINT".Trim()
+            }
+            $primaryManifestUrl = "https://github.com/$releaseRepo/releases/latest/download/latest.json"
+            if ($endpointsList -notcontains $primaryManifestUrl) {
+              $endpointsList += $primaryManifestUrl
+            }
+            if ($releaseRepo -ne "${{ github.repository }}") {
+              $repoManifestUrl = "https://github.com/${{ github.repository }}/releases/latest/download/latest.json"
+              if ($endpointsList -notcontains $repoManifestUrl) {
+                $endpointsList += $repoManifestUrl
+              }
+            }
+
             $updaterObj = [PSCustomObject]@{
               pubkey = $pubkey
-              endpoints = @("https://github.com/${{ github.repository }}/releases/latest/download/latest.json")
+              endpoints = $endpointsList
               windows = [PSCustomObject]@{
                 installMode = "passive"
               }
@@ -129,7 +153,7 @@ jobs:
               $cfg | Add-Member -NotePropertyName "plugins" -NotePropertyValue ([PSCustomObject]@{}) -Force
             }
             $cfg.plugins | Add-Member -NotePropertyName "updater" -NotePropertyValue $updaterObj -Force
-            Write-Host "Auto-updater ENABLED for $tag ($env:GITHUB_REPOSITORY)"
+            Write-Host "Auto-updater ENABLED for $tag -> $($endpointsList -join ', ')"
           } else {
             $cfg.bundle | Add-Member -NotePropertyName "createUpdaterArtifacts" -NotePropertyValue $false -Force
             if ($cfg.plugins -and ($cfg.plugins.PSObject.Properties.Name -contains "updater")) {
@@ -144,6 +168,7 @@ jobs:
           echo "version=$ver" >> $env:GITHUB_OUTPUT
           echo "tag=$tag" >> $env:GITHUB_OUTPUT
           echo "updater_ready=$($updaterReady.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          echo "release_repo=$releaseRepo" >> $env:GITHUB_OUTPUT
 
       - name: Install WiX Toolset
         shell: powershell
@@ -179,6 +204,7 @@ jobs:
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $tag = "${{ steps.meta.outputs.tag }}"
+          $releaseRepo = "${{ steps.meta.outputs.release_repo }}"
           $stageDir = Join-Path $PWD "release-assets"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -203,22 +229,26 @@ jobs:
           $shortSha = "${{ github.sha }}"
           if ($shortSha.Length -gt 7) { $shortSha = $shortSha.Substring(0, 7) }
           $sigText = (Get-Content $nsisSig.FullName -Raw).Trim()
+          $downloadUrl = "https://github.com/$releaseRepo/releases/download/${tag}/${exeName}"
+          $winTargetEntry = [PSCustomObject]@{
+            signature = $sigText
+            url = $downloadUrl
+          }
           $manifest = [PSCustomObject]@{
             version = $ver
             notes = "Luna Music $tag ($shortSha)"
             pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
             platforms = [PSCustomObject]@{
-              "windows-x86_64" = [PSCustomObject]@{
-                signature = $sigText
-                url = "https://github.com/${{ github.repository }}/releases/download/${tag}/${exeName}"
-              }
+              "windows-x86_64" = $winTargetEntry
+              "windows-x86_64-nsis" = $winTargetEntry
             }
           }
 
           $manifestPath = Join-Path $stageDir "latest.json"
           $manifestJson = $manifest | ConvertTo-Json -Depth 6
           [System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
-          Write-Host "Generated $manifestPath"
+          $null = Get-Content $manifestPath -Raw | ConvertFrom-Json
+          Write-Host "Generated and validated $manifestPath for $releaseRepo ($downloadUrl)"
 
       - name: Upload Windows Installers Artifact
         uses: actions/upload-artifact@v4
@@ -233,13 +263,18 @@ jobs:
         if: steps.meta.outputs.updater_ready == 'true' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release))
         uses: softprops/action-gh-release@v2
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.PUBLIC_RELEASES_TOKEN || secrets.GITHUB_TOKEN }}
         with:
+          repository: ${{ steps.meta.outputs.release_repo }}
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Luna Music ${{ steps.meta.outputs.tag }}
           body: Automated release for Luna Music desktop app (includes signed Windows auto-updater manifest `latest.json`).
           draft: false
           prerelease: false
-          make_latest: true
+          make_latest: 'true'
+          fail_on_unmatched_files: true
           files: |
-            release-assets/*
+            release-assets/latest.json
+            release-assets/*.exe
+            release-assets/*.sig
+            release-assets/*.msi

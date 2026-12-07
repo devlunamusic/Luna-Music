@@ -55,13 +55,32 @@ export async function checkForAppUpdate(): Promise<UpdateCheckOutcome> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const notInitialized =
-      /plugin:updater|not allowed|not found|unknown command|pubkey/i.test(msg);
+      /plugin:updater|plugin updater|unknown command|not allowed by acl|permissions?.*updater|pubkey/i.test(
+        msg
+      );
+    if (notInitialized) {
+      return {
+        supported: false,
+        update: null,
+        error: 'Auto-updates require a signed GitHub release build.',
+      };
+    }
+
+    const missingManifest =
+      /latest\.json|valid release json|release json|404|not found|status code 404|error decoding response/i.test(
+        msg
+      );
+    const networkFailure =
+      /timed? ?out|dns|failed to send|network|connection|certificate|tls/i.test(msg);
+
     return {
-      supported: !notInitialized,
+      supported: true,
       update: null,
-      error: notInitialized
-        ? 'Auto-updates require a signed GitHub release build.'
-        : msg,
+      error: missingManifest
+        ? 'Update manifest (latest.json) was not found on GitHub Releases. Ensure the release is public and includes latest.json.'
+        : networkFailure
+          ? 'Unable to reach GitHub update server. Check your internet connection and try again.'
+          : msg || 'Failed to check for updates.',
     };
   }
 }

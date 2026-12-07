@@ -405,17 +405,31 @@ export function HomePage({
 
       {/* Personalized For You (visible only when signed in, online, and after 10 played songs) */}
       {isLoggedIn && !isOffline && forYouTracks.length >= 10 && (
-        <section className="flex flex-col gap-1.5 pb-1">
-          <div className="flex items-center justify-between gap-4">
-            <h2
-              className="text-base font-semibold text-white"
-              style={{ fontFamily: 'var(--font-display)' }}
-            >
-              For You
-            </h2>
-          </div>
+        loading ? (
+          <section className="flex flex-col gap-1.5 pb-1">
+            <div className="h-5 w-24 bg-[#1C1C1C] rounded animate-pulse" />
+            <div className="flex gap-1.5 overflow-hidden">
+              {Array.from({ length: 8 }).map((_, i) => (
+                <div key={i} className="w-[184px] shrink-0 flex flex-col gap-1.5 p-1.5">
+                  <div className="w-[170px] h-[170px] rounded-lg bg-[#1C1C1C] animate-pulse" />
+                  <div className="h-3.5 w-32 bg-[#1C1C1C] rounded animate-pulse mt-0.5" />
+                  <div className="h-3 w-20 bg-[#1C1C1C] rounded animate-pulse" />
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : (
+          <section className="flex flex-col gap-1.5 pb-1">
+            <div className="flex items-center justify-between gap-4">
+              <h2
+                className="text-base font-semibold text-white"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                For You
+              </h2>
+            </div>
 
-          <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain touch-pan-x touch-pan-y no-scrollbar select-none">
+            <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain touch-pan-x touch-pan-y no-scrollbar select-none">
             {forYouTracks.map((track) => {
               const isCurrent = track.id === currentTrackId;
               const likedEntry = likedMap.get(track.id);
@@ -533,8 +547,9 @@ export function HomePage({
                   </div>
                 );
               })}
-            </div>
-        </section>
+              </div>
+          </section>
+        )
       )}
 
       {/* Curated YouTube Music Playlist Collections */}
@@ -553,6 +568,22 @@ export function HomePage({
               </div>
             </div>
           ))}
+        </div>
+      ) : effectiveRows.length === 0 ? (
+        <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
+          <div>
+            <p className="text-sm font-medium text-white">Playlist collections unavailable</p>
+            <p className="text-xs text-zinc-400 mt-1">
+              Curated collections could not be loaded right now.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
         </div>
       ) : (
         effectiveRows.map((row) => (

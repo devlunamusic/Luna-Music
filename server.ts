@@ -1097,6 +1097,47 @@ async function createApp() {
           }
         }
 
+        // Secondary fallback: browse FEmusic_home if Moods & Genres returned fewer than 2 playlist rows
+        if (playlistRows.length < 2) {
+          try {
+            const homeBrowse = await fetchYtMusicBrowse('FEmusic_home').catch(emptyObj);
+            const homeRows = extractNamedPlaylistRows([homeBrowse]);
+            for (const cand of homeRows) {
+              if (playlistRows.length >= 4) break;
+              const normTitle = cand.title.toLowerCase();
+              if (!usedRowTitles.has(normTitle) && cand.items.length > 0) {
+                usedRowTitles.add(normTitle);
+                playlistRows.push(cand);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+
+        // Tertiary fallback: YTMusic playlist searches if browse shelves still yielded 0 rows
+        if (playlistRows.length === 0) {
+          const fallbackQueries = [
+            { id: 'row-pop-hits', title: 'Pop Hits', q: 'Pop Hits' },
+            { id: 'row-feel-good-rnb', title: 'Feel-Good R&B', q: 'Chill R&B' },
+            { id: 'row-dance-electronic', title: 'Dance & Electronic', q: 'Dance Electronic' },
+            { id: 'row-genre-highlights', title: 'Hip-Hop Hits', q: 'Hip Hop Hits' },
+          ];
+          const searchResults = await Promise.allSettled(
+            fallbackQueries.map((fq) => executeYtMusicSearch(fq.q, 'playlists'))
+          );
+          fallbackQueries.forEach((fq, idx) => {
+            const res = searchResults[idx];
+            if (res.status === 'fulfilled' && res.value.playlists.length > 0) {
+              playlistRows.push({
+                id: fq.id,
+                title: fq.title,
+                items: res.value.playlists.slice(0, 20),
+              });
+            }
+          });
+        }
+
         pages.push(usTopPlaylistPage, popPage, chillPage, dancePage, fourthPage);
       } else {
         const usTrendingPage = await fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj);
@@ -1215,7 +1256,9 @@ async function createApp() {
         source: tracks.some((t) => t.source === 'ytmusic') ? 'ytmusic' : 'newpipe',
         hasMore: false,
       };
-      if (payload.tracks.length > 0 || payload.playlistRows.length > 0) {
+      const isCompleteHome =
+        batch > 1 ? payload.tracks.length > 0 : payload.tracks.length > 0 && payload.playlistRows.length > 0;
+      if (isCompleteHome) {
         homeFeedCache.set(batch, {
           data: payload,
           expiresAt: Date.now() + HOME_FEED_TTL_MS,

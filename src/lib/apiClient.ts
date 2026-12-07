@@ -134,7 +134,7 @@ export async function getHomeFeed(
       playlists?: PlaylistSummary[];
       playlistRows?: PlaylistRow[];
       hasMore?: boolean;
-    }>(targetUrl, { signal: AbortSignal.timeout(8500) });
+    }>(targetUrl, { signal: AbortSignal.timeout(15000) });
 
     if (result.ok && result.data) {
       const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
@@ -1199,8 +1199,15 @@ export async function getStreamAudioBlob(
           if (!candidate.url) continue;
           const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(18000) });
           if (!audioResp.ok) continue;
-          const ct = audioResp.headers.get('content-type') || candidate.mimeType || 'audio/mp4';
-          if (ct.includes('text/html')) continue;
+          const ct = (audioResp.headers.get('content-type') || candidate.mimeType || 'audio/mp4').toLowerCase();
+          if (
+            ct.includes('text/html') ||
+            ct.includes('application/json') ||
+            ct.includes('text/plain') ||
+            ct.includes('application/xml')
+          ) {
+            continue;
+          }
           const buffer = await audioResp.arrayBuffer();
           if (buffer.byteLength > 4096) {
             return { ok: true as const, buffer, mimeType: ct.split(';')[0].trim() || 'audio/mp4' };

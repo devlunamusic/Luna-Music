@@ -525,60 +525,83 @@ export function LibraryPage({
           )}
 
           {/* Subscribed Artists Section */}
-          {subscribedArtists.length > 0 && (
-            <section id="subscribed-artists-section" className="flex flex-col gap-3">
-              <div className="flex items-center justify-between px-1">
-                <div className="flex items-center gap-2">
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    Subscribed Artists
-                  </h2>
-                  <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-                    {filteredArtists.length} {filteredArtists.length === 1 ? 'artist' : 'artists'}
-                  </span>
-                </div>
+          <section id="subscribed-artists-section" className="flex flex-col gap-3">
+            <div className="flex items-center justify-between px-1">
+              <div className="flex items-center gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Subscribed Artists
+                </h2>
+                <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+                  {filteredArtists.length} {filteredArtists.length === 1 ? 'artist' : 'artists'}
+                </span>
               </div>
+            </div>
 
-              {filteredArtists.length === 0 ? (
-                <div className="p-6 rounded-2xl bg-black/35 border border-white/[0.06] text-center text-xs text-zinc-400">
-                  No subscribed artists match &ldquo;{filterText}&rdquo;.
+            {subscribedArtists.length === 0 ? (
+              <div className="p-6 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-full bg-white/5 border border-white/[0.06] flex items-center justify-center text-zinc-400 shrink-0">
+                    <UserIcon className="w-4 h-4" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-medium text-white">No subscribed artists yet</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {isLoggedIn
+                        ? 'Open any artist page and click Subscribe to save them to your account database.'
+                        : 'Sign in to load and save your subscribed artists across sessions.'}
+                    </p>
+                  </div>
                 </div>
-              ) : (
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-                  {filteredArtists.map((artist) => {
-                    return (
-                      <button
-                        key={artist.id || artist.name}
-                        type="button"
-                        onClick={() => onOpenArtist?.({ id: artist.id, name: artist.name })}
-                        className="group flex flex-col items-center text-center p-2 rounded-xl hover:bg-white/[0.06] transition-all duration-200 cursor-pointer"
-                      >
-                        <div className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden bg-white/10 mb-2.5 shadow-md group-hover:scale-105 transition-transform duration-200">
-                          {artist.thumbnail ? (
-                            <ArtworkImage
-                              src={artist.thumbnail}
-                              alt={artist.name}
-                              className="w-full h-full object-cover rounded-full"
-                              monochrome={monochromeArtwork}
-                            />
-                          ) : (
-                            <div className="w-full h-full flex items-center justify-center bg-zinc-800 text-zinc-400">
-                              <UserIcon className="w-8 h-8" />
-                            </div>
-                          )}
-                        </div>
-                        <p className="text-xs font-medium text-white truncate max-w-full group-hover:text-[#E4F0CC] transition-colors">
-                          {artist.name}
-                        </p>
-                        <p className="text-[11px] text-zinc-400 truncate max-w-full mt-0.5">
-                          {artist.subscriberText || 'Artist'}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          )}
+                {!isLoggedIn && onOpenAuth && (
+                  <button
+                    type="button"
+                    onClick={onOpenAuth}
+                    className="h-8 px-4 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer shrink-0 w-fit"
+                  >
+                    Sign in
+                  </button>
+                )}
+              </div>
+            ) : filteredArtists.length === 0 ? (
+              <div className="p-6 rounded-2xl bg-black/35 border border-white/[0.06] text-center text-xs text-zinc-400">
+                No subscribed artists match &ldquo;{filterText}&rdquo;.
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {filteredArtists.map((artist) => {
+                  return (
+                    <button
+                      key={artist.id || artist.name}
+                      type="button"
+                      onClick={() => onOpenArtist?.({ id: artist.id, name: artist.name })}
+                      className="group w-[112px] sm:w-[120px] shrink-0 flex flex-col items-center text-center p-2 rounded-xl hover:bg-white/[0.06] transition-all duration-200 cursor-pointer"
+                    >
+                      <div className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden bg-white/10 mb-2 shadow-md group-hover:scale-105 transition-transform duration-200">
+                        {artist.thumbnail ? (
+                          <ArtworkImage
+                            src={artist.thumbnail}
+                            alt={artist.name}
+                            className="w-full h-full object-cover rounded-full"
+                            monochrome={monochromeArtwork}
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center bg-zinc-800 text-zinc-400">
+                            <UserIcon className="w-8 h-8" />
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-xs font-medium text-white truncate max-w-full group-hover:text-[#E4F0CC] transition-colors">
+                        {artist.name}
+                      </p>
+                      <p className="text-[11px] text-zinc-400 truncate max-w-full mt-0.5">
+                        {artist.subscriberText || 'Artist'}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </section>
 
           {/* Recently Played Track List matching LikedPage */}
           <section className="flex flex-col gap-2">

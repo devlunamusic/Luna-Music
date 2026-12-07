@@ -13,6 +13,9 @@ import {
   setDoc,
   updateDoc,
   writeBatch,
+  type DocumentData,
+  type Query,
+  type QuerySnapshot,
 } from 'firebase/firestore';
 import type {
   LikedTrackEntry,
@@ -43,7 +46,7 @@ const MAX_PLAYLIST_NAME_LEN = 120;
 const MAX_PLAYLIST_DESC_LEN = 300;
 const MAX_QUERY_LEN = 200;
 
-function sanitizeId(raw: string): string {
+export function sanitizeFirestoreId(raw: string): string {
   const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_ID_LEN);
   if (!cleaned || !ID_PATTERN.test(cleaned)) {
     throw new Error(`Invalid Firestore identifier: ${raw}`);
@@ -51,9 +54,18 @@ function sanitizeId(raw: string): string {
   return cleaned;
 }
 
+const sanitizeId = sanitizeFirestoreId;
+
 function clampString(val: string | undefined | null, maxLen: number, fallback = ''): string {
   const s = (val ?? fallback).trim();
   return s.slice(0, maxLen);
+}
+
+function sanitizeImageUrl(val: string | undefined | null): string {
+  const raw = (val ?? '').trim();
+  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return '';
+  if (raw.length > MAX_URL_LEN) return '';
+  return raw;
 }
 
 function normalizeSource(source: string | undefined): 'newpipe' | 'ytmusic' {
@@ -156,55 +168,25 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
   const streamPath = `users/${uid}/streamHistory`;
   const artistsPath = `users/${uid}/subscribedArtists`;
 
-  let likedSnap;
-  try {
-    likedSnap = await getDocs(
-      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))
-    );
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.LIST, likedPath);
-  }
+  const runListQuery = async (
+    qPath: string,
+    qRef: Query<DocumentData>
+  ): Promise<QuerySnapshot<DocumentData>> => {
+    try {
+      return await getDocs(qRef);
+    } catch (error) {
+      if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+      handleFirestoreError(error, OperationType.LIST, qPath);
+    }
+  };
 
-  let playlistsSnap;
-  try {
-    playlistsSnap = await getDocs(
-      query(collection(db, playlistsPath), orderBy('createdAtMs', 'desc'), limit(50))
-    );
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.LIST, playlistsPath);
-  }
-
-  let searchSnap;
-  try {
-    searchSnap = await getDocs(
-      query(collection(db, searchPath), orderBy('searchedAt', 'desc'), limit(30))
-    );
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.LIST, searchPath);
-  }
-
-  let streamSnap;
-  try {
-    streamSnap = await getDocs(
-      query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(200))
-    );
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.LIST, streamPath);
-  }
-
-  let artistsSnap;
-  try {
-    artistsSnap = await getDocs(
-      query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))
-    );
-  } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.LIST, artistsPath);
-  }
+  const [likedSnap, playlistsSnap, searchSnap, streamSnap, artistsSnap] = await Promise.all([
+    runListQuery(likedPath, query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))),
+    runListQuery(playlistsPath, query(collection(db, playlistsPath), orderBy('createdAtMs', 'desc'), limit(50))),
+    runListQuery(searchPath, query(collection(db, searchPath), orderBy('searchedAt', 'desc'), limit(30))),
+    runListQuery(streamPath, query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(200))),
+    runListQuery(artistsPath, query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))),
+  ]);
 
   const likedEntries: LikedTrackEntry[] = likedSnap.docs.map((d) => {
     const data = d.data();
@@ -328,6 +310,33 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
     streamStats,
     subscribedArtists,
   };
+}
+
+export async function loadSubscribedArtistsFromCloud(
+  uidRaw: string
+): Promise<SubscribedArtist[]> {
+  const uid = sanitizeId(uidRaw);
+  const artistsPath = `users/${uid}/subscribedArtists`;
+  let artistsSnap;
+  try {
+    artistsSnap = await getDocs(
+      query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, artistsPath);
+  }
+
+  return artistsSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.artistId || d.id),
+      name: String(data.name || 'Artist'),
+      thumbnail: typeof data.thumbnail === 'string' ? data.thumbnail : undefined,
+      subscriberText: typeof data.subscriberText === 'string' ? data.subscriberText : undefined,
+      subscribedAt: Number(data.subscribedAt || Date.now()),
+    };
+  });
 }
 
 export async function loadProfileStatsFromCloud(uidRaw: string): Promise<{
@@ -834,9 +843,13 @@ export async function saveSubscribedArtistToCloud(
   const path = `users/${uid}/subscribedArtists/${artistId}`;
   const ref = doc(db, 'users', uid, 'subscribedArtists', artistId);
 
-  const name = clampString(artist.name, MAX_ARTIST_LEN, 'Artist');
-  const thumbnail = clampString(artist.thumbnail, MAX_URL_LEN);
+  const name = clampString(artist.name, MAX_ARTIST_LEN, 'Artist') || 'Artist';
+  const thumbnail = sanitizeImageUrl(artist.thumbnail);
   const subscriberText = clampString(artist.subscriberText, 120);
+  const safeSubscribedAt =
+    typeof subscribedAt === 'number' && Number.isFinite(subscribedAt)
+      ? Math.max(0, Math.round(subscribedAt))
+      : Date.now();
 
   try {
     const snap = await getDoc(ref);
@@ -847,7 +860,7 @@ export async function saveSubscribedArtistToCloud(
         name,
         ...(thumbnail ? { thumbnail } : {}),
         ...(subscriberText ? { subscriberText } : {}),
-        subscribedAt,
+        subscribedAt: safeSubscribedAt,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -856,7 +869,7 @@ export async function saveSubscribedArtistToCloud(
         name,
         ...(thumbnail ? { thumbnail } : {}),
         ...(subscriberText ? { subscriberText } : {}),
-        subscribedAt,
+        subscribedAt: safeSubscribedAt,
         updatedAt: serverTimestamp(),
       });
     }

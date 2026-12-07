@@ -1137,7 +1137,7 @@ export function SettingsPage({
                 <div className="px-5 py-4 flex items-center justify-between gap-4">
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white">App Updates</p>
-                    <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                    <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
                       {updateInstalling
                         ? updateProgress !== null
                           ? `Downloading update… ${updateProgress}%`
