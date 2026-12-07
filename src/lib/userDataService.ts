@@ -86,7 +86,6 @@ export async function ensureUserProfile(
   provider: 'google' | 'password',
   overrideDisplayName?: string
 ): Promise<void> {
-  if (!user.emailVerified) return;
   const uid = sanitizeId(user.uid);
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
@@ -296,6 +295,107 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
     likedEntries,
     playlists,
     recentSearches,
+    streamHistory,
+    streamStats,
+  };
+}
+
+export async function loadProfileStatsFromCloud(uidRaw: string): Promise<{
+  playlists: UserPlaylist[];
+  streamHistory: Track[];
+  streamStats: StreamHistoryStat[];
+}> {
+  const uid = sanitizeId(uidRaw);
+  const basePath = `users/${uid}`;
+
+  let playlistsSnap;
+  let streamSnap;
+
+  try {
+    [playlistsSnap, streamSnap] = await Promise.all([
+      getDocs(query(collection(db, `${basePath}/playlists`), orderBy('createdAtMs', 'desc'), limit(50))),
+      getDocs(query(collection(db, `${basePath}/streamHistory`), orderBy('playedAt', 'desc'), limit(200))),
+    ]);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      throw new FirestoreOfflineError();
+    }
+    handleFirestoreError(error, OperationType.LIST, basePath);
+  }
+
+  const playlists: UserPlaylist[] = await Promise.all(
+    playlistsSnap.docs.map(async (plDoc) => {
+      const data = plDoc.data();
+      let tracksSnap;
+      try {
+        tracksSnap = await getDocs(
+          query(collection(db, `${basePath}/playlists/${plDoc.id}/tracks`), orderBy('addedAt', 'asc'), limit(250))
+        );
+      } catch (error) {
+        if (isFirestoreOfflineError(error)) {
+          throw new FirestoreOfflineError();
+        }
+        handleFirestoreError(error, OperationType.LIST, `${basePath}/playlists/${plDoc.id}/tracks`);
+      }
+
+      const tracks: Track[] = tracksSnap.docs.map((td) => {
+        const t = td.data();
+        return {
+          id: String(t.trackId || td.id),
+          title: String(t.title || 'Untitled Track'),
+          artist: String(t.artist || 'Unknown Artist'),
+          album: typeof t.album === 'string' ? t.album : undefined,
+          durationSeconds: Number(t.durationSeconds || 0),
+          durationLabel: String(t.durationLabel || '0:00'),
+          thumbnail: String(t.thumbnail || ''),
+          source: normalizeSource(t.source),
+        };
+      });
+
+      const sourceType =
+        data.sourceType === 'youtube_import'
+          ? 'youtube_import'
+          : data.sourceType === 'created'
+            ? 'created'
+            : undefined;
+
+      return {
+        id: String(data.playlistId || plDoc.id),
+        name: String(data.name || 'Untitled Playlist'),
+        description: String(data.description || ''),
+        coverImage: String(data.coverImage || ''),
+        createdAt: Number(data.createdAtMs || Date.now()),
+        tracks,
+        ...(sourceType ? { sourceType } : {}),
+        ...(typeof data.sourcePlaylistId === 'string' && data.sourcePlaylistId
+          ? { sourcePlaylistId: data.sourcePlaylistId }
+          : {}),
+      };
+    })
+  );
+
+  const streamStats: StreamHistoryStat[] = streamSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      track: {
+        id: String(data.trackId || d.id),
+        title: String(data.title || 'Untitled Track'),
+        artist: String(data.artist || 'Unknown Artist'),
+        album: typeof data.album === 'string' ? data.album : undefined,
+        durationSeconds: Number(data.durationSeconds || 0),
+        durationLabel: String(data.durationLabel || '0:00'),
+        thumbnail: String(data.thumbnail || ''),
+        source: normalizeSource(data.source),
+      },
+      playCount: Math.max(1, Number(data.playCount || 1)),
+      playedAt: Number(data.playedAt || Date.now()),
+    };
+  });
+
+  const streamHistory: Track[] = streamStats.map((s) => s.track);
+
+  return {
+    playlists,
     streamHistory,
     streamStats,
   };

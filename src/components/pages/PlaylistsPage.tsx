@@ -110,6 +110,12 @@ export function PlaylistsPage({
   );
 
   useEffect(() => {
+    if (!isLoggedIn && activePanel !== 'none') {
+      setActivePanel('none');
+    }
+  }, [isLoggedIn, activePanel]);
+
+  useEffect(() => {
     setFilterText('');
     setOpenMenuId(null);
     scrollRef.current?.focus({ preventScroll: true });
@@ -434,9 +440,15 @@ export function PlaylistsPage({
             ) : opts.tracks.length === 0 ? (
               <div className="p-12 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col items-center text-center gap-3">
                 <ListMusic className="w-9 h-9 text-zinc-500" strokeWidth={1.5} />
-                <p className="text-base font-medium text-white">No tracks in this playlist yet</p>
+                <p className="text-base font-medium text-white">
+                  {opts.mode === 'remote'
+                    ? 'Could not load playlist tracks'
+                    : 'No tracks in this playlist yet'}
+                </p>
                 <p className="text-xs text-zinc-400 max-w-md">
-                  Use the menu on any song in Home, Search, or Liked songs to add tracks here.
+                  {opts.mode === 'remote'
+                    ? 'Check your connection or go back to Home to pick another collection.'
+                    : 'Use the menu on any song in Home, Search, or Liked songs to add tracks here.'}
                 </p>
               </div>
             ) : displayedTracks.length === 0 ? (
@@ -940,13 +952,13 @@ export function PlaylistsPage({
 
               {!isCloudSynced && (
                 <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-zinc-400">
-                  <span>Sign in to save imported YouTube playlists to your personal cloud database.</span>
+                  <span>Connect online to sync imported playlists to your cloud database.</span>
                   <button
                     type="button"
                     onClick={onOpenAuth}
                     className="text-white hover:underline font-medium shrink-0 cursor-pointer"
                   >
-                    Sign in
+                    Account
                   </button>
                 </div>
               )}

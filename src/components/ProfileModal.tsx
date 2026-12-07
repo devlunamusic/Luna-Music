@@ -22,6 +22,8 @@ interface ProfileModalProps {
   isOpen: boolean;
   onClose: () => void;
   user: User | null;
+  isCloudSynced?: boolean;
+  loadingStats?: boolean;
   streamStats: StreamHistoryStat[];
   recentTracks: Track[];
   userPlaylists: UserPlaylist[];
@@ -49,6 +51,8 @@ export function ProfileModal({
   isOpen,
   onClose,
   user,
+  isCloudSynced = false,
+  loadingStats = false,
   streamStats,
   recentTracks,
   userPlaylists,
@@ -86,13 +90,14 @@ export function ProfileModal({
   }, [isOpen, editModalOpen, onClose]);
 
   const effectiveStats: StreamHistoryStat[] = useMemo(() => {
+    if (!user) return [];
     if (streamStats.length > 0) return streamStats;
     return recentTracks.map((track, idx) => ({
       track,
       playCount: 1,
       playedAt: Date.now() - idx * 60000,
     }));
-  }, [recentTracks, streamStats]);
+  }, [recentTracks, streamStats, user]);
 
   // Derived user top tracks (ranked by how many times user played each track)
   const topTracks: StreamHistoryStat[] = useMemo(() => {
@@ -165,6 +170,7 @@ export function ProfileModal({
   const initial = displayName.charAt(0).toUpperCase() || 'G';
 
   const handleShare = () => {
+    if (!user) return;
     const lines = [`Luna Music Listening Stats for ${displayName}`];
     if (topArtists[0]) lines.push(`Top Artist: ${topArtists[0].artist}`);
     if (topTracks[0]) lines.push(`Top Track: ${topTracks[0].track.title}`);
@@ -192,8 +198,8 @@ export function ProfileModal({
     }
   };
 
-  // Widget Track (Current or most recently played from user's history)
-  const widgetTrack: Track | null = currentTrack || recentList[0]?.track || null;
+  // Widget Track (Current or most recently played from signed-in user's history)
+  const widgetTrack: Track | null = user ? currentTrack || recentList[0]?.track || null : null;
 
   if (!isOpen) return null;
 
@@ -260,23 +266,25 @@ export function ProfileModal({
 
           {/* Action buttons (Share & Edit Profile / Sign in) */}
           <div className="flex items-center gap-2 pr-8 shrink-0">
-            <button
-              type="button"
-              onClick={handleShare}
-              className="h-8 px-3.5 rounded-full bg-[#222222] hover:bg-[#2C2C2C] text-white text-xs font-semibold flex items-center gap-1.5 border border-white/5 transition-colors cursor-pointer"
-            >
-              {copiedShare ? (
-                <>
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                  <span className="text-emerald-400">Copied</span>
-                </>
-              ) : (
-                <>
-                  <Share2 className="w-3.5 h-3.5" />
-                  <span>Share</span>
-                </>
-              )}
-            </button>
+            {user && (
+              <button
+                type="button"
+                onClick={handleShare}
+                className="h-8 px-3.5 rounded-full bg-[#222222] hover:bg-[#2C2C2C] text-white text-xs font-semibold flex items-center gap-1.5 border border-white/5 transition-colors cursor-pointer"
+              >
+                {copiedShare ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="text-emerald-400">Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Share</span>
+                  </>
+                )}
+              </button>
+            )}
 
             {user ? (
               <button
@@ -320,22 +328,61 @@ export function ProfileModal({
           </div>
         </div>
 
-        {/* 2-Column Module Layout */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
-          {/* Left Column: Top Tracks & Recent */}
-          <div className="flex flex-col gap-3">
-            {/* Top tracks card */}
-            <div className="bg-[#181818] border border-white/5 rounded-2xl p-3.5 flex flex-col gap-2 shadow-lg">
-              <div className="flex items-baseline gap-1.5">
-                <h3 className="text-sm font-bold text-white tracking-tight">Top tracks</h3>
-                <span className="text-xs text-zinc-400 font-medium">Month</span>
+        {!user ? (
+          <div className="bg-[#181818] border border-white/5 rounded-2xl p-8 flex flex-col items-center text-center gap-3.5">
+            <div className="w-12 h-12 rounded-2xl bg-[#222222] border border-white/10 flex items-center justify-center text-zinc-300">
+              <LogIn className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-white">Sign in to view your listening stats</h3>
+              <p className="text-xs text-zinc-400 mt-1 max-w-md">
+                Your top tracks, top artists, recent listening history, and pinned playlists are loaded from your cloud account when signed in.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenAuth();
+              }}
+              className="h-9 px-5 rounded-full bg-white text-black hover:bg-zinc-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer mt-1"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              <span>Sign in</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {!isCloudSynced && (
+              <div className="px-3.5 py-2 rounded-xl bg-[#1A1A1A] border border-white/10 flex items-center justify-between gap-3 text-[11px] text-zinc-300">
+                <span>
+                  Offline right now — showing cached stats until reconnected to database.
+                </span>
               </div>
+            )}
 
-              {topTracks.length === 0 ? (
-                <p className="text-xs text-zinc-500 py-3 text-center">
-                  Play tracks to build your top tracks list
-                </p>
-              ) : (
+            {/* 2-Column Module Layout */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-start">
+              {/* Left Column: Top Tracks & Recent */}
+              <div className="flex flex-col gap-3">
+                {/* Top tracks card */}
+                <div className="bg-[#181818] border border-white/5 rounded-2xl p-3.5 flex flex-col gap-2 shadow-lg">
+                  <div className="flex items-baseline gap-1.5">
+                    <h3 className="text-sm font-bold text-white tracking-tight">Top tracks</h3>
+                    <span className="text-xs text-zinc-400 font-medium">Month</span>
+                  </div>
+
+                  {loadingStats && topTracks.length === 0 ? (
+                    <div className="flex flex-col gap-1.5 py-1">
+                      {Array.from({ length: 4 }).map((_, i) => (
+                        <div key={i} className="h-9 rounded-xl bg-[#222222] animate-pulse" />
+                      ))}
+                    </div>
+                  ) : topTracks.length === 0 ? (
+                    <p className="text-xs text-zinc-500 py-3 text-center">
+                      Play tracks to build your top tracks list
+                    </p>
+                  ) : (
                 <div className="flex flex-col gap-0.5">
                   {topTracks.map((stat, idx) => {
                     const isCurrent = stat.track.id === currentTrack?.id;
@@ -395,7 +442,13 @@ export function ProfileModal({
                 <h3 className="text-sm font-bold text-white tracking-tight">Recent</h3>
               </div>
 
-              {recentList.length === 0 ? (
+              {loadingStats && recentList.length === 0 ? (
+                <div className="flex flex-col gap-1.5 py-1">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="h-9 rounded-xl bg-[#222222] animate-pulse" />
+                  ))}
+                </div>
+              ) : recentList.length === 0 ? (
                 <p className="text-xs text-zinc-500 py-3 text-center">
                   No recent listening history
                 </p>
@@ -492,7 +545,13 @@ export function ProfileModal({
                 </div>
               )}
 
-              {topArtists.length === 0 ? (
+              {loadingStats && topArtists.length === 0 ? (
+                <div className="flex flex-col gap-1.5 py-2">
+                  {Array.from({ length: 4 }).map((_, i) => (
+                    <div key={i} className="h-7 w-36 rounded-full bg-[#222222] animate-pulse" />
+                  ))}
+                </div>
+              ) : topArtists.length === 0 ? (
                 <p className="text-xs text-zinc-500 py-6 text-center">
                   No top artists yet
                 </p>
@@ -665,6 +724,8 @@ export function ProfileModal({
             </div>
           </div>
         </div>
+          </>
+        )}
 
         {/* Edit Profile Submodal */}
         {editModalOpen && (

@@ -863,20 +863,18 @@ fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
         "piped_kavin" => vec![
             "https://pipedapi.kavin.rocks",
             "https://api.piped.private.coffee",
-            "https://pipedapi.adminforge.de",
             "https://pipedapi.ducks.party",
         ],
         "piped_adminforge" => vec![
             "https://pipedapi.adminforge.de",
             "https://api.piped.private.coffee",
-            "https://pipedapi.kavin.rocks",
             "https://pipedapi.ducks.party",
         ],
         _ => vec![
             "https://api.piped.private.coffee",
+            "https://pipedapi.ducks.party",
             "https://pipedapi.adminforge.de",
             "https://pipedapi.kavin.rocks",
-            "https://pipedapi.ducks.party",
         ],
     }
 }
@@ -3804,7 +3802,7 @@ pub async fn vault_fetch_home_feed(
 ) -> Result<HomeFeedResult, String> {
     let batch_num = batch.unwrap_or(1);
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
-    let client = build_http_client(14)?;
+    let client = build_http_client(7)?;
 
     // 0. Optional custom proxy backend if configured by user
     if let Some(proxy_raw) = custom_proxy_url {
@@ -3852,21 +3850,20 @@ pub async fn vault_fetch_home_feed(
             &mut chart_nodes,
         );
         if chart_nodes.is_empty() {
-            if let Some(charts_page) = fetch_ytm_browse_json(&client, "FEmusic_charts", None).await
-            {
+            let (charts_opt, fallback_pl_opt) = tokio::join!(
+                fetch_ytm_browse_json(&client, "FEmusic_charts", None),
+                fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None)
+            );
+            if let Some(charts_page) = charts_opt {
                 let mut cn = Vec::new();
                 collect_objects_by_key(&charts_page, "musicResponsiveListItemRenderer", &mut cn);
                 if !cn.is_empty() {
                     us_top_page = charts_page;
-                } else if let Some(fallback_pl) = fetch_ytm_browse_json(
-                    &client,
-                    "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM",
-                    None,
-                )
-                .await
-                {
+                } else if let Some(fallback_pl) = fallback_pl_opt {
                     us_top_page = fallback_pl;
                 }
+            } else if let Some(fallback_pl) = fallback_pl_opt {
+                us_top_page = fallback_pl;
             }
         }
 
@@ -3895,11 +3892,19 @@ pub async fn vault_fetch_home_feed(
         let pop_params = find_category_params("Pop");
         let chill_params = find_category_params("Chill");
         let dance_params = find_category_params("Dance & electronic");
-        let rock_params = find_category_params("Rock")
-            .or_else(|| find_category_params("Party"))
-            .or_else(|| find_category_params("Focus"));
+        let (fourth_title, fourth_params) = if let Some(p) = find_category_params("Hip-hop") {
+            ("Hip-Hop Hits", Some(p))
+        } else if let Some(p) = find_category_params("Feel good") {
+            ("Feel Good", Some(p))
+        } else if let Some(p) = find_category_params("Workout") {
+            ("Workout", Some(p))
+        } else if let Some(p) = find_category_params("Party") {
+            ("Party Mix", Some(p))
+        } else {
+            ("Curated Mixes", None)
+        };
 
-        let (pop_opt, chill_opt, dance_opt, rock_opt) = tokio::join!(
+        let (pop_opt, chill_opt, dance_opt, fourth_opt) = tokio::join!(
             async {
                 match pop_params.as_deref() {
                     Some(p) => {
@@ -3928,7 +3933,7 @@ pub async fn vault_fetch_home_feed(
                 }
             },
             async {
-                match rock_params.as_deref() {
+                match fourth_params.as_deref() {
                     Some(p) => {
                         fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
                             .await
@@ -3941,7 +3946,7 @@ pub async fn vault_fetch_home_feed(
         let pop_page = pop_opt.unwrap_or(serde_json::Value::Null);
         let chill_page = chill_opt.unwrap_or(serde_json::Value::Null);
         let dance_page = dance_opt.unwrap_or(serde_json::Value::Null);
-        let rock_page = rock_opt.unwrap_or(serde_json::Value::Null);
+        let fourth_page = fourth_opt.unwrap_or(serde_json::Value::Null);
 
         let mut used_titles: HashSet<String> = HashSet::new();
 
@@ -4001,21 +4006,18 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        let rock_rows = extract_named_playlist_rows(&[&rock_page]);
-        if let Some(rock_row) = rock_rows
+        let fourth_rows = extract_named_playlist_rows(&[&fourth_page]);
+        if let Some(fourth_row) = fourth_rows
             .iter()
-            .find(|r| {
-                let l = r.title.to_ascii_lowercase();
-                l.contains("rock") || l.contains("party")
-            })
-            .or_else(|| rock_rows.first())
+            .find(|r| r.title.to_ascii_lowercase().contains("featured"))
+            .or_else(|| fourth_rows.first())
         {
-            if !rock_row.items.is_empty() {
-                used_titles.insert(rock_row.title.to_ascii_lowercase());
+            if !fourth_row.items.is_empty() {
+                used_titles.insert(fourth_row.title.to_ascii_lowercase());
                 playlist_rows.push(HomePlaylistRow {
-                    id: "row-rock-hits".to_string(),
-                    title: "Rock Essentials".to_string(),
-                    items: rock_row.items.clone(),
+                    id: "row-genre-highlights".to_string(),
+                    title: fourth_title.to_string(),
+                    items: fourth_row.items.clone(),
                 });
             }
         }
@@ -4026,7 +4028,7 @@ pub async fn vault_fetch_home_feed(
                 .into_iter()
                 .chain(chill_rows)
                 .chain(dance_rows)
-                .chain(rock_rows)
+                .chain(fourth_rows)
                 .chain(top_rows)
             {
                 if playlist_rows.len() >= 4 {
@@ -4040,12 +4042,12 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        for page in [&us_top_page, &pop_page, &chill_page, &dance_page, &rock_page] {
+        for page in [&us_top_page, &pop_page, &chill_page, &dance_page, &fourth_page] {
             let mut nodes = Vec::new();
             collect_objects_by_key(page, "musicResponsiveListItemRenderer", &mut nodes);
             for node in nodes {
                 if let Some(parsed) = parse_ytm_responsive_item(node) {
-                    if seen_tracks.insert(parsed.id.clone()) {
+                    if parsed.duration_seconds > 0 && seen_tracks.insert(parsed.id.clone()) {
                         tracks.push(parsed);
                     }
                 }
@@ -4058,17 +4060,17 @@ pub async fn vault_fetch_home_feed(
         collect_objects_by_key(&page, "musicResponsiveListItemRenderer", &mut nodes);
         for node in nodes {
             if let Some(parsed) = parse_ytm_responsive_item(node) {
-                if seen_tracks.insert(parsed.id.clone()) {
+                if parsed.duration_seconds > 0 && seen_tracks.insert(parsed.id.clone()) {
                     tracks.push(parsed);
                 }
             }
         }
     }
 
-    // Fallback to Piped trending if YouTube Music browse returned 0 tracks
+    // Music-only Piped fallback if YouTube Music browse returned 0 tracks (never general /trending)
     if tracks.is_empty() {
         for node in piped_nodes_for_preset(&preset_val) {
-            let endpoint = format!("{node}/trending?region=US");
+            let endpoint = format!("{node}/search?q=Top+Hits+Music&filter=music_songs");
             let Ok(resp) = client
                 .get(&endpoint)
                 .header("Accept", "application/json")
@@ -4080,20 +4082,28 @@ pub async fn vault_fetch_home_feed(
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(items) = resp.json::<Vec<serde_json::Value>>().await else {
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            let Some(items) = json.get("items").and_then(|v| v.as_array()) else {
                 continue;
             };
             for item in items {
+                if let Some(item_type) = item.get("type").and_then(|v| v.as_str()) {
+                    if item_type != "stream" {
+                        continue;
+                    }
+                }
                 let Some(url_str) = item.get("url").and_then(|v| v.as_str()) else {
                     continue;
                 };
                 let Some(vid) = extract_video_id_from_url(url_str) else {
                     continue;
                 };
-                if !seen_tracks.insert(vid.clone()) {
+                let dur_sec = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+                if dur_sec == 0 || !seen_tracks.insert(vid.clone()) {
                     continue;
                 }
-                let dur_sec = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
                 let raw_thumb = item
                     .get("thumbnail")
                     .and_then(|v| v.as_str())

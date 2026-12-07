@@ -3,10 +3,10 @@
   "appId": "1:235716334882:web:b02be02472bbbd19ae017b",
   "apiKey": "AIzaSyDvAsWidCMGeEvFWi_IpgUH7khcNEe6mtE",
   "authDomain": "dev-lunamusic.firebaseapp.com",
-  "firestoreDatabaseId": "(default)",
+  "firestoreDatabaseId": "ai-studio-lunamusic-b9b9329e-8131-4d84-a67a-ec6a30413462",
   "storageBucket": "dev-lunamusic.firebasestorage.app",
   "messagingSenderId": "235716334882",
   "measurementId": "",
-  "oAuthClientId": "",
+  "oAuthClientId": "235716334882-2bb7ta5nfgrbl598lb5b5u110jiahf1n.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

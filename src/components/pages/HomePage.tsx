@@ -338,9 +338,14 @@ export function HomePage({
 
       {/* Top Tracks — Compact 3-Column Grid */}
       <section className="flex flex-col gap-1.5 pt-1">
-        {isOffline ? (
+        {isOffline || loading ? (
           <>
-            <div className="h-5 w-28 bg-[#1C1C1C] rounded animate-pulse mb-1" />
+            <div className="flex items-center justify-between h-8">
+              <div className="h-5 w-28 bg-[#1C1C1C] rounded animate-pulse" />
+              {!isOffline && (
+                <div className="h-8 w-20 bg-[#1C1C1C] rounded animate-pulse" />
+              )}
+            </div>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2">
               {Array.from({ length: 9 }).map((_, i) => (
                 <div
@@ -364,45 +369,36 @@ export function HomePage({
                 onClick={onRefresh}
                 className="h-8 px-3 rounded border border-zinc-800 bg-[#1A1A1A] text-xs text-zinc-300 hover:text-white hover:border-zinc-600 flex items-center gap-1.5 cursor-pointer"
               >
-                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <RefreshCw className="w-3.5 h-3.5" />
                 <span>Refresh</span>
               </button>
             </div>
 
-            {loading ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2">
-                {Array.from({ length: 9 }).map((_, i) => (
-                  <div
-                    key={i}
-                    className="h-14 rounded-lg bg-[#1A1A1A] animate-pulse"
-                  />
-                ))}
+            {error ? (
+              <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Unable to fetch live feed</p>
+                  <p className="text-xs text-zinc-400 mt-1">{error}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onRefresh}
+                  className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
+                >
+                  Retry
+                </button>
               </div>
-            ) : error ? (
-            <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
-              <div>
-                <p className="text-sm font-medium text-white">Unable to fetch live feed</p>
-                <p className="text-xs text-zinc-400 mt-1">{error}</p>
+            ) : tracks.length === 0 ? (
+              <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
+                No chart tracks returned. Try searching directly in Search.
               </div>
-              <button
-                type="button"
-                onClick={onRefresh}
-                className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
-              >
-                Retry
-              </button>
-            </div>
-          ) : tracks.length === 0 ? (
-            <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
-              No chart tracks returned. Try searching directly in Search.
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
-              {tracks.slice(0, 15).map((track) =>
-                renderCompactTrackRow(track, tracks, 'top')
-              )}
-            </div>
-          )}
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
+                {tracks.slice(0, 15).map((track) =>
+                  renderCompactTrackRow(track, tracks, 'top')
+                )}
+              </div>
+            )}
           </>
         )}
       </section>

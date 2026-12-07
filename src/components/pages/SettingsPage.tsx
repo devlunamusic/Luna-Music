@@ -448,7 +448,7 @@ export function SettingsPage({
                         {' · '}
                         {isGoogleUser ? 'Google account' : 'Email account'}
                         {' · '}
-                        {isCloudSynced ? 'Cloud sync active' : 'Verification pending'}
+                        {isCloudSynced ? 'Cloud sync active' : 'Offline — sync paused'}
                       </p>
                     </div>
                   </div>
@@ -473,8 +473,6 @@ export function SettingsPage({
                             <p className="text-sm font-medium text-white">Email</p>
                             <p className="text-xs text-zinc-400 truncate mt-0.5">
                               {user.email || 'No email address'}
-                              {' · '}
-                              {user.emailVerified ? 'Verified' : 'Not verified'}
                             </p>
                           </div>
                         </div>
@@ -483,7 +481,7 @@ export function SettingsPage({
                           onClick={onOpenAuth}
                           className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                         >
-                          {user.emailVerified ? 'Manage' : 'Verify'}
+                          Manage
                         </button>
                       </div>
 

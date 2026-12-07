@@ -17,10 +17,8 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedOwner(userId) {
-      return isSignedIn()
-        && request.auth.uid == userId
-        && request.auth.token.email_verified == true;
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -152,14 +150,14 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow get: if isOwner(userId) && isValidId(userId);
       allow list: if false;
-      allow create: if isVerifiedOwner(userId)
+      allow create: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isVerifiedOwner(userId)
+      allow update: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
@@ -167,18 +165,18 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'authProvider', 'updatedAt']);
-      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+      allow delete: if isOwner(userId) && isValidId(userId);
 
       match /likedTracks/{trackId} {
-        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isVerifiedOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
-        allow create: if isVerifiedOwner(userId)
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidLikedTrack(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isVerifiedOwner(userId)
+        allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidLikedTrack(incoming(), userId, trackId)
@@ -187,19 +185,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'likedAt', 'updatedAt']);
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
       }
 
       match /playlists/{playlistId} {
-        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(playlistId);
-        allow list: if isVerifiedOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
-        allow create: if isVerifiedOwner(userId)
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(playlistId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(playlistId)
           && isValidUserPlaylist(incoming(), userId, playlistId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isVerifiedOwner(userId)
+        allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(playlistId)
           && isValidUserPlaylist(incoming(), userId, playlistId)
@@ -209,19 +207,18 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'coverImage', 'trackCount', 'sourceType', 'sourcePlaylistId', 'updatedAt']);
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(playlistId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(playlistId);
 
         match /tracks/{trackId} {
-          allow get: if isVerifiedOwner(userId)
+          allow get: if isOwner(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId));
-          allow list: if isVerifiedOwner(userId)
+          allow list: if isOwner(userId)
             && isValidId(userId)
-            && isValidId(playlistId)
-            && existing().uid == request.auth.uid;
-          allow create: if isVerifiedOwner(userId)
+            && isValidId(playlistId);
+          allow create: if isOwner(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -230,7 +227,7 @@ service cloud.firestore {
             && incoming().updatedAt == request.time
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId))
             && get(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId)).data.uid == userId;
-          allow update: if isVerifiedOwner(userId)
+          allow update: if isOwner(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -243,7 +240,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'addedAt', 'updatedAt'])
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId))
             && get(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId)).data.uid == userId;
-          allow delete: if isVerifiedOwner(userId)
+          allow delete: if isOwner(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -252,15 +249,15 @@ service cloud.firestore {
       }
 
       match /searchHistory/{trackId} {
-        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isVerifiedOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
-        allow create: if isVerifiedOwner(userId)
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidSearchHistoryItem(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isVerifiedOwner(userId)
+        allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidSearchHistoryItem(incoming(), userId, trackId)
@@ -269,19 +266,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'queryText', 'searchedAt', 'updatedAt']);
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
       }
 
       match /streamHistory/{trackId} {
-        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isVerifiedOwner(userId) && isValidId(userId) && existing().uid == request.auth.uid;
-        allow create: if isVerifiedOwner(userId)
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidStreamHistoryItem(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isVerifiedOwner(userId)
+        allow update: if isOwner(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidStreamHistoryItem(incoming(), userId, trackId)
@@ -290,7 +287,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'updatedAt']);
-        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
       }
     }
   }

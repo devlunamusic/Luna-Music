@@ -18,10 +18,20 @@ import {
 } from './vaultBridge';
 
 export function getCleanBaseUrl(customProxyUrl?: string): string {
-  if (customProxyUrl && customProxyUrl.trim()) {
-    return customProxyUrl.trim().replace(/\/+$/, '');
+  const raw = customProxyUrl?.trim();
+  if (!raw) return '';
+  let candidate = raw.replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(candidate)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|0\.0\.0\.0|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(candidate);
+    candidate = `${isLocal ? 'http' : 'https'}://${candidate}`;
   }
-  return '';
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return (parsed.origin + parsed.pathname).replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
 }
 
 /**
@@ -103,7 +113,8 @@ async function handleGenericFallback<T>(url: string): Promise<T> {
 export async function getHomeFeed(
   batch: number = 1,
   preset: string = 'auto',
-  customProxyUrl?: string
+  customProxyUrl?: string,
+  forceRefresh: boolean = false
 ): Promise<{
   tracks: Track[];
   playlists: PlaylistSummary[];
@@ -115,13 +126,14 @@ export async function getHomeFeed(
 
   // 1. Try local Express backend or user-configured custom proxy server
   if (!isTauriRuntime() || Boolean(base)) {
-    const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}`;
+    const refreshParam = forceRefresh ? '&refresh=1' : '';
+    const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}${refreshParam}`;
     const result = await safeFetchJson<{
       tracks?: Track[];
       playlists?: PlaylistSummary[];
       playlistRows?: PlaylistRow[];
       hasMore?: boolean;
-    }>(targetUrl);
+    }>(targetUrl, { signal: AbortSignal.timeout(8500) });
 
     if (result.ok && result.data) {
       const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
@@ -154,83 +166,59 @@ export async function getHomeFeed(
     }
   }
 
-  // 3. Direct client-side Piped fallback when running without backend proxy
+  // 3. Direct client-side Piped music-only fallback (active mirrors, music_songs filter only)
   const mirrors =
     preset === 'piped_kavin'
-      ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.adminforge.de']
+      ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.ducks.party']
       : preset === 'piped_adminforge'
-        ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks']
-        : ['https://api.piped.private.coffee', 'https://pipedapi.adminforge.de', 'https://pipedapi.kavin.rocks'];
+        ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.ducks.party']
+        : ['https://api.piped.private.coffee', 'https://pipedapi.ducks.party'];
 
   for (const mirror of mirrors) {
     try {
-      const [trendingResp, topChartResp] = await Promise.all([
-        fetch(`${mirror}/trending?region=US`, {
+      const musicSearchResp = await fetch(
+        `${mirror}/search?q=${encodeURIComponent('Top Hits Music')}&filter=music_songs`,
+        {
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(5500),
-        }).catch(() => null),
-        fetch(`${mirror}/playlists/PL4fGSI1pDJn61unMfmrUSz68RT8IFFnks`, {
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(5500),
-        }).catch(() => null),
-      ]);
-
-      const tracks: Track[] = [];
-      const seen = new Set<string>();
-
-      const pushPipedStream = (item: {
-        url?: string;
-        title?: string;
-        uploaderName?: string;
-        duration?: number;
-        thumbnail?: string;
-      }) => {
-        const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-        const id = match?.[1];
-        if (!id || seen.has(id)) return;
-        seen.add(id);
-        const dur = Number(item.duration || 0);
-        const mins = Math.floor(dur / 60);
-        const secs = dur % 60;
-        tracks.push({
-          id,
-          title: item.title || 'Untitled Track',
-          artist: item.uploaderName || 'Unknown Artist',
-          durationSeconds: dur,
-          durationLabel: dur > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : '0:00',
-          thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
-          source: 'newpipe',
-        });
-      };
-
-      if (topChartResp?.ok) {
-        const chartJson = (await topChartResp.json()) as {
-          relatedStreams?: Array<{
-            url?: string;
-            title?: string;
-            uploaderName?: string;
-            duration?: number;
-            thumbnail?: string;
-          }>;
-        };
-        for (const item of chartJson.relatedStreams || []) {
-          pushPipedStream(item);
+          signal: AbortSignal.timeout(4500),
         }
-      }
+      ).catch(() => null);
 
-      if (trendingResp?.ok) {
-        const trendingItems = (await trendingResp.json()) as Array<{
+      if (!musicSearchResp?.ok) continue;
+
+      const json = (await musicSearchResp.json()) as {
+        items?: Array<{
           url?: string;
           title?: string;
           uploaderName?: string;
           duration?: number;
           thumbnail?: string;
+          type?: string;
         }>;
-        if (Array.isArray(trendingItems)) {
-          for (const item of trendingItems) {
-            pushPipedStream(item);
-          }
-        }
+      };
+
+      const tracks: Track[] = [];
+      const seen = new Set<string>();
+
+      for (const item of json.items || []) {
+        if (item.type && item.type !== 'stream') continue;
+        const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+        const id = match?.[1];
+        const dur = Number(item.duration || 0);
+        if (!id || dur <= 0 || seen.has(id)) continue;
+        seen.add(id);
+        const mins = Math.floor(dur / 60);
+        const secs = dur % 60;
+        tracks.push({
+          id,
+          title: item.title?.trim() || 'Untitled Track',
+          artist: item.uploaderName?.trim() || 'Unknown Artist',
+          durationSeconds: dur,
+          durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+          thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
+          source: 'newpipe',
+          isAudio: true,
+        });
       }
 
       if (tracks.length > 0) {

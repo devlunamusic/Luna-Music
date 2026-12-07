@@ -226,7 +226,7 @@ export function TrackList({
                     </p>
                     {playlists.length === 0 ? (
                       <p className="px-2 py-2 text-xs text-zinc-400">
-                        Create a playlist in Playlists first.
+                        Sign in and create a playlist in Playlists first.
                       </p>
                     ) : (
                       playlists.map((pl) => {

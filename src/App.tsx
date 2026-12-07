@@ -34,6 +34,7 @@ import {
   deletePlaylistInCloud,
   ensureUserProfile,
   FirestoreOfflineError,
+  loadProfileStatsFromCloud,
   loadUserAccountData,
   recordSearchHistoryInCloud,
   recordStreamHistoryInCloud,
@@ -136,6 +137,55 @@ function getVaultScope(uid?: string | null): string {
   return cleaned || 'guest';
 }
 
+const HOME_FEED_CACHE_KEY = 'luna_home_feed_cache_v1';
+const HOME_FEED_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+
+interface CachedHomeFeed {
+  tracks: Track[];
+  playlistRows: PlaylistRow[];
+  playlists: PlaylistSummary[];
+  savedAt: number;
+}
+
+function readCachedHomeFeed(): CachedHomeFeed | null {
+  try {
+    const raw = localStorage.getItem(HOME_FEED_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedHomeFeed>;
+    if (!parsed || typeof parsed.savedAt !== 'number') return null;
+    if (Date.now() - parsed.savedAt > HOME_FEED_CACHE_TTL_MS) return null;
+    const tracks = Array.isArray(parsed.tracks)
+      ? parsed.tracks.filter(
+          (t): t is Track =>
+            Boolean(t && typeof t.id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(t.id) && t.title)
+        )
+      : [];
+    const playlistRows = Array.isArray(parsed.playlistRows) ? parsed.playlistRows : [];
+    const playlists = Array.isArray(parsed.playlists) ? parsed.playlists : [];
+    if (tracks.length === 0 && playlistRows.length === 0) return null;
+    return { tracks, playlistRows, playlists, savedAt: parsed.savedAt };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedHomeFeed(data: Omit<CachedHomeFeed, 'savedAt'>): void {
+  try {
+    if (data.tracks.length === 0 && data.playlistRows.length === 0) return;
+    localStorage.setItem(
+      HOME_FEED_CACHE_KEY,
+      JSON.stringify({
+        tracks: data.tracks.slice(0, 48),
+        playlistRows: data.playlistRows.slice(0, 4),
+        playlists: data.playlists.slice(0, 96),
+        savedAt: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function buildCachedTrackEntries(
   cachedMap: Map<string, CachedAudioEntryInfo>
 ): LikedTrackEntry[] {
@@ -180,7 +230,6 @@ export default function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [emailVerifiedFlag, setEmailVerifiedFlag] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [loadedScope, setLoadedScope] = useState<string | null>(null);
 
@@ -190,13 +239,22 @@ export default function App() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [vaultReady, setVaultReady] = useState(false);
 
-  const [homeTracks, setHomeTracks] = useState<Track[]>([]);
-  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>([]);
-  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>([]);
-  const [homeLoading, setHomeLoading] = useState(true);
+  const initialHomeCache = useMemo(() => readCachedHomeFeed(), []);
+  const [homeTracks, setHomeTracks] = useState<Track[]>(() => initialHomeCache?.tracks || []);
+  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>(
+    () => initialHomeCache?.playlistRows || []
+  );
+  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>(
+    () => initialHomeCache?.playlists || []
+  );
+  const [homeLoading, setHomeLoading] = useState(() => !initialHomeCache);
   const [homeLoadingMore, setHomeLoadingMore] = useState(false);
   const [homeHasMore, setHomeHasMore] = useState(true);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const hasHomeContentRef = useRef(Boolean(initialHomeCache));
+  hasHomeContentRef.current = homeTracks.length > 0 || homePlaylistRows.length > 0;
+  const [profileStatsLoading, setProfileStatsLoading] = useState(false);
+  const lastProfileRefreshAtRef = useRef(0);
 
   const [likedEntries, setLikedEntries] = useState<LikedTrackEntry[]>([]);
   const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>([]);
@@ -246,10 +304,7 @@ export default function App() {
 
   const effectiveOffline = !browserOnline || settings.offlineMode;
   const storageScope = getVaultScope(currentUser?.uid);
-  const cloudUid =
-    !effectiveOffline && currentUser && (currentUser.emailVerified || emailVerifiedFlag)
-      ? currentUser.uid
-      : null;
+  const cloudUid = !effectiveOffline && currentUser ? currentUser.uid : null;
 
   const trackPlayCallbackRef = useRef<(track: Track) => void>(() => {});
   const handlePlayerTrackStart = useCallback((track: Track) => {
@@ -408,7 +463,6 @@ export default function App() {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
-      setEmailVerifiedFlag(Boolean(user?.emailVerified));
       setAuthReady(true);
     });
     return unsub;
@@ -512,11 +566,7 @@ export default function App() {
         setStreamStats(localStats);
         setRecentSearches(localSearches);
 
-        if (
-          !effectiveOffline &&
-          currentUser &&
-          (currentUser.emailVerified || emailVerifiedFlag)
-        ) {
+        if (!effectiveOffline && currentUser) {
           const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
             ? 'google'
             : 'password';
@@ -588,7 +638,6 @@ export default function App() {
     authReady,
     currentUser,
     effectiveOffline,
-    emailVerifiedFlag,
     refreshVaultStats,
     reportCloudError,
     storageScope,
@@ -731,32 +780,47 @@ export default function App() {
     }
   }, [activePage, searchOpen, nowPlayingOpen]);
 
-  const fetchHomeFeed = useCallback(async () => {
-    setHomeLoading(true);
+  const fetchHomeFeed = useCallback(async (forceSpinner = false) => {
+    const showSpinner = forceSpinner || !hasHomeContentRef.current;
+    if (showSpinner) {
+      setHomeLoading(true);
+    }
     setHomeError(null);
+    void getApiStatus(settings.proxyServerUrl)
+      .then((status) => setApiStatus(status))
+      .catch(() => {});
+
     try {
-      const [status, data] = await Promise.all([
-        getApiStatus(settings.proxyServerUrl),
-        getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl),
-      ]);
-      setApiStatus(status);
+      const data = await getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl, forceSpinner);
       const nextTracks = data.tracks || [];
       const nextRows = data.playlistRows || [];
       const nextPlaylists = data.playlists || [];
-      setHomeTracks(nextTracks);
-      setHomePlaylistRows(nextRows);
-      setHomePlaylists(nextPlaylists);
-      setHomeHasMore(Boolean(data.hasMore));
-      if (
-        data.source === 'unavailable' &&
-        nextTracks.length === 0 &&
-        nextRows.length === 0 &&
-        nextPlaylists.length === 0
-      ) {
-        setHomeError('Unable to reach live music charts. Check your connection and retry.');
+      const hasLiveContent =
+        nextTracks.length > 0 || nextRows.length > 0 || nextPlaylists.length > 0;
+
+      if (hasLiveContent) {
+        setHomeTracks(nextTracks);
+        setHomePlaylistRows(nextRows);
+        setHomePlaylists(nextPlaylists);
+        setHomeHasMore(Boolean(data.hasMore));
+        writeCachedHomeFeed({
+          tracks: nextTracks,
+          playlistRows: nextRows,
+          playlists: nextPlaylists,
+        });
+      } else if (!hasHomeContentRef.current) {
+        setHomeTracks([]);
+        setHomePlaylistRows([]);
+        setHomePlaylists([]);
+        setHomeHasMore(false);
+        if (data.source === 'unavailable') {
+          setHomeError('Unable to reach live music charts. Check your connection and retry.');
+        }
       }
     } catch (err) {
-      setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
+      if (!hasHomeContentRef.current) {
+        setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
+      }
     } finally {
       setHomeLoading(false);
     }
@@ -803,11 +867,42 @@ export default function App() {
 
   useEffect(() => {
     if (!effectiveOffline) {
-      void fetchHomeFeed();
+      void fetchHomeFeed(false);
     } else {
       setHomeLoading(false);
     }
   }, [effectiveOffline, fetchHomeFeed]);
+
+  useEffect(() => {
+    if (!profileOpen || !cloudUid || effectiveOffline) return;
+    const now = Date.now();
+    const shouldRefresh = streamStats.length === 0 || now - lastProfileRefreshAtRef.current >= 15000;
+    if (!shouldRefresh) return;
+
+    let active = true;
+    lastProfileRefreshAtRef.current = now;
+    setProfileStatsLoading(true);
+    void loadProfileStatsFromCloud(cloudUid)
+      .then((cloud) => {
+        if (!active) return;
+        setUserPlaylists(cloud.playlists);
+        setRecentTracks(cloud.streamHistory);
+        setStreamStats(cloud.streamStats);
+      })
+      .catch((err) => {
+        if (!active) return;
+        reportCloudError(err);
+      })
+      .finally(() => {
+        if (active) {
+          setProfileStatsLoading(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [cloudUid, effectiveOffline, profileOpen, reportCloudError, streamStats.length]);
 
   const likedMap = useMemo(() => {
     const map = new Map<string, LikedTrackEntry>();
@@ -1562,12 +1657,10 @@ export default function App() {
         const { updateProfile } = await import('./lib/firebase');
         await updateProfile(currentUser, { displayName: newName });
         setCurrentUser((prev) => (prev ? ({ ...prev, displayName: newName } as User) : null));
-        if (currentUser.emailVerified) {
-          const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
-            ? 'google'
-            : 'password';
-          await ensureUserProfile(currentUser, provider, newName).catch(() => {});
-        }
+        const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
+          ? 'google'
+          : 'password';
+        await ensureUserProfile(currentUser, provider, newName).catch(() => {});
       } catch (err) {
         console.warn('Failed updating display name:', err);
       }
@@ -1718,10 +1811,6 @@ export default function App() {
         searchHistoryCount={recentSearches.length}
         streamHistoryCount={recentTracks.length}
         onClose={handleCloseAuthModal}
-        onVerificationRefreshed={async (refreshedUser) => {
-          setCurrentUser(refreshedUser);
-          setEmailVerifiedFlag(Boolean(refreshedUser.emailVerified));
-        }}
       />
 
       {/* Listening Stats & User Profile Popup Modal matching reference screenshot */}
@@ -1729,9 +1818,11 @@ export default function App() {
         isOpen={profileOpen}
         onClose={() => setProfileOpen(false)}
         user={currentUser}
-        streamStats={streamStats}
-        recentTracks={recentTracks}
-        userPlaylists={userPlaylists}
+        isCloudSynced={Boolean(cloudUid)}
+        loadingStats={profileStatsLoading}
+        streamStats={currentUser ? streamStats : []}
+        recentTracks={currentUser ? recentTracks : []}
+        userPlaylists={currentUser ? userPlaylists : []}
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
         currentTime={player.currentTime}
@@ -1873,7 +1964,7 @@ export default function App() {
                   isOffline={effectiveOffline}
                   offlineModeEnabled={settings.offlineMode}
                   onGoOnline={() => setSettings((prev) => ({ ...prev, offlineMode: false }))}
-                  onRefresh={() => void fetchHomeFeed()}
+                  onRefresh={() => void fetchHomeFeed(true)}
                   onFetchMore={() => void fetchMoreHomeFeed()}
                   currentTrackId={player.currentTrack?.id}
                   isPlaying={player.isPlaying}

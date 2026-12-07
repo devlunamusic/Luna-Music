@@ -899,6 +899,28 @@ async function createApp() {
   app.disable('x-powered-by');
   app.use(express.json());
 
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range');
+    res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+    if (req.method === 'OPTIONS') {
+      return res.status(204).end();
+    }
+    next();
+  });
+
+  const HOME_FEED_TTL_MS = 5 * 60 * 1000;
+  interface HomeFeedPayload {
+    tracks: NormalizedTrack[];
+    playlists: NormalizedPlaylist[];
+    playlistRows: PlaylistRow[];
+    source: string;
+    hasMore: boolean;
+  }
+  const homeFeedCache = new Map<number, { data: HomeFeedPayload; expiresAt: number }>();
+  const homeFeedInFlight = new Map<number, Promise<HomeFeedPayload>>();
+
   app.get('/api/newpipe/status', (_req, res) => {
     const configuredBase = getConfiguredNewpipeBase();
     res.json({
@@ -912,62 +934,49 @@ async function createApp() {
   app.get('/api/newpipe/home', async (req, res) => {
     try {
       const batch = Number(req.query.batch || 1);
-      const configuredBase = getConfiguredNewpipeBase();
-      let newpipeTracks: NormalizedTrack[] = [];
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const now = Date.now();
 
-      if (configuredBase && batch === 1) {
-        try {
-          const npResp = await fetch(`${configuredBase}/trending?region=US`, {
-            headers: buildNewpipeHeaders(),
-            signal: AbortSignal.timeout(5500),
-          });
-          if (npResp.ok) {
-            const items = (await npResp.json()) as Array<{
-              url?: string;
-              title?: string;
-              uploaderName?: string;
-              duration?: number;
-              thumbnail?: string;
-            }>;
-            for (const item of items) {
-              const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-              const id = match?.[1];
-              if (id && VIDEO_ID_RE.test(id)) {
-                newpipeTracks.push({
-                  id,
-                  title: item.title || 'Untitled',
-                  artist: item.uploaderName || 'Unknown Artist',
-                  durationSeconds: item.duration || 0,
-                  durationLabel: formatSeconds(item.duration || 0),
-                  thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
-                  source: 'newpipe',
-                });
-              }
-            }
-          }
-        } catch {
-          // fall through to live YouTube Music charts
+      if (!forceRefresh) {
+        const cached = homeFeedCache.get(batch);
+        if (cached && cached.expiresAt > now) {
+          return res.json(cached.data);
         }
       }
 
-      const emptyObj = (): Record<string, unknown> => ({});
-      const pages: Record<string, unknown>[] = [];
-      let tracks: NormalizedTrack[] = [...newpipeTracks];
-      const seenTracks = new Set<string>(newpipeTracks.map((t) => t.id));
-      const playlistRows: PlaylistRow[] = [];
+      const existingPromise = !forceRefresh ? homeFeedInFlight.get(batch) : undefined;
+      if (existingPromise) {
+        const payload = await existingPromise;
+        return res.json(payload);
+      }
+
+      const buildPromise = (async (): Promise<HomeFeedPayload> => {
+        const configuredBase = getConfiguredNewpipeBase();
+        const emptyObj = (): Record<string, unknown> => ({});
+        const pages: Record<string, unknown>[] = [];
+        const tracks: NormalizedTrack[] = [];
+        const seenTracks = new Set<string>();
+        const playlistRows: PlaylistRow[] = [];
 
       if (batch <= 1) {
-        let usTopPlaylistPage = await fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj);
-        let chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
-        if (chartNodes.length === 0) {
-          usTopPlaylistPage = await fetchYtMusicBrowse('FEmusic_charts').catch(emptyObj);
-          chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
-          if (chartNodes.length === 0) {
-            usTopPlaylistPage = await fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj);
-          }
-        }
+        // Fetch US Top Music Charts & Moods/Genres concurrently so app open doesn't pay two sequential RTTs
+        const [initialChartPage, moodsGenresPage] = await Promise.all([
+          fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj),
+          fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj),
+        ]);
 
-        const moodsGenresPage = await fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj);
+        let usTopPlaylistPage = initialChartPage;
+        const chartNodes = collectNodesByKey(usTopPlaylistPage, 'musicResponsiveListItemRenderer');
+        if (chartNodes.length === 0) {
+          const [chartsFallback, viralFallback] = await Promise.all([
+            fetchYtMusicBrowse('FEmusic_charts').catch(emptyObj),
+            fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj),
+          ]);
+          usTopPlaylistPage =
+            collectNodesByKey(chartsFallback, 'musicResponsiveListItemRenderer').length > 0
+              ? chartsFallback
+              : viralFallback;
+        }
 
         // Extract category buttons from Moods & Genres for US English playlist collections
         const navButtons = collectNodesByKey(moodsGenresPage, 'musicNavigationButtonRenderer');
@@ -983,9 +992,14 @@ async function createApp() {
         const popParams = findCategory('Pop');
         const chillParams = findCategory('Chill');
         const danceParams = findCategory('Dance & electronic');
-        const rockParams = findCategory('Rock') || findCategory('Party') || findCategory('Focus');
+        const fourthCategory =
+          (findCategory('Hip-hop') && { title: 'Hip-Hop Hits', params: findCategory('Hip-hop')! }) ||
+          (findCategory('Feel good') && { title: 'Feel Good', params: findCategory('Feel good')! }) ||
+          (findCategory('Workout') && { title: 'Workout', params: findCategory('Workout')! }) ||
+          (findCategory('Party') && { title: 'Party Mix', params: findCategory('Party')! }) ||
+          null;
 
-        const [popPage, chillPage, dancePage, rockPage] = await Promise.all([
+        const [popPage, chillPage, dancePage, fourthPage] = await Promise.all([
           popParams
             ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: popParams }).catch(emptyObj)
             : Promise.resolve(emptyObj()),
@@ -995,8 +1009,8 @@ async function createApp() {
           danceParams
             ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: danceParams }).catch(emptyObj)
             : Promise.resolve(emptyObj()),
-          rockParams
-            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: rockParams }).catch(emptyObj)
+          fourthCategory
+            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: fourthCategory.params }).catch(emptyObj)
             : Promise.resolve(emptyObj()),
         ]);
 
@@ -1043,18 +1057,18 @@ async function createApp() {
           usedRowTitles.add(danceRow.title.toLowerCase());
         }
 
-        // Row 4: Rock Essentials & Hits
-        const rockRows = extractNamedPlaylistRows([rockPage]);
-        const rockRow =
-          rockRows.find((r) => r.title.toLowerCase().includes('rock') || r.title.toLowerCase().includes('party')) ||
-          rockRows[0];
-        if (rockRow && rockRow.items.length > 0) {
+        // Row 4: Hip-Hop Hits / Feel Good (matched to actual YouTube Music category)
+        const fourthRows = extractNamedPlaylistRows([fourthPage]);
+        const fourthRow =
+          fourthRows.find((r) => r.title.toLowerCase().includes('featured')) ||
+          fourthRows[0];
+        if (fourthRow && fourthRow.items.length > 0) {
           playlistRows.push({
-            id: 'row-rock-hits',
-            title: 'Rock Essentials',
-            items: rockRow.items,
+            id: 'row-genre-highlights',
+            title: fourthCategory?.title || fourthRow.title,
+            items: fourthRow.items,
           });
-          usedRowTitles.add(rockRow.title.toLowerCase());
+          usedRowTitles.add(fourthRow.title.toLowerCase());
         }
 
         // Backfill up to 4 rows from other discovered shelves if needed
@@ -1063,7 +1077,7 @@ async function createApp() {
             ...popRows,
             ...chillRows,
             ...danceRows,
-            ...rockRows,
+            ...fourthRows,
             ...extractNamedPlaylistRows([usTopPlaylistPage]),
           ];
           for (const cand of allOtherRows) {
@@ -1076,7 +1090,7 @@ async function createApp() {
           }
         }
 
-        pages.push(usTopPlaylistPage, popPage, chillPage, dancePage, rockPage);
+        pages.push(usTopPlaylistPage, popPage, chillPage, dancePage, fourthPage);
       } else {
         const usTrendingPage = await fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj);
         pages.push(usTrendingPage);
@@ -1087,9 +1101,92 @@ async function createApp() {
       );
       for (const node of trackNodes) {
         const parsed = parseResponsiveTrack(node);
-        if (parsed && !seenTracks.has(parsed.id)) {
+        if (parsed && !seenTracks.has(parsed.id) && parsed.durationSeconds > 0) {
           seenTracks.add(parsed.id);
           tracks.push(parsed);
+        }
+      }
+
+      // YTMusic songs search fallback before Piped mirrors if chart browse returned zero tracks
+      if (tracks.length === 0) {
+        try {
+          const searchFallback = await executeYtMusicSearch('Top Hits Songs', 'songs');
+          for (const t of searchFallback.tracks) {
+            if (!seenTracks.has(t.id) && t.durationSeconds > 0) {
+              seenTracks.add(t.id);
+              tracks.push(t);
+            }
+          }
+        } catch {
+          // continue to Piped fallback
+        }
+      }
+
+      // Music-only Piped fallback ONLY if YouTube Music returned zero tracks (never general /trending)
+      if (tracks.length === 0) {
+        const musicMirrors = [
+          ...(configuredBase ? [configuredBase] : []),
+          'https://api.piped.private.coffee',
+          'https://pipedapi.adminforge.de',
+          'https://pipedapi.kavin.rocks',
+        ];
+        const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+
+        try {
+          const mirrorTracks = await Promise.any(
+            musicMirrors.map(async (mirror) => {
+              const npResp = await fetch(
+                `${mirror}/search?q=Top+Hits+Music&filter=music_songs${keyQuery}`,
+                {
+                  headers: mirror === configuredBase ? buildNewpipeHeaders() : { Accept: 'application/json' },
+                  signal: AbortSignal.timeout(4500),
+                }
+              );
+              if (!npResp.ok) throw new Error(`Mirror HTTP ${npResp.status}`);
+              const json = (await npResp.json()) as {
+                items?: Array<{
+                  url?: string;
+                  title?: string;
+                  uploaderName?: string;
+                  duration?: number;
+                  thumbnail?: string;
+                  type?: string;
+                }>;
+              };
+              const list: NormalizedTrack[] = [];
+              const localSeen = new Set<string>();
+              for (const item of json.items || []) {
+                if (item.type && item.type !== 'stream') continue;
+                const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+                const id = match?.[1];
+                const dur = Number(item.duration || 0);
+                if (id && VIDEO_ID_RE.test(id) && dur > 0 && !localSeen.has(id)) {
+                  localSeen.add(id);
+                  list.push({
+                    id,
+                    title: item.title?.trim() || 'Untitled Track',
+                    artist: item.uploaderName?.trim() || 'Unknown Artist',
+                    durationSeconds: dur,
+                    durationLabel: formatSeconds(dur),
+                    thumbnail: upgradeThumbnailUrl(item.thumbnail || '', id),
+                    source: 'newpipe',
+                    isAudio: true,
+                  });
+                }
+              }
+              if (list.length === 0) throw new Error('Empty mirror results');
+              return list;
+            })
+          );
+          for (const t of mirrorTracks) {
+            if (!seenTracks.has(t.id)) {
+              seenTracks.add(t.id);
+              tracks.push(t);
+            }
+          }
+        } catch {
+          // all mirrors unavailable
         }
       }
 
@@ -1104,13 +1201,31 @@ async function createApp() {
         }
       }
 
-      res.json({
+      const payload: HomeFeedPayload = {
         tracks: tracks.slice(0, 48),
         playlists: playlists.slice(0, 96),
         playlistRows: playlistRows.slice(0, 4),
-        source: newpipeTracks.length > 0 ? 'newpipe' : 'ytmusic',
+        source: tracks.some((t) => t.source === 'ytmusic') ? 'ytmusic' : 'newpipe',
         hasMore: false,
-      });
+      };
+      if (payload.tracks.length > 0 || payload.playlistRows.length > 0) {
+        homeFeedCache.set(batch, {
+          data: payload,
+          expiresAt: Date.now() + HOME_FEED_TTL_MS,
+        });
+      }
+      return payload;
+      })();
+
+      homeFeedInFlight.set(batch, buildPromise);
+      try {
+        const payload = await buildPromise;
+        res.json(payload);
+      } finally {
+        if (homeFeedInFlight.get(batch) === buildPromise) {
+          homeFeedInFlight.delete(batch);
+        }
+      }
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to load live music feed',

@@ -6,7 +6,6 @@ import {
   Loader2,
   LogOut,
   Mail,
-  RefreshCw,
   ShieldCheck,
   User as UserIcon,
   X,
@@ -16,7 +15,6 @@ import {
   auth,
   createUserWithEmailAndPassword,
   googleProvider,
-  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -34,7 +32,6 @@ interface AuthModalProps {
   searchHistoryCount: number;
   streamHistoryCount: number;
   onClose: () => void;
-  onVerificationRefreshed: (user: User) => Promise<void>;
 }
 
 function GoogleMark() {
@@ -103,7 +100,6 @@ export function AuthModal({
   searchHistoryCount,
   streamHistoryCount,
   onClose,
-  onVerificationRefreshed,
 }: AuthModalProps) {
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
   const [displayName, setDisplayName] = useState('');
@@ -164,22 +160,20 @@ export function AuthModal({
         const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
         const cleanName = displayName.trim() || email.trim().split('@')[0] || 'Luna Listener';
         await updateProfile(cred.user, { displayName: cleanName });
-        await sendEmailVerification(cred.user);
-        setInfo(
-          'Account created. Check your inbox and verify your email address to enable cloud syncing.'
-        );
+        try {
+          await ensureUserProfile(cred.user, 'password', cleanName);
+        } catch {
+          // App.tsx handles background profile/cloud sync retries and error reporting
+        }
+        onClose();
       } else {
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
-        if (cred.user.emailVerified) {
-          try {
-            await ensureUserProfile(cred.user, 'password');
-          } catch {
-            // App.tsx handles background profile/cloud sync retries and error reporting
-          }
-          onClose();
-        } else {
-          setInfo('Signed in. Please verify your email address to activate cloud database sync.');
+        try {
+          await ensureUserProfile(cred.user, 'password');
+        } catch {
+          // App.tsx handles background profile/cloud sync retries and error reporting
         }
+        onClose();
       }
     } catch (err) {
       setError(formatAuthError(err));
@@ -199,44 +193,6 @@ export function AuthModal({
     try {
       await sendPasswordResetEmail(auth, email.trim());
       setInfo(`Password reset link sent to ${email.trim()}.`);
-    } catch (err) {
-      setError(formatAuthError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResendVerification = async () => {
-    if (!user) return;
-    setBusy(true);
-    setError(null);
-    setInfo(null);
-    try {
-      await sendEmailVerification(user);
-      setInfo(`Verification email re-sent to ${user.email}.`);
-    } catch (err) {
-      setError(formatAuthError(err));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCheckVerification = async () => {
-    if (!user) return;
-    setBusy(true);
-    setError(null);
-    setInfo(null);
-    try {
-      await user.reload();
-      await user.getIdToken(true);
-      const refreshed = auth.currentUser;
-      if (refreshed?.emailVerified) {
-        await ensureUserProfile(refreshed, 'password');
-        await onVerificationRefreshed(refreshed);
-        setInfo('Email verified! Personal cloud sync is now active.');
-      } else {
-        setError('Email is still not verified yet. Please click the link sent to your inbox.');
-      }
     } catch (err) {
       setError(formatAuthError(err));
     } finally {
@@ -330,42 +286,12 @@ export function AuthModal({
                 </div>
               </div>
 
-              {user.emailVerified ? (
-                <div className="p-3.5 rounded-xl bg-white/[0.04] border border-white/10 flex items-center gap-2.5 text-xs text-zinc-200">
-                  <ShieldCheck className="w-4 h-4 text-white shrink-0" />
-                  <span>
-                    Personal Firebase cloud sync active for liked songs, playlists, searches &amp; stream history.
-                  </span>
-                </div>
-              ) : (
-                <div className="p-4 rounded-xl bg-white/[0.05] border border-white/15 flex flex-col gap-3">
-                  <div className="flex items-start gap-2.5 text-xs text-zinc-200">
-                    <Mail className="w-4 h-4 text-white shrink-0 mt-0.5" />
-                    <span>
-                      Verify your email address ({user.email}) to activate personal cloud syncing.
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleCheckVerification()}
-                      className="h-8 px-3 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
-                      <span>I Verified My Email</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void handleResendVerification()}
-                      className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white cursor-pointer disabled:opacity-50"
-                    >
-                      Resend Link
-                    </button>
-                  </div>
-                </div>
-              )}
+              <div className="p-3.5 rounded-xl bg-white/[0.04] border border-white/10 flex items-center gap-2.5 text-xs text-zinc-200">
+                <ShieldCheck className="w-4 h-4 text-white shrink-0" />
+                <span>
+                  Personal Firebase cloud sync active for liked songs, playlists, searches &amp; stream history.
+                </span>
+              </div>
 
               <div className="grid grid-cols-2 gap-2.5 text-xs">
                 <div className="p-3 rounded-xl bg-[#1A1A1A] border border-white/[0.06]">
