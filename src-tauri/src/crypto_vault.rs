@@ -126,7 +126,17 @@ fn validate_id(id: &str) -> Result<&str, String> {
 
 fn app_root_dir() -> Result<PathBuf, String> {
     let base = dirs::data_local_dir().ok_or("Could not resolve local app data directory")?;
-    let dir = base.join("LunaMusic");
+    let parent = base.join("Luna Music");
+    let dir = parent.join("LunaMusic");
+    if !dir.exists() {
+        let legacy_root = base.join("LunaMusic");
+        if legacy_root.is_dir() {
+            let _ = fs::create_dir_all(&parent);
+            if fs::rename(&legacy_root, &dir).is_ok() {
+                return Ok(dir);
+            }
+        }
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("Failed creating app data dir: {e}"))?;
     Ok(dir)
 }
@@ -150,7 +160,7 @@ fn bin_dir() -> Result<PathBuf, String> {
 }
 
 fn legacy_vault_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|base| base.join("LunaMusic").join("vault"))
+    dirs::data_local_dir().map(|base| base.join("Luna Music").join("LunaMusic").join("vault"))
 }
 
 fn confined_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {

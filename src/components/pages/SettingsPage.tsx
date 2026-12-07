@@ -3,13 +3,16 @@ import {
   CheckCircle2,
   Copy,
   Database,
+  Download,
   Folder,
   HardDrive,
   Heart,
   Info,
+  Loader2,
   Mail,
   Palette,
   Play,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
@@ -39,6 +42,14 @@ interface SettingsPageProps {
   playlistsCount: number;
   onOpenAuth: () => void;
   onSignOut: () => Promise<void>;
+  appVersion?: string;
+  updateChecking?: boolean;
+  availableUpdateVersion?: string | null;
+  updateInstalling?: boolean;
+  updateProgress?: number | null;
+  updateStatusText?: string | null;
+  onCheckForUpdates?: () => void;
+  onInstallUpdate?: () => void;
 }
 
 interface NavGroup {
@@ -97,7 +108,7 @@ const NAV_GROUPS: NavGroup[] = [
       {
         id: 'about',
         label: 'About',
-        keywords: 'about luna music runtime cipher engine version',
+        keywords: 'about luna music runtime cipher engine version update updates auto-update',
         icon: Info,
       },
     ],
@@ -157,6 +168,14 @@ export function SettingsPage({
   playlistsCount: _playlistsCount,
   onOpenAuth,
   onSignOut,
+  appVersion = '1.0.0',
+  updateChecking = false,
+  availableUpdateVersion = null,
+  updateInstalling = false,
+  updateProgress = null,
+  updateStatusText = null,
+  onCheckForUpdates,
+  onInstallUpdate,
 }: SettingsPageProps) {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('account');
   const [searchQuery, setSearchQuery] = useState('');
@@ -1100,7 +1119,7 @@ export function SettingsPage({
                       Luna Music
                     </h2>
                     <span className="text-xs font-mono tabular-nums text-zinc-400 shrink-0">
-                      v1.0.0
+                      v{appVersion}
                     </span>
                   </div>
                   <p className="text-xs text-zinc-400 leading-relaxed mt-2">
@@ -1114,7 +1133,54 @@ export function SettingsPage({
               <section className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
                 <div className="px-5 py-4 flex items-center justify-between gap-4">
                   <p className="text-sm font-medium text-white">Version</p>
-                  <p className="text-xs font-mono tabular-nums text-zinc-300">1.0.0</p>
+                  <p className="text-xs font-mono tabular-nums text-zinc-300">{appVersion}</p>
+                </div>
+
+                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white">App Updates</p>
+                    <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                      {updateInstalling
+                        ? updateProgress !== null
+                          ? `Downloading update… ${updateProgress}%`
+                          : 'Downloading update…'
+                        : availableUpdateVersion
+                          ? `Version v${availableUpdateVersion} is available`
+                          : updateStatusText || 'Automatically checks GitHub Releases on launch'}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {availableUpdateVersion && onInstallUpdate ? (
+                      <button
+                        type="button"
+                        disabled={updateInstalling}
+                        onClick={onInstallUpdate}
+                        className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 disabled:opacity-50 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        {updateInstalling ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Download className="w-3.5 h-3.5" />
+                        )}
+                        <span>{updateInstalling ? 'Installing…' : 'Update & Restart'}</span>
+                      </button>
+                    ) : (
+                      onCheckForUpdates && (
+                        <button
+                          type="button"
+                          disabled={updateChecking || updateInstalling}
+                          onClick={onCheckForUpdates}
+                          className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${updateChecking ? 'animate-spin' : ''}`}
+                          />
+                          <span>{updateChecking ? 'Checking…' : 'Check for updates'}</span>
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
 
                 <div className="px-5 py-4 flex items-center justify-between gap-4">

@@ -13,6 +13,7 @@ import { LikedPage } from './components/pages/LikedPage';
 import { PlaylistsPage } from './components/pages/PlaylistsPage';
 import { ProfileModal } from './components/ProfileModal';
 import { SettingsPage } from './components/pages/SettingsPage';
+import { UpdateBanner } from './components/UpdateBanner';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import {
   auth,
@@ -65,6 +66,14 @@ import {
   minimizeAppWindow,
   toggleMaximizeAppWindow,
 } from './lib/windowControls';
+import {
+  checkForAppUpdate,
+  downloadAndInstallAppUpdate,
+  getCurrentAppVersion,
+  type AppUpdateInfo,
+  type UpdateDownloadProgress,
+} from './lib/updater';
+import { isTauriRuntime } from './lib/vaultBridge';
 
 import {
   getApiStatus,
@@ -222,6 +231,15 @@ export default function App() {
   const userInteractedPlaybackRef = useRef(false);
   const lastSavedPosAtRef = useRef(0);
 
+  const [appVersion, setAppVersion] = useState('1.0.0');
+  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateDownloadProgress | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateStatusText, setUpdateStatusText] = useState<string | null>(null);
+
   const currentUserRef = useRef<User | null>(currentUser);
   currentUserRef.current = currentUser;
 
@@ -244,6 +262,70 @@ export default function App() {
   playerTimeRef.current = player.currentTime;
   const storageScopeRef = useRef<string>(storageScope);
   storageScopeRef.current = storageScope;
+
+  const handleCheckForUpdates = useCallback(async (silent = false) => {
+    setUpdateChecking(true);
+    setUpdateError(null);
+    if (!silent) {
+      setUpdateStatusText('Checking for updates…');
+    }
+    try {
+      const outcome = await checkForAppUpdate();
+      if (!outcome.supported) {
+        if (!silent) {
+          setUpdateStatusText(
+            outcome.error || 'Auto-updates run in signed Windows desktop releases.'
+          );
+        }
+        return;
+      }
+      if (outcome.update) {
+        setAvailableUpdate((prev) => {
+          if (prev && prev.handle !== outcome.update?.handle) {
+            void prev.handle.close().catch(() => {});
+          }
+          return outcome.update;
+        });
+        setUpdateBannerDismissed(false);
+        setUpdateStatusText(`Update v${outcome.update.version} is available`);
+      } else {
+        setAvailableUpdate((prev) => {
+          if (prev) void prev.handle.close().catch(() => {});
+          return null;
+        });
+        if (!silent) {
+          setUpdateStatusText(outcome.error || 'You are on the latest version.');
+        }
+      }
+    } finally {
+      setUpdateChecking(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (!availableUpdate || updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateProgress({ downloadedBytes: 0, percent: 0 });
+    try {
+      await downloadAndInstallAppUpdate(availableUpdate.handle, (p) => {
+        setUpdateProgress(p);
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateError(msg || 'Failed installing update.');
+      setUpdateInstalling(false);
+    }
+  }, [availableUpdate, updateInstalling]);
+
+  useEffect(() => {
+    void getCurrentAppVersion().then((ver) => setAppVersion(ver));
+    if (!isTauriRuntime() || effectiveOffline) return;
+    const timer = window.setTimeout(() => {
+      void handleCheckForUpdates(true);
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, [effectiveOffline, handleCheckForUpdates]);
 
   const refreshVaultStats = useCallback(async () => {
     try {
@@ -1848,6 +1930,14 @@ export default function App() {
                     playlistsCount={userPlaylists.length}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     onSignOut={handleSignOut}
+                    appVersion={appVersion}
+                    updateChecking={updateChecking}
+                    availableUpdateVersion={availableUpdate?.version ?? null}
+                    updateInstalling={updateInstalling}
+                    updateProgress={updateProgress?.percent ?? null}
+                    updateStatusText={updateStatusText}
+                    onCheckForUpdates={() => void handleCheckForUpdates(false)}
+                    onInstallUpdate={() => void handleInstallUpdate()}
                   />
                 )}
             </main>
@@ -1947,6 +2037,16 @@ export default function App() {
           onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
         />
       </div>
+
+      {/* Desktop Auto-Update Banner */}
+      <UpdateBanner
+        update={updateBannerDismissed ? null : availableUpdate}
+        installing={updateInstalling}
+        progress={updateProgress}
+        error={updateError}
+        onInstall={() => void handleInstallUpdate()}
+        onDismiss={() => setUpdateBannerDismissed(true)}
+      />
 
       {/* Fullscreen Fullplayer with LRCLIB Synced Lyrics */}
       <FullPlayer

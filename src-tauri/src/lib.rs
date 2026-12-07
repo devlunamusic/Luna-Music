@@ -4,7 +4,25 @@ mod crypto_vault;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let context = tauri::generate_context!();
+    let has_updater = serde_json::to_value(&context.config().plugins)
+        .ok()
+        .and_then(|v| {
+            v.get("updater")
+                .and_then(|u| u.get("pubkey"))
+                .and_then(|p| p.as_str())
+                .map(|s| !s.trim().is_empty())
+        })
+        .unwrap_or(false);
+
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_process::init());
+
+    if has_updater {
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    builder
         .setup(|app| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_focus();
@@ -31,6 +49,6 @@ pub fn run() {
             crypto_vault::vault_fetch_youtube_playlist,
             crypto_vault::vault_fetch_queue_suggestions,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Luna Music");
 }
