@@ -42,6 +42,7 @@ import {
   removeStreamHistoryItemInCloud,
   removeTrackFromPlaylistInCloud,
   saveLikedTrackToCloud,
+  syncLocalUserDataToCloud,
 } from './lib/userDataService';
 import {
   cacheArtworkUrl,
@@ -359,11 +360,30 @@ export default function App() {
     }
   }, []);
 
+  const permissionNoticeShownRef = useRef(false);
+  const markPendingCloudSync = useCallback((scope: string) => {
+    try {
+      localStorage.setItem(`pending_cloud_sync_${scope}`, '1');
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
   const reportCloudError = useCallback((err: unknown) => {
     if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
       return;
     }
+    const msg = err instanceof Error ? err.message : String(err);
     console.error('Cloud sync failed:', err);
+    if (
+      !permissionNoticeShownRef.current &&
+      /missing or insufficient permissions|permission-denied/i.test(msg)
+    ) {
+      permissionNoticeShownRef.current = true;
+      setNotice(
+        'Cloud database sync blocked by Firestore permissions in dev-lunamusic. Publish updated Firestore Rules to sync liked songs, playlists & listening stats.'
+      );
+    }
   }, []);
 
   trackPlayCallbackRef.current = (track: Track) => {
@@ -380,6 +400,8 @@ export default function App() {
     });
     if (cloudUid) {
       void recordStreamHistoryInCloud(cloudUid, track).catch(reportCloudError);
+    } else if (currentUserRef.current) {
+      markPendingCloudSync(storageScopeRef.current);
     }
   };
 
@@ -501,8 +523,44 @@ export default function App() {
           try {
             await enableNetwork(db).catch(() => {});
             await ensureUserProfile(currentUser, provider);
-            const cloud = await loadUserAccountData(currentUser.uid);
+            let cloud = await loadUserAccountData(currentUser.uid);
             if (!active) return;
+
+            let shouldMergeLocal = false;
+            try {
+              shouldMergeLocal =
+                localStorage.getItem(`pending_cloud_sync_${storageScope}`) === '1' ||
+                localStorage.getItem(`cloud_synced_once_${storageScope}`) !== '1';
+            } catch {
+              shouldMergeLocal = false;
+            }
+
+            if (
+              shouldMergeLocal &&
+              (localLiked.length > 0 ||
+                localPlaylists.length > 0 ||
+                localStats.length > 0 ||
+                localSearches.length > 0)
+            ) {
+              cloud = await syncLocalUserDataToCloud(
+                currentUser.uid,
+                {
+                  likedEntries: localLiked,
+                  playlists: localPlaylists,
+                  streamStats: localStats,
+                  recentSearches: localSearches,
+                },
+                cloud
+              );
+              if (!active) return;
+            }
+
+            try {
+              localStorage.setItem(`cloud_synced_once_${storageScope}`, '1');
+              localStorage.removeItem(`pending_cloud_sync_${storageScope}`);
+            } catch {
+              // ignore storage errors
+            }
 
             const enrichedLiked = reconcileLiked(cloud.likedEntries);
             setLikedEntries(enrichedLiked);
@@ -682,10 +740,21 @@ export default function App() {
         getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl),
       ]);
       setApiStatus(status);
-      setHomeTracks(data.tracks || []);
-      setHomePlaylistRows(data.playlistRows || []);
-      setHomePlaylists(data.playlists || []);
+      const nextTracks = data.tracks || [];
+      const nextRows = data.playlistRows || [];
+      const nextPlaylists = data.playlists || [];
+      setHomeTracks(nextTracks);
+      setHomePlaylistRows(nextRows);
+      setHomePlaylists(nextPlaylists);
       setHomeHasMore(Boolean(data.hasMore));
+      if (
+        data.source === 'unavailable' &&
+        nextTracks.length === 0 &&
+        nextRows.length === 0 &&
+        nextPlaylists.length === 0
+      ) {
+        setHomeError('Unable to reach live music charts. Check your connection and retry.');
+      }
     } catch (err) {
       setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
     } finally {
@@ -978,6 +1047,8 @@ export default function App() {
 
       if (cloudUid) {
         void saveLikedTrackToCloud(cloudUid, track, likedAt).catch(reportCloudError);
+      } else if (currentUser) {
+        markPendingCloudSync(storageScope);
       }
 
       if (settings.autoCacheLiked && !effectiveOffline) {
@@ -987,12 +1058,15 @@ export default function App() {
     [
       cacheTrackAudioToVault,
       cloudUid,
+      currentUser,
       effectiveOffline,
       likedMap,
+      markPendingCloudSync,
       refreshVaultStats,
       reportCloudError,
       requireLogin,
       settings.autoCacheLiked,
+      storageScope,
     ]
   );
 
@@ -1152,9 +1226,11 @@ export default function App() {
       setRecentSearches((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 20));
       if (cloudUid) {
         void recordSearchHistoryInCloud(cloudUid, track).catch(reportCloudError);
+      } else if (currentUser) {
+        markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, reportCloudError]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, storageScope]
   );
 
   const handleRemoveRecentSearch = useCallback(
@@ -1223,9 +1299,11 @@ export default function App() {
       setUserPlaylists((prev) => [newPlaylist, ...prev]);
       if (cloudUid) {
         void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+      } else if (currentUser) {
+        markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, reportCloudError, requireLogin, userPlaylists.length]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
   );
 
   const handleImportYouTubePlaylist = useCallback(
@@ -1287,6 +1365,8 @@ export default function App() {
         setUserPlaylists((prev) => [newPlaylist, ...prev]);
         if (cloudUid) {
           void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+        } else if (currentUser) {
+          markPendingCloudSync(storageScope);
         }
         setNotice(`Imported "${newPlaylist.name}" (${dedupedTracks.length} tracks).`);
         return {
@@ -1304,7 +1384,7 @@ export default function App() {
         };
       }
     },
-    [cloudUid, currentUser, effectiveOffline, reportCloudError, settings.proxyServerUrl, userPlaylists.length]
+    [cloudUid, currentUser, effectiveOffline, markPendingCloudSync, reportCloudError, settings.proxyServerUrl, storageScope, userPlaylists.length]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -1336,9 +1416,11 @@ export default function App() {
         void addTrackToPlaylistInCloud(cloudUid, playlistId, track, newCount).catch(
           reportCloudError
         );
+      } else if (currentUser) {
+        markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, reportCloudError, requireLogin, userPlaylists]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists]
   );
 
   const handleRemoveTrackFromPlaylist = useCallback(
@@ -1398,10 +1480,12 @@ export default function App() {
       setUserPlaylists((prev) => [newPlaylist, ...prev]);
       if (cloudUid) {
         void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+      } else if (currentUser) {
+        markPendingCloudSync(storageScope);
       }
       setNotice(`Saved "${summary.title}" to playlists.`);
     },
-    [cloudUid, reportCloudError, requireLogin, userPlaylists.length]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
   );
 
   const handlePurgeCache = useCallback(async () => {
@@ -1479,7 +1563,10 @@ export default function App() {
         await updateProfile(currentUser, { displayName: newName });
         setCurrentUser((prev) => (prev ? ({ ...prev, displayName: newName } as User) : null));
         if (currentUser.emailVerified) {
-          await ensureUserProfile(currentUser, 'google', newName).catch(() => {});
+          const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
+            ? 'google'
+            : 'password';
+          await ensureUserProfile(currentUser, provider, newName).catch(() => {});
         }
       } catch (err) {
         console.warn('Failed updating display name:', err);

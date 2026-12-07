@@ -10,7 +10,9 @@ import type {
 } from '../types/music';
 import { upgradeAvatarUrl, upgradeThumbnailUrl } from '../utils/format';
 import {
+  fetchHomeFeedNative,
   fetchQueueSuggestionsNative,
+  fetchSearchNative,
   fetchYouTubePlaylistNative,
   isTauriRuntime,
 } from './vaultBridge';
@@ -110,29 +112,139 @@ export async function getHomeFeed(
   source: string;
 }> {
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}`;
 
-  const result = await safeFetchJson<{
-    tracks?: Track[];
-    playlists?: PlaylistSummary[];
-    playlistRows?: PlaylistRow[];
-    hasMore?: boolean;
-  }>(targetUrl);
+  // 1. Try local Express backend or user-configured custom proxy server
+  if (!isTauriRuntime() || Boolean(base)) {
+    const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}`;
+    const result = await safeFetchJson<{
+      tracks?: Track[];
+      playlists?: PlaylistSummary[];
+      playlistRows?: PlaylistRow[];
+      hasMore?: boolean;
+    }>(targetUrl);
 
-  if (result.ok && result.data) {
-    const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
-    const playlists =
-      Array.isArray(result.data.playlists) && result.data.playlists.length > 0
-        ? result.data.playlists
-        : rows.flatMap((r) => r.items);
+    if (result.ok && result.data) {
+      const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
+      const tracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
+      const playlists =
+        Array.isArray(result.data.playlists) && result.data.playlists.length > 0
+          ? result.data.playlists
+          : rows.flatMap((r) => r.items);
 
-    return {
-      tracks: Array.isArray(result.data.tracks) ? result.data.tracks : [],
-      playlists,
-      playlistRows: rows,
-      hasMore: Boolean(result.data.hasMore),
-      source: 'proxy_server',
-    };
+      if (tracks.length > 0 || rows.length > 0 || playlists.length > 0) {
+        return {
+          tracks,
+          playlists,
+          playlistRows: rows,
+          hasMore: Boolean(result.data.hasMore),
+          source: 'proxy_server',
+        };
+      }
+    }
+  }
+
+  // 2. Tauri Desktop native YouTube Music / Piped resolver (zero CORS, no proxy server required)
+  if (isTauriRuntime()) {
+    const nativeFeed = await fetchHomeFeedNative(batch, preset, customProxyUrl);
+    if (
+      nativeFeed &&
+      (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
+    ) {
+      return nativeFeed;
+    }
+  }
+
+  // 3. Direct client-side Piped fallback when running without backend proxy
+  const mirrors =
+    preset === 'piped_kavin'
+      ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.adminforge.de']
+      : preset === 'piped_adminforge'
+        ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks']
+        : ['https://api.piped.private.coffee', 'https://pipedapi.adminforge.de', 'https://pipedapi.kavin.rocks'];
+
+  for (const mirror of mirrors) {
+    try {
+      const [trendingResp, topChartResp] = await Promise.all([
+        fetch(`${mirror}/trending?region=US`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        }).catch(() => null),
+        fetch(`${mirror}/playlists/PL4fGSI1pDJn61unMfmrUSz68RT8IFFnks`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        }).catch(() => null),
+      ]);
+
+      const tracks: Track[] = [];
+      const seen = new Set<string>();
+
+      const pushPipedStream = (item: {
+        url?: string;
+        title?: string;
+        uploaderName?: string;
+        duration?: number;
+        thumbnail?: string;
+      }) => {
+        const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+        const id = match?.[1];
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        const dur = Number(item.duration || 0);
+        const mins = Math.floor(dur / 60);
+        const secs = dur % 60;
+        tracks.push({
+          id,
+          title: item.title || 'Untitled Track',
+          artist: item.uploaderName || 'Unknown Artist',
+          durationSeconds: dur,
+          durationLabel: dur > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : '0:00',
+          thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
+          source: 'newpipe',
+        });
+      };
+
+      if (topChartResp?.ok) {
+        const chartJson = (await topChartResp.json()) as {
+          relatedStreams?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            duration?: number;
+            thumbnail?: string;
+          }>;
+        };
+        for (const item of chartJson.relatedStreams || []) {
+          pushPipedStream(item);
+        }
+      }
+
+      if (trendingResp?.ok) {
+        const trendingItems = (await trendingResp.json()) as Array<{
+          url?: string;
+          title?: string;
+          uploaderName?: string;
+          duration?: number;
+          thumbnail?: string;
+        }>;
+        if (Array.isArray(trendingItems)) {
+          for (const item of trendingItems) {
+            pushPipedStream(item);
+          }
+        }
+      }
+
+      if (tracks.length > 0) {
+        return {
+          tracks: tracks.slice(0, 48),
+          playlists: [],
+          playlistRows: [],
+          hasMore: false,
+          source: 'piped_direct',
+        };
+      }
+    } catch {
+      // try next mirror
+    }
   }
 
   return {
@@ -149,12 +261,14 @@ export async function getHomeFeed(
  */
 export async function getApiStatus(customProxyUrl?: string): Promise<ApiStatus> {
   const base = getCleanBaseUrl(customProxyUrl);
-  const result = await safeFetchJson<ApiStatus>(`${base}/api/newpipe/status`);
-  if (result.ok && result.data) {
-    return result.data;
+  if (!isTauriRuntime() || Boolean(base)) {
+    const result = await safeFetchJson<ApiStatus>(`${base}/api/newpipe/status`);
+    if (result.ok && result.data) {
+      return result.data;
+    }
   }
   return {
-    newpipeConfigured: Boolean(customProxyUrl),
+    newpipeConfigured: Boolean(customProxyUrl?.trim()),
     apiKeyConfigured: false,
     zeroServerStorage: true,
     presets: ['auto', 'piped_private', 'piped_adminforge', 'piped_kavin'],
@@ -179,35 +293,53 @@ export async function searchMusic(
   if (!trimmed) return { tracks: [], playlists: [], artists: [] };
 
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(filter)}`;
 
   // 1. Try remote or local proxy
-  const result = await safeFetchJson<{
-    tracks?: Track[];
-    playlists?: PlaylistSummary[];
-    artists?: ArtistSummary[];
-  }>(targetUrl, { signal });
-  if (
-    result.ok &&
-    result.data &&
-    ((Array.isArray(result.data.tracks) && result.data.tracks.length > 0) ||
-      (Array.isArray(result.data.artists) && result.data.artists.length > 0))
-  ) {
-    const normalizedTracks = (result.data.tracks || []).map((t) => ({
-      ...t,
-      thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
-    }));
-    return {
-      tracks: sortAudioFirst(normalizedTracks),
-      playlists: (result.data.playlists || []).map((p) => ({
-        ...p,
-        thumbnail: upgradeThumbnailUrl(p.thumbnail),
-      })),
-      artists: (result.data.artists || []).map((a) => ({
-        ...a,
-        thumbnail: upgradeAvatarUrl(a.thumbnail),
-      })),
-    };
+  if (!isTauriRuntime() || Boolean(base)) {
+    const targetUrl = `${base}/api/newpipe/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(filter)}`;
+    const result = await safeFetchJson<{
+      tracks?: Track[];
+      playlists?: PlaylistSummary[];
+      artists?: ArtistSummary[];
+    }>(targetUrl, { signal });
+    if (
+      result.ok &&
+      result.data &&
+      ((Array.isArray(result.data.tracks) && result.data.tracks.length > 0) ||
+        (Array.isArray(result.data.artists) && result.data.artists.length > 0))
+    ) {
+      const normalizedTracks = (result.data.tracks || []).map((t) => ({
+        ...t,
+        thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      }));
+      return {
+        tracks: sortAudioFirst(normalizedTracks),
+        playlists: (result.data.playlists || []).map((p) => ({
+          ...p,
+          thumbnail: upgradeThumbnailUrl(p.thumbnail),
+        })),
+        artists: (result.data.artists || []).map((a) => ({
+          ...a,
+          thumbnail: upgradeAvatarUrl(a.thumbnail),
+        })),
+      };
+    }
+  }
+
+  // 2. Tauri Desktop native YouTube Music search (zero CORS, no proxy server required)
+  if (isTauriRuntime() && !signal?.aborted) {
+    const native = await fetchSearchNative(trimmed, filter, customProxyUrl);
+    if (signal?.aborted) return { tracks: [], playlists: [], artists: [] };
+    if (native && (native.tracks.length > 0 || native.artists.length > 0)) {
+      return {
+        tracks: sortAudioFirst(native.tracks),
+        playlists: native.playlists,
+        artists: native.artists.map((a) => ({
+          ...a,
+          thumbnail: upgradeAvatarUrl(a.thumbnail),
+        })),
+      };
+    }
   }
 
   // 2. Direct client-side search via public Piped instances

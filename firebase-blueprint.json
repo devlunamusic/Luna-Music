@@ -2,79 +2,120 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "User account profile and preferences",
+      "description": "User account profile metadata",
       "type": "object",
       "properties": {
-        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
-        "email": { "type": "string", "maxLength": 256 },
-        "displayName": { "type": "string", "maxLength": 128 },
-        "photoURL": { "type": "string", "maxLength": 1024 },
-        "updatedAt": { "type": "integer" }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "email": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "authProvider": { "type": "string", "enum": ["google", "password"], "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["uid", "email"]
+      "required": ["uid", "email", "displayName", "authProvider", "createdAt", "updatedAt"]
     },
     "LikedTrack": {
       "title": "LikedTrack",
-      "description": "Liked track entry",
+      "description": "User liked song entry",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_-]+$" },
-        "title": { "type": "string", "maxLength": 300 },
-        "artist": { "type": "string", "maxLength": 200 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "trackId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "artist": { "type": "string", "minLength": 1, "maxLength": 200 },
         "album": { "type": "string", "maxLength": 200 },
         "durationSeconds": { "type": "integer" },
-        "durationLabel": { "type": "string", "maxLength": 20 },
-        "thumbnail": { "type": "string", "maxLength": 1024 },
-        "source": { "type": "string", "maxLength": 50 },
-        "likedAt": { "type": "integer" }
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "thumbnail": { "type": "string", "maxLength": 1000 },
+        "source": { "type": "string", "enum": ["newpipe", "ytmusic"], "maxLength": 20 },
+        "likedAt": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "title", "artist"]
+      "required": ["uid", "trackId", "title", "artist", "durationSeconds", "durationLabel", "thumbnail", "source", "likedAt", "createdAt", "updatedAt"]
     },
     "UserPlaylist": {
       "title": "UserPlaylist",
-      "description": "User created playlist",
+      "description": "User created or imported playlist",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_-]+$" },
-        "name": { "type": "string", "maxLength": 150 },
-        "coverImage": { "type": "string", "maxLength": 1024 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "playlistId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 300 },
+        "coverImage": { "type": "string", "maxLength": 1000 },
         "trackCount": { "type": "integer" },
-        "updatedAt": { "type": "integer" }
+        "createdAtMs": { "type": "integer" },
+        "sourceType": { "type": "string", "enum": ["youtube_import", "created"], "maxLength": 30 },
+        "sourcePlaylistId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "name"]
+      "required": ["uid", "playlistId", "name", "description", "coverImage", "trackCount", "createdAtMs", "createdAt", "updatedAt"]
     },
     "PlaylistTrack": {
       "title": "PlaylistTrack",
-      "description": "Track inside user playlist",
+      "description": "Track inside a user playlist",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_-]+$" },
-        "title": { "type": "string", "maxLength": 300 },
-        "artist": { "type": "string", "maxLength": 200 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "playlistId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "trackId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "artist": { "type": "string", "minLength": 1, "maxLength": 200 },
         "album": { "type": "string", "maxLength": 200 },
         "durationSeconds": { "type": "integer" },
-        "durationLabel": { "type": "string", "maxLength": 20 },
-        "thumbnail": { "type": "string", "maxLength": 1024 },
-        "source": { "type": "string", "maxLength": 50 }
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "thumbnail": { "type": "string", "maxLength": 1000 },
+        "source": { "type": "string", "enum": ["newpipe", "ytmusic"], "maxLength": 20 },
+        "addedAt": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "title", "artist"]
+      "required": ["uid", "playlistId", "trackId", "title", "artist", "durationSeconds", "durationLabel", "thumbnail", "source", "addedAt", "createdAt", "updatedAt"]
     },
-    "ListeningHistoryItem": {
-      "title": "ListeningHistoryItem",
-      "description": "Listening history entry",
+    "SearchHistoryItem": {
+      "title": "SearchHistoryItem",
+      "description": "User search history track entry",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 100, "pattern": "^[a-zA-Z0-9_-]+$" },
-        "title": { "type": "string", "maxLength": 300 },
-        "artist": { "type": "string", "maxLength": 200 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "trackId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "artist": { "type": "string", "minLength": 1, "maxLength": 200 },
         "album": { "type": "string", "maxLength": 200 },
         "durationSeconds": { "type": "integer" },
-        "durationLabel": { "type": "string", "maxLength": 20 },
-        "thumbnail": { "type": "string", "maxLength": 1024 },
-        "source": { "type": "string", "maxLength": 50 },
-        "playedAt": { "type": "integer" }
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "thumbnail": { "type": "string", "maxLength": 1000 },
+        "source": { "type": "string", "enum": ["newpipe", "ytmusic"], "maxLength": 20 },
+        "queryText": { "type": "string", "maxLength": 200 },
+        "searchedAt": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["id", "title", "artist"]
+      "required": ["uid", "trackId", "title", "artist", "durationSeconds", "durationLabel", "thumbnail", "source", "searchedAt", "createdAt", "updatedAt"]
+    },
+    "StreamHistoryItem": {
+      "title": "StreamHistoryItem",
+      "description": "User stream listening history and play count stats",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "trackId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "artist": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "album": { "type": "string", "maxLength": 200 },
+        "durationSeconds": { "type": "integer" },
+        "durationLabel": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "thumbnail": { "type": "string", "maxLength": 1000 },
+        "source": { "type": "string", "enum": ["newpipe", "ytmusic"], "maxLength": 20 },
+        "playCount": { "type": "integer" },
+        "playedAt": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "trackId", "title", "artist", "durationSeconds", "durationLabel", "thumbnail", "source", "playCount", "playedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -82,7 +123,7 @@
       "schema": "UserProfile",
       "description": "User profile document"
     },
-    "/users/{userId}/liked_tracks/{trackId}": {
+    "/users/{userId}/likedTracks/{trackId}": {
       "schema": "LikedTrack",
       "description": "User liked songs collection"
     },
@@ -92,11 +133,15 @@
     },
     "/users/{userId}/playlists/{playlistId}/tracks/{trackId}": {
       "schema": "PlaylistTrack",
-      "description": "Tracks inside user playlist"
+      "description": "Tracks inside a user playlist"
     },
-    "/users/{userId}/listening_history/{historyId}": {
-      "schema": "ListeningHistoryItem",
-      "description": "User listening history collection"
+    "/users/{userId}/searchHistory/{trackId}": {
+      "schema": "SearchHistoryItem",
+      "description": "User search history collection"
+    },
+    "/users/{userId}/streamHistory/{trackId}": {
+      "schema": "StreamHistoryItem",
+      "description": "User stream history and listening stats collection"
     }
   }
 }

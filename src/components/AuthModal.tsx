@@ -140,7 +140,11 @@ export function AuthModal({
     setInfo(null);
     try {
       const cred = await signInWithPopup(auth, googleProvider);
-      await ensureUserProfile(cred.user, 'google');
+      try {
+        await ensureUserProfile(cred.user, 'google');
+      } catch {
+        // App.tsx handles background profile/cloud sync retries and error reporting
+      }
       onClose();
     } catch (err) {
       setError(formatAuthError(err));
@@ -167,7 +171,11 @@ export function AuthModal({
       } else {
         const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
         if (cred.user.emailVerified) {
-          await ensureUserProfile(cred.user, 'password');
+          try {
+            await ensureUserProfile(cred.user, 'password');
+          } catch {
+            // App.tsx handles background profile/cloud sync retries and error reporting
+          }
           onClose();
         } else {
           setInfo('Signed in. Please verify your email address to activate cloud database sync.');

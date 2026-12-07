@@ -862,4 +862,154 @@ export async function fetchQueueSuggestionsNative(
   }
 }
 
+export async function fetchHomeFeedNative(
+  batch: number = 1,
+  preset: string = 'auto',
+  customProxyUrl?: string
+): Promise<{
+  tracks: Track[];
+  playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+  playlistRows: Array<{
+    id: string;
+    title: string;
+    items: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+  }>;
+  hasMore: boolean;
+  source: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{
+      tracks: Array<{
+        id: string;
+        title: string;
+        artist: string;
+        album?: string | null;
+        duration_seconds: number;
+        duration_label: string;
+        thumbnail: string;
+        source: string;
+      }>;
+      playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+      playlist_rows: Array<{
+        id: string;
+        title: string;
+        items: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+      }>;
+      has_more: boolean;
+      source: string;
+    }>('vault_fetch_home_feed', {
+      batch,
+      preset,
+      customProxyUrl: customProxyUrl || null,
+    });
+
+    if (!res) return null;
+    const tracks: Track[] = (res.tracks || []).map((t) => ({
+      id: t.id,
+      title: t.title || 'Untitled Track',
+      artist: t.artist || 'Unknown Artist',
+      ...(t.album ? { album: t.album } : {}),
+      durationSeconds: Number(t.duration_seconds || 0),
+      durationLabel: t.duration_label || '0:00',
+      thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+    }));
+    const playlistRows = (res.playlist_rows || []).map((row) => ({
+      id: row.id,
+      title: row.title,
+      items: (row.items || []).map((p) => ({
+        ...p,
+        thumbnail: upgradeThumbnailUrl(p.thumbnail),
+      })),
+    }));
+    const playlists = (res.playlists || []).map((p) => ({
+      ...p,
+      thumbnail: upgradeThumbnailUrl(p.thumbnail),
+    }));
+
+    if (tracks.length === 0 && playlistRows.length === 0 && playlists.length === 0) {
+      return null;
+    }
+
+    return {
+      tracks,
+      playlists: playlists.length > 0 ? playlists : playlistRows.flatMap((r) => r.items),
+      playlistRows,
+      hasMore: Boolean(res.has_more),
+      source: res.source || 'ytmusic_native',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSearchNative(
+  query: string,
+  filter: string = 'all',
+  customProxyUrl?: string
+): Promise<{
+  tracks: Track[];
+  playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+  artists: Array<{ id: string; name: string; thumbnail: string; subscriberText?: string }>;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{
+      tracks: Array<{
+        id: string;
+        title: string;
+        artist: string;
+        album?: string | null;
+        duration_seconds: number;
+        duration_label: string;
+        thumbnail: string;
+        source: string;
+      }>;
+      playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
+      artists: Array<{
+        id: string;
+        name: string;
+        thumbnail: string;
+        subscriber_text?: string | null;
+      }>;
+    }>('vault_fetch_search', {
+      query,
+      filter,
+      customProxyUrl: customProxyUrl || null,
+    });
+
+    if (!res) return null;
+    const tracks: Track[] = (res.tracks || []).map((t) => ({
+      id: t.id,
+      title: t.title || 'Untitled Track',
+      artist: t.artist || 'Unknown Artist',
+      ...(t.album ? { album: t.album } : {}),
+      durationSeconds: Number(t.duration_seconds || 0),
+      durationLabel: t.duration_label || '0:00',
+      thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+    }));
+    const playlists = (res.playlists || []).map((p) => ({
+      ...p,
+      thumbnail: upgradeThumbnailUrl(p.thumbnail),
+    }));
+    const artists = (res.artists || []).map((a) => ({
+      id: a.id,
+      name: a.name,
+      thumbnail: upgradeThumbnailUrl(a.thumbnail),
+      ...(a.subscriber_text ? { subscriberText: a.subscriber_text } : {}),
+    }));
+
+    if (tracks.length === 0 && playlists.length === 0 && artists.length === 0) {
+      return null;
+    }
+
+    return { tracks, playlists, artists };
+  } catch {
+    return null;
+  }
+}
+
+
 

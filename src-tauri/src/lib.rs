@@ -48,6 +48,8 @@ pub fn run() {
             crypto_vault::vault_purge_all,
             crypto_vault::vault_fetch_youtube_playlist,
             crypto_vault::vault_fetch_queue_suggestions,
+            crypto_vault::vault_fetch_home_feed,
+            crypto_vault::vault_fetch_search,
         ])
         .run(context)
         .expect("error while running Luna Music");

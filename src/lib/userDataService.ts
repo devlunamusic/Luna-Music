@@ -152,7 +152,7 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
   let likedSnap;
   try {
     likedSnap = await getDocs(
-      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(50))
+      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))
     );
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
@@ -309,17 +309,33 @@ export async function saveLikedTrackToCloud(
   const uid = sanitizeId(uidRaw);
   const fields = sanitizeTrackFields(track);
   const path = `users/${uid}/likedTracks/${fields.trackId}`;
+  const ref = doc(db, 'users', uid, 'likedTracks', fields.trackId);
   try {
-    await setDoc(doc(db, 'users', uid, 'likedTracks', fields.trackId), {
-      uid,
-      ...fields,
-      likedAt: Math.max(0, Math.round(likedAt)),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...fields,
+        likedAt: Math.max(0, Math.round(likedAt)),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title: fields.title,
+        artist: fields.artist,
+        ...(fields.album ? { album: fields.album } : {}),
+        durationSeconds: fields.durationSeconds,
+        durationLabel: fields.durationLabel,
+        thumbnail: fields.thumbnail,
+        source: fields.source,
+        likedAt: Math.max(0, Math.round(likedAt)),
+        updatedAt: serverTimestamp(),
+      });
+    }
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -355,6 +371,7 @@ export async function createPlaylistInCloud(
         : undefined;
   const sourcePlaylistId = clampString(playlist.sourcePlaylistId, MAX_ID_LEN);
   const path = `users/${uid}/playlists/${playlistId}`;
+  const plRef = doc(db, 'users', uid, 'playlists', playlistId);
 
   const dedupedTracks: ReturnType<typeof sanitizeTrackFields>[] = [];
   const seenTrackIds = new Set<string>();
@@ -371,24 +388,49 @@ export async function createPlaylistInCloud(
   }
 
   try {
-    await setDoc(doc(db, 'users', uid, 'playlists', playlistId), {
-      uid,
-      playlistId,
-      name,
-      description,
-      coverImage,
-      trackCount: Math.max(0, Math.min(10000, dedupedTracks.length)),
-      createdAtMs: Math.max(0, Math.round(playlist.createdAt)),
-      ...(sourceType ? { sourceType } : {}),
-      ...(sourcePlaylistId ? { sourcePlaylistId } : {}),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const existingPl = await getDoc(plRef);
+    const existingTrackIds = new Set<string>();
 
+    if (!existingPl.exists()) {
+      await setDoc(plRef, {
+        uid,
+        playlistId,
+        name,
+        description,
+        coverImage,
+        trackCount: Math.max(0, Math.min(10000, dedupedTracks.length)),
+        createdAtMs: Math.max(0, Math.round(playlist.createdAt)),
+        ...(sourceType ? { sourceType } : {}),
+        ...(sourcePlaylistId ? { sourcePlaylistId } : {}),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existingTracksSnap = await getDocs(
+        query(collection(db, `${path}/tracks`), limit(250))
+      );
+      for (const td of existingTracksSnap.docs) {
+        existingTrackIds.add(td.id);
+      }
+      await updateDoc(plRef, {
+        name,
+        description,
+        coverImage,
+        trackCount: Math.max(
+          0,
+          Math.min(10000, new Set([...existingTrackIds, ...dedupedTracks.map((t) => t.trackId)]).size)
+        ),
+        ...(sourceType ? { sourceType } : {}),
+        ...(sourcePlaylistId ? { sourcePlaylistId } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    const newTracks = dedupedTracks.filter((t) => !existingTrackIds.has(t.trackId));
     const CHUNK = 250;
     const baseTime = Date.now();
-    for (let offset = 0; offset < dedupedTracks.length; offset += CHUNK) {
-      const slice = dedupedTracks.slice(offset, offset + CHUNK);
+    for (let offset = 0; offset < newTracks.length; offset += CHUNK) {
+      const slice = newTracks.slice(offset, offset + CHUNK);
       const batch = writeBatch(db);
       for (let j = 0; j < slice.length; j++) {
         const tFields = slice[j];
@@ -408,7 +450,7 @@ export async function createPlaylistInCloud(
     }
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
@@ -447,16 +489,32 @@ export async function addTrackToPlaylistInCloud(
   const playlistId = sanitizeId(playlistIdRaw);
   const tFields = sanitizeTrackFields(track);
   const trackPath = `users/${uid}/playlists/${playlistId}/tracks/${tFields.trackId}`;
+  const trackRef = doc(db, 'users', uid, 'playlists', playlistId, 'tracks', tFields.trackId);
 
   try {
-    await setDoc(doc(db, 'users', uid, 'playlists', playlistId, 'tracks', tFields.trackId), {
-      uid,
-      playlistId,
-      ...tFields,
-      addedAt: Date.now(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const snap = await getDoc(trackRef);
+    if (!snap.exists()) {
+      await setDoc(trackRef, {
+        uid,
+        playlistId,
+        ...tFields,
+        addedAt: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(trackRef, {
+        title: tFields.title,
+        artist: tFields.artist,
+        ...(tFields.album ? { album: tFields.album } : {}),
+        durationSeconds: tFields.durationSeconds,
+        durationLabel: tFields.durationLabel,
+        thumbnail: tFields.thumbnail,
+        source: tFields.source,
+        addedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     await updateDoc(doc(db, 'users', uid, 'playlists', playlistId), {
       trackCount: Math.max(0, Math.min(10000, newTrackCount)),
       updatedAt: serverTimestamp(),
@@ -551,9 +609,13 @@ export async function clearAllStreamHistoryInCloud(uidRaw: string): Promise<void
   const path = `users/${uid}/streamHistory`;
 
   try {
-    const snap = await getDocs(query(collection(db, path), limit(100)));
-    for (const d of snap.docs) {
-      await deleteDoc(d.ref);
+    const snap = await getDocs(query(collection(db, path), limit(250)));
+    if (!snap.empty) {
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
     }
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
@@ -581,9 +643,13 @@ export async function clearSearchHistoryInCloud(uidRaw: string): Promise<void> {
   const uid = sanitizeId(uidRaw);
   const path = `users/${uid}/searchHistory`;
   try {
-    const snap = await getDocs(query(collection(db, path), limit(100)));
-    for (const d of snap.docs) {
-      await deleteDoc(d.ref);
+    const snap = await getDocs(query(collection(db, path), limit(250)));
+    if (!snap.empty) {
+      const batch = writeBatch(db);
+      for (const d of snap.docs) {
+        batch.delete(d.ref);
+      }
+      await batch.commit();
     }
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
@@ -626,4 +692,116 @@ export async function recordStreamHistoryInCloud(
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function syncLocalUserDataToCloud(
+  uidRaw: string,
+  local: {
+    likedEntries: LikedTrackEntry[];
+    playlists: UserPlaylist[];
+    streamStats: StreamHistoryStat[];
+    recentSearches: Track[];
+  },
+  cloud: CloudUserData
+): Promise<CloudUserData> {
+  const uid = sanitizeId(uidRaw);
+
+  const cloudLikedMap = new Map(cloud.likedEntries.map((e) => [e.track.id, e]));
+  for (const entry of local.likedEntries) {
+    if (!cloudLikedMap.has(entry.track.id)) {
+      await saveLikedTrackToCloud(uid, entry.track, entry.likedAt || Date.now());
+      cloudLikedMap.set(entry.track.id, entry);
+    }
+  }
+
+  const cloudPlaylistMap = new Map(cloud.playlists.map((pl) => [pl.id, pl]));
+  for (const pl of local.playlists) {
+    const existingPl = cloudPlaylistMap.get(pl.id);
+    if (!existingPl) {
+      await createPlaylistInCloud(uid, pl);
+      cloudPlaylistMap.set(pl.id, pl);
+    } else {
+      const existingTrackIds = new Set(existingPl.tracks.map((t) => t.id));
+      const missingTracks = pl.tracks.filter((t) => !existingTrackIds.has(t.id));
+      if (missingTracks.length > 0) {
+        const mergedTracks = [...existingPl.tracks, ...missingTracks];
+        for (let i = 0; i < missingTracks.length; i++) {
+          await addTrackToPlaylistInCloud(
+            uid,
+            pl.id,
+            missingTracks[i],
+            existingPl.tracks.length + i + 1
+          );
+        }
+        cloudPlaylistMap.set(pl.id, { ...existingPl, tracks: mergedTracks });
+      }
+    }
+  }
+
+  const cloudStatMap = new Map(cloud.streamStats.map((s) => [s.track.id, s]));
+  for (const stat of local.streamStats) {
+    const existingStat = cloudStatMap.get(stat.track.id);
+    const localCount = Math.max(1, Math.min(1000000, Math.round(stat.playCount || 1)));
+    const localPlayedAt = Math.max(0, Math.round(stat.playedAt || Date.now()));
+    if (!existingStat || localCount > existingStat.playCount || localPlayedAt > existingStat.playedAt) {
+      const fields = sanitizeTrackFields(stat.track);
+      const path = `users/${uid}/streamHistory/${fields.trackId}`;
+      const ref = doc(db, 'users', uid, 'streamHistory', fields.trackId);
+      const mergedCount = Math.max(localCount, existingStat?.playCount || 0);
+      const mergedPlayedAt = Math.max(localPlayedAt, existingStat?.playedAt || 0);
+      try {
+        const snap = await getDoc(ref);
+        if (!snap.exists()) {
+          await setDoc(ref, {
+            uid,
+            ...fields,
+            playCount: mergedCount,
+            playedAt: mergedPlayedAt,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await updateDoc(ref, {
+            title: fields.title,
+            artist: fields.artist,
+            ...(fields.album ? { album: fields.album } : {}),
+            thumbnail: fields.thumbnail,
+            playCount: mergedCount,
+            playedAt: mergedPlayedAt,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (error) {
+        if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+        handleFirestoreError(error, OperationType.WRITE, path);
+      }
+      cloudStatMap.set(stat.track.id, {
+        track: stat.track,
+        playCount: mergedCount,
+        playedAt: mergedPlayedAt,
+      });
+    }
+  }
+
+  const cloudSearchIds = new Set(cloud.recentSearches.map((t) => t.id));
+  const mergedSearches = [...cloud.recentSearches];
+  for (const track of local.recentSearches) {
+    if (!cloudSearchIds.has(track.id)) {
+      await recordSearchHistoryInCloud(uid, track);
+      cloudSearchIds.add(track.id);
+      mergedSearches.push(track);
+    }
+  }
+
+  const mergedLiked = Array.from(cloudLikedMap.values()).sort((a, b) => b.likedAt - a.likedAt);
+  const mergedPlaylists = Array.from(cloudPlaylistMap.values()).sort((a, b) => b.createdAt - a.createdAt);
+  const mergedStats = Array.from(cloudStatMap.values()).sort((a, b) => b.playedAt - a.playedAt);
+
+  return {
+    likedEntries: mergedLiked,
+    playlists: mergedPlaylists,
+    recentSearches: mergedSearches.slice(0, 30),
+    streamHistory: mergedStats.map((s) => s.track),
+    streamStats: mergedStats,
+  };
 }

@@ -1,12 +1,12 @@
 {
   "projectId": "dev-lunamusic",
-  "appId": "1:78532673097:web:694fc9f20503b344614998",
-  "apiKey": "AIzaSyAm_dD72-xwTrfKF__9Cb2gmGk6ZdtKJyI",
+  "appId": "1:235716334882:web:b02be02472bbbd19ae017b",
+  "apiKey": "AIzaSyDvAsWidCMGeEvFWi_IpgUH7khcNEe6mtE",
   "authDomain": "dev-lunamusic.firebaseapp.com",
   "firestoreDatabaseId": "(default)",
   "storageBucket": "dev-lunamusic.firebasestorage.app",
-  "messagingSenderId": "78532673097",
+  "messagingSenderId": "235716334882",
   "measurementId": "",
-  "oAuthClientId": "78532673097-6nj2a6j1dre7u0ui2d2us9fmh46t9ddm.apps.googleusercontent.com",
+  "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }
