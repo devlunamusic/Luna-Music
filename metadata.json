@@ -1,0 +1,6 @@
+{
+  "name": "Monolith Audio",
+  "description": "Dark monochrome desktop music player powered by NewPipe streaming and AES-256-GCM encrypted offline caching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,25 @@
+[package]
+name = "luna-music"
+version = "1.0.0"
+description = "Dark black-and-white desktop music player powered by NewPipe streaming and AES-256-GCM encrypted offline caching."
+authors = ["Luna Music"]
+edition = "2021"
+
+[lib]
+name = "luna_music_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+aes-gcm = "0.10"
+rand = "0.8"
+keyring = { version = "3", features = ["windows-native"] }
+dirs = "5"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time"] }

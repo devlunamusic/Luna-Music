@@ -1,0 +1,2023 @@
+import { AlertCircle, ChevronLeft, ChevronRight, Minus, Square, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArtworkImage } from './components/ArtworkImage';
+import { AuthModal } from './components/AuthModal';
+import { FullPlayer } from './components/FullPlayer';
+import { PlayerBar } from './components/PlayerBar';
+import { SearchOverlay } from './components/SearchOverlay';
+import { SidebarSlider } from './components/SidebarSlider';
+import { HomePage } from './components/pages/HomePage';
+import { ArtistPage } from './components/pages/ArtistPage';
+import { LibraryPage } from './components/pages/LibraryPage';
+import { LikedPage } from './components/pages/LikedPage';
+import { PlaylistsPage } from './components/pages/PlaylistsPage';
+import { ProfileModal } from './components/ProfileModal';
+import { SettingsPage } from './components/pages/SettingsPage';
+import { useAudioPlayer } from './hooks/useAudioPlayer';
+import {
+  auth,
+  db,
+  disableNetwork,
+  enableNetwork,
+  isFirestoreOfflineError,
+  onAuthStateChanged,
+  signOut,
+  testConnection,
+  type User,
+} from './lib/firebase';
+import {
+  addTrackToPlaylistInCloud,
+  clearAllStreamHistoryInCloud,
+  clearSearchHistoryInCloud,
+  createPlaylistInCloud,
+  deletePlaylistInCloud,
+  ensureUserProfile,
+  FirestoreOfflineError,
+  loadUserAccountData,
+  recordSearchHistoryInCloud,
+  recordStreamHistoryInCloud,
+  removeLikedTrackFromCloud,
+  removeSearchHistoryItemInCloud,
+  removeStreamHistoryItemInCloud,
+  removeTrackFromPlaylistInCloud,
+  saveLikedTrackToCloud,
+} from './lib/userDataService';
+import {
+  cacheArtworkUrl,
+  deriveArtworkCacheKey,
+  downloadAndCacheTrackAudio,
+  getVaultStats,
+  listCachedAudioTracks,
+  loadCachedTrackLyrics,
+  loadEncryptedState,
+  purgeAllEncryptedCache,
+  removeEncryptedAudio,
+  saveCachedArtistImageUrl,
+  saveCachedTrackLyrics,
+  saveEncryptedState,
+  saveTrackMetadataToCache,
+  storeEncryptedAudio,
+  verifyVaultRoundtrip,
+  type CachedAudioEntryInfo,
+} from './lib/vaultBridge';
+import {
+  closeAppWindow,
+  minimizeAppWindow,
+  toggleMaximizeAppWindow,
+} from './lib/windowControls';
+
+import {
+  getApiStatus,
+  getArtistDetails,
+  getArtistImage,
+  getHomeFeed,
+  getPlaylistDetails,
+  getStreamAudioBlob,
+  getSuggestedQueueForTrack,
+  parseYouTubePlaylistId,
+  prefetchLyricsForTrack,
+} from './lib/apiClient';
+import { upgradeThumbnailUrl } from './utils/format';
+import type {
+  ApiStatus,
+  AppSettings,
+  ArtistDetails,
+  LikedTrackEntry,
+  PageId,
+  PlaylistRow,
+  PlaylistSummary,
+  StreamHistoryStat,
+  Track,
+  UserPlaylist,
+  VaultStats,
+} from './types/music';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  offlineMode: false,
+  autoCacheLiked: true,
+  audioQuality: 'best',
+  downloadQuality: 'best',
+  skipSilence: true,
+  autoMix: false,
+  fadeOutOnStop: true,
+  audioNormalization: true,
+  instancePreset: 'auto',
+  monochromeArtwork: false,
+  proxyServerUrl: '',
+  downloadLimitGb: 2,
+  signOutDownloadBehavior: 'keep',
+  maxCacheLimitGb: 1,
+  showCachedInLibrary: true,
+  theme: 'dark',
+  liquidGlassStyle: true,
+  miniplayer: true,
+  fullplayer: true,
+};
+
+const PLAYLIST_COVERS = [
+  '/src/assets/images/cover_luna_midnight_1796386417472.jpg',
+  '/src/assets/images/cover_luna_solar_1796386416997.jpg',
+  '/src/assets/images/cover_luna_synth_1796386417774.jpg',
+];
+
+function getVaultScope(uid?: string | null): string {
+  if (!uid) return 'guest';
+  const cleaned = uid.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  return cleaned || 'guest';
+}
+
+function buildCachedTrackEntries(
+  cachedMap: Map<string, CachedAudioEntryInfo>
+): LikedTrackEntry[] {
+  const entries: LikedTrackEntry[] = [];
+  for (const [trackId, info] of cachedMap.entries()) {
+    const track: Track = info.track
+      ? {
+          ...info.track,
+          id: info.track.id || trackId,
+          thumbnail: upgradeThumbnailUrl(info.track.thumbnail, trackId),
+        }
+      : {
+          id: trackId,
+          title: trackId,
+          artist: 'Downloaded Offline Track',
+          durationSeconds: 0,
+          durationLabel: '--:--',
+          thumbnail: upgradeThumbnailUrl('', trackId),
+          source: 'ytmusic',
+        };
+    entries.push({
+      track,
+      likedAt: info.cachedAt || 0,
+      cacheStatus: 'audio_encrypted',
+      encryptedBytes: info.encryptedBytes,
+      mimeType: info.mimeType || 'audio/mp4',
+    });
+  }
+  entries.sort((a, b) => b.likedAt - a.likedAt);
+  return entries;
+}
+
+export default function App() {
+  const [activePage, setActivePage] = useState<PageId>('home');
+  const [navHistory, setNavHistory] = useState<PageId[]>(['home']);
+  const [navIndex, setNavIndex] = useState(0);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [nowPlayingOpen, setNowPlayingOpen] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [emailVerifiedFlag, setEmailVerifiedFlag] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [loadedScope, setLoadedScope] = useState<string | null>(null);
+
+  const [browserOnline, setBrowserOnline] = useState(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [vaultReady, setVaultReady] = useState(false);
+
+  const [homeTracks, setHomeTracks] = useState<Track[]>([]);
+  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>([]);
+  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>([]);
+  const [homeLoading, setHomeLoading] = useState(true);
+  const [homeLoadingMore, setHomeLoadingMore] = useState(false);
+  const [homeHasMore, setHomeHasMore] = useState(true);
+  const [homeError, setHomeError] = useState<string | null>(null);
+
+  const [likedEntries, setLikedEntries] = useState<LikedTrackEntry[]>([]);
+  const [userPlaylists, setUserPlaylists] = useState<UserPlaylist[]>([]);
+  const [recentTracks, setRecentTracks] = useState<Track[]>([]);
+  const [streamStats, setStreamStats] = useState<StreamHistoryStat[]>([]);
+  const [recentSearches, setRecentSearches] = useState<Track[]>([]);
+  const forYouTracks = useMemo(() => recentTracks.slice(0, 10), [recentTracks]);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [remotePlaylist, setRemotePlaylist] = useState<{
+    summary: PlaylistSummary;
+    tracks: Track[];
+    loading: boolean;
+  } | null>(null);
+  const [artistPageState, setArtistPageState] = useState<{
+    id?: string;
+    name: string;
+    details: ArtistDetails | null;
+    loading: boolean;
+    error: string | null;
+  } | null>(null);
+  const artistFetchSeqRef = useRef(0);
+
+  const [vaultStats, setVaultStats] = useState<VaultStats | null>(null);
+  const vaultStatsRef = useRef<VaultStats | null>(null);
+  vaultStatsRef.current = vaultStats;
+  const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [signOutPromptOpen, setSignOutPromptOpen] = useState(false);
+  const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
+  const queueSuggestSeqRef = useRef(0);
+  const queueSuggestAbortRef = useRef<AbortController | null>(null);
+  const restoredScopeRef = useRef<string | null>(null);
+  const userInteractedPlaybackRef = useRef(false);
+  const lastSavedPosAtRef = useRef(0);
+
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
+
+  const effectiveOffline = !browserOnline || settings.offlineMode;
+  const storageScope = getVaultScope(currentUser?.uid);
+  const cloudUid =
+    !effectiveOffline && currentUser && (currentUser.emailVerified || emailVerifiedFlag)
+      ? currentUser.uid
+      : null;
+
+  const trackPlayCallbackRef = useRef<(track: Track) => void>(() => {});
+  const handlePlayerTrackStart = useCallback((track: Track) => {
+    trackPlayCallbackRef.current(track);
+  }, []);
+
+  const player = useAudioPlayer(settings, effectiveOffline, handlePlayerTrackStart);
+  const playerTrackRef = useRef<Track | null>(player.currentTrack);
+  playerTrackRef.current = player.currentTrack;
+  const playerTimeRef = useRef<number>(player.currentTime);
+  playerTimeRef.current = player.currentTime;
+  const storageScopeRef = useRef<string>(storageScope);
+  storageScopeRef.current = storageScope;
+
+  const refreshVaultStats = useCallback(async () => {
+    try {
+      const stats = await getVaultStats();
+      setVaultStats(stats);
+      const cachedMap = await listCachedAudioTracks();
+      if (!currentUserRef.current) {
+        setLikedEntries(buildCachedTrackEntries(cachedMap));
+        return;
+      }
+      setLikedEntries((prev) =>
+        prev.map((entry) => {
+          const cached = cachedMap.get(entry.track.id);
+          if (cached) {
+            if (!cached.track) {
+              void saveTrackMetadataToCache(entry.track).catch(() => {});
+            }
+            return {
+              ...entry,
+              cacheStatus: 'audio_encrypted' as const,
+              encryptedBytes: cached.encryptedBytes,
+              mimeType: cached.mimeType,
+              cacheNote: undefined,
+            };
+          }
+          return entry;
+        })
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const reportCloudError = useCallback((err: unknown) => {
+    if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+      return;
+    }
+    console.error('Cloud sync failed:', err);
+  }, []);
+
+  trackPlayCallbackRef.current = (track: Track) => {
+    const playedAt = Date.now();
+    setRecentTracks((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 50));
+    setStreamStats((prev) => {
+      const existing = prev.find((s) => s.track.id === track.id);
+      const updated: StreamHistoryStat = {
+        track,
+        playCount: (existing?.playCount || 0) + 1,
+        playedAt,
+      };
+      return [updated, ...prev.filter((s) => s.track.id !== track.id)].slice(0, 200);
+    });
+    if (cloudUid) {
+      void recordStreamHistoryInCloud(cloudUid, track).catch(reportCloudError);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setCurrentUser(user);
+      setEmailVerifiedFlag(Boolean(user?.emailVerified));
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  useEffect(() => {
+    if (!vaultReady) return;
+    if (effectiveOffline) {
+      void disableNetwork(db).catch(() => {});
+      return;
+    }
+    void enableNetwork(db)
+      .then(() => testConnection())
+      .catch(() => {});
+  }, [effectiveOffline, vaultReady]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const savedSettings = await loadEncryptedState<AppSettings>('app_settings_v2');
+        if (!active) return;
+        if (savedSettings) setSettings({ ...DEFAULT_SETTINGS, ...savedSettings });
+      } finally {
+        if (active) {
+          setVaultReady(true);
+          void refreshVaultStats();
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [refreshVaultStats]);
+
+  useEffect(() => {
+    if (!authReady || !vaultReady) return;
+    let active = true;
+    setLoadedScope(null);
+    setSelectedPlaylistId(null);
+
+    (async () => {
+      try {
+        const [savedLiked, savedPlaylists, savedRecent, savedStats, savedSearches] = await Promise.all([
+          currentUser ? loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${storageScope}`) : Promise.resolve(null),
+          currentUser ? loadEncryptedState<UserPlaylist[]>(`user_playlists_${storageScope}`) : Promise.resolve(null),
+          loadEncryptedState<Track[]>(`recent_tracks_${storageScope}`),
+          loadEncryptedState<StreamHistoryStat[]>(`stream_stats_${storageScope}`),
+          loadEncryptedState<Track[]>(`recent_searches_${storageScope}`),
+        ]);
+        if (!active) return;
+
+        const cachedMap = await listCachedAudioTracks();
+        if (!active) return;
+
+        const reconcileLiked = (list: LikedTrackEntry[]): LikedTrackEntry[] =>
+          list.map((entry) => {
+            const cached = cachedMap.get(entry.track.id);
+            if (cached) {
+              if (!cached.track) {
+                void saveTrackMetadataToCache(entry.track).catch(() => {});
+              }
+              return {
+                ...entry,
+                cacheStatus: 'audio_encrypted' as const,
+                encryptedBytes: cached.encryptedBytes,
+                mimeType: cached.mimeType,
+                cacheNote: undefined,
+              };
+            }
+            if (entry.cacheStatus === 'encrypting' || entry.cacheStatus === 'audio_encrypted') {
+              return {
+                ...entry,
+                cacheStatus: 'metadata_encrypted' as const,
+                encryptedBytes: 0,
+              };
+            }
+            return entry;
+          });
+
+        const localLiked = currentUser
+          ? reconcileLiked(Array.isArray(savedLiked) ? savedLiked : [])
+          : buildCachedTrackEntries(cachedMap);
+        const localPlaylists =
+          currentUser && Array.isArray(savedPlaylists)
+            ? savedPlaylists.filter((pl) => !(pl.id === 'luna-late-night' && pl.tracks.length === 0))
+            : [];
+        const localRecent = Array.isArray(savedRecent) ? savedRecent : [];
+        const localStats = Array.isArray(savedStats)
+          ? savedStats
+          : localRecent.map((track, i) => ({
+              track,
+              playCount: 1,
+              playedAt: Date.now() - i * 60000,
+            }));
+        const localSearches = Array.isArray(savedSearches) ? savedSearches : [];
+
+        setLikedEntries(localLiked);
+        setUserPlaylists(localPlaylists);
+        setRecentTracks(localRecent);
+        setStreamStats(localStats);
+        setRecentSearches(localSearches);
+
+        if (
+          !effectiveOffline &&
+          currentUser &&
+          (currentUser.emailVerified || emailVerifiedFlag)
+        ) {
+          const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
+            ? 'google'
+            : 'password';
+          try {
+            await enableNetwork(db).catch(() => {});
+            await ensureUserProfile(currentUser, provider);
+            const cloud = await loadUserAccountData(currentUser.uid);
+            if (!active) return;
+
+            const enrichedLiked = reconcileLiked(cloud.likedEntries);
+            setLikedEntries(enrichedLiked);
+            setUserPlaylists(cloud.playlists);
+            setRecentTracks(cloud.streamHistory);
+            setStreamStats(cloud.streamStats);
+            setRecentSearches(cloud.recentSearches);
+          } catch (err) {
+            if (!active) return;
+            reportCloudError(err);
+          }
+        }
+      } finally {
+        if (active) {
+          setLoadedScope(storageScope);
+          void refreshVaultStats();
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [
+    authReady,
+    currentUser,
+    effectiveOffline,
+    emailVerifiedFlag,
+    refreshVaultStats,
+    reportCloudError,
+    storageScope,
+    vaultReady,
+  ]);
+
+  useEffect(() => {
+    if (!vaultReady) return;
+    void saveEncryptedState('app_settings_v2', settings);
+  }, [settings, vaultReady]);
+
+  useEffect(() => {
+    if (!currentUser || loadedScope !== storageScope) return;
+    void saveEncryptedState(`liked_tracks_${storageScope}`, likedEntries);
+  }, [currentUser, likedEntries, loadedScope, storageScope]);
+
+  useEffect(() => {
+    if (!currentUser || loadedScope !== storageScope) return;
+    void saveEncryptedState(`user_playlists_${storageScope}`, userPlaylists);
+  }, [currentUser, loadedScope, storageScope, userPlaylists]);
+
+  useEffect(() => {
+    if (loadedScope !== storageScope) return;
+    void saveEncryptedState(`recent_tracks_${storageScope}`, recentTracks);
+  }, [loadedScope, recentTracks, storageScope]);
+
+  useEffect(() => {
+    if (loadedScope !== storageScope) return;
+    void saveEncryptedState(`stream_stats_${storageScope}`, streamStats);
+  }, [loadedScope, storageScope, streamStats]);
+
+  useEffect(() => {
+    if (loadedScope !== storageScope) return;
+    void saveEncryptedState(`recent_searches_${storageScope}`, recentSearches);
+  }, [loadedScope, recentSearches, storageScope]);
+
+  // Restore last listened track in the miniplayer when opening the app
+  useEffect(() => {
+    if (loadedScope !== storageScope) return;
+    if (restoredScopeRef.current === storageScope) return;
+    restoredScopeRef.current = storageScope;
+
+    if (recentTracks.length === 0) return;
+    if (player.currentTrack && (userInteractedPlaybackRef.current || player.isPlaying || player.playbackOrigin !== 'idle')) {
+      return;
+    }
+
+    const lastTrack = recentTracks[0];
+    let resumeSec = 0;
+    try {
+      const raw = localStorage.getItem(`luna_last_playback_pos_${storageScope}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { trackId?: string; positionSeconds?: number };
+        if (parsed?.trackId === lastTrack.id && typeof parsed.positionSeconds === 'number' && Number.isFinite(parsed.positionSeconds)) {
+          resumeSec = Math.max(0, parsed.positionSeconds);
+        }
+      }
+    } catch {
+      // ignore storage parse error
+    }
+
+    player.restoreTrack(lastTrack, resumeSec, recentTracks);
+  }, [loadedScope, player, recentTracks, storageScope]);
+
+  // Persist only { trackId, positionSeconds } locally so reopen resumes where user left off
+  useEffect(() => {
+    if (loadedScope !== storageScope || !player.currentTrack) return;
+    const now = Date.now();
+    if (player.isPlaying && now - lastSavedPosAtRef.current < 2000) return;
+    lastSavedPosAtRef.current = now;
+    try {
+      localStorage.setItem(
+        `luna_last_playback_pos_${storageScope}`,
+        JSON.stringify({
+          trackId: player.currentTrack.id,
+          positionSeconds: Math.max(0, Math.floor(player.currentTime)),
+        })
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [loadedScope, player.currentTime, player.currentTrack, player.isPlaying, storageScope]);
+
+  useEffect(() => {
+    const flushPosition = () => {
+      const t = playerTrackRef.current;
+      if (!t) return;
+      try {
+        localStorage.setItem(
+          `luna_last_playback_pos_${storageScopeRef.current}`,
+          JSON.stringify({
+            trackId: t.id,
+            positionSeconds: Math.max(0, Math.floor(playerTimeRef.current)),
+          })
+        );
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pagehide', flushPosition);
+    window.addEventListener('beforeunload', flushPosition);
+    return () => {
+      window.removeEventListener('pagehide', flushPosition);
+      window.removeEventListener('beforeunload', flushPosition);
+    };
+  }, []);
+
+
+
+  useEffect(() => {
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    const childOwnsScroll =
+      activePage === 'liked' ||
+      activePage === 'playlists' ||
+      activePage === 'library' ||
+      activePage === 'settings';
+    if (!searchOpen && !nowPlayingOpen && !childOwnsScroll) {
+      mainScrollRef.current?.focus({ preventScroll: true });
+    }
+  }, [activePage, searchOpen, nowPlayingOpen]);
+
+  const fetchHomeFeed = useCallback(async () => {
+    setHomeLoading(true);
+    setHomeError(null);
+    try {
+      const [status, data] = await Promise.all([
+        getApiStatus(settings.proxyServerUrl),
+        getHomeFeed(1, settings.instancePreset, settings.proxyServerUrl),
+      ]);
+      setApiStatus(status);
+      setHomeTracks(data.tracks || []);
+      setHomePlaylistRows(data.playlistRows || []);
+      setHomePlaylists(data.playlists || []);
+      setHomeHasMore(Boolean(data.hasMore));
+    } catch (err) {
+      setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
+    } finally {
+      setHomeLoading(false);
+    }
+  }, [settings.instancePreset, settings.proxyServerUrl]);
+
+  const fetchMoreHomeFeed = useCallback(async () => {
+    if (homeLoadingMore || !homeHasMore || effectiveOffline) return;
+    setHomeLoadingMore(true);
+    try {
+      const data = await getHomeFeed(2, settings.instancePreset, settings.proxyServerUrl);
+      setHomeTracks((prev) => {
+        const seen = new Set(prev.map((t) => t.id));
+        const extra = (data.tracks || []).filter((t) => !seen.has(t.id));
+        return [...prev, ...extra];
+      });
+      setHomePlaylistRows((prev) => {
+        const next = prev.map((r) => ({ ...r, items: [...r.items] }));
+        for (const row of data.playlistRows || []) {
+          const existing = next.find((r) => r.title.toLowerCase() === row.title.toLowerCase());
+          if (existing) {
+            const seen = new Set(existing.items.map((p) => p.id));
+            for (const p of row.items) {
+              if (!seen.has(p.id)) {
+                seen.add(p.id);
+                existing.items.push(p);
+              }
+            }
+          } else {
+            next.push(row);
+          }
+        }
+        return next;
+      });
+      setHomePlaylists((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        const extra = (data.playlists || []).filter((p) => !seen.has(p.id));
+        return [...prev, ...extra];
+      });
+      setHomeHasMore(Boolean(data.hasMore));
+    } finally {
+      setHomeLoadingMore(false);
+    }
+  }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset, settings.proxyServerUrl]);
+
+  useEffect(() => {
+    if (!effectiveOffline) {
+      void fetchHomeFeed();
+    } else {
+      setHomeLoading(false);
+    }
+  }, [effectiveOffline, fetchHomeFeed]);
+
+  const likedMap = useMemo(() => {
+    const map = new Map<string, LikedTrackEntry>();
+    if (!currentUser) return map;
+    for (const entry of likedEntries) {
+      map.set(entry.track.id, entry);
+    }
+    return map;
+  }, [currentUser, likedEntries]);
+
+  const activeCachingIdsRef = useRef<Set<string>>(new Set());
+  const autoAttemptedIdsRef = useRef<Set<string>>(new Set());
+
+  const cacheTrackAudioToVault = useCallback(
+    async (track: Track) => {
+      if (activeCachingIdsRef.current.has(track.id)) return;
+      if (settings.downloadLimitGb) {
+        const limitBytes = settings.downloadLimitGb * 1024 * 1024 * 1024;
+        const usedAudioBytes = vaultStatsRef.current?.audio_bytes ?? 0;
+        if (usedAudioBytes >= limitBytes) {
+          setNotice(
+            `Download limit (${settings.downloadLimitGb} GB) reached. Adjust Space for downloads in Settings.`
+          );
+          return;
+        }
+      }
+      activeCachingIdsRef.current.add(track.id);
+
+      setLikedEntries((prev) =>
+        prev.map((e) =>
+          e.track.id === track.id ? { ...e, cacheStatus: 'encrypting', cacheNote: undefined } : e
+        )
+      );
+
+      // Save track metadata JSON, artwork, artist avatar, and lyrics in parallel with audio download
+      void saveTrackMetadataToCache(track).catch(() => {});
+
+      const artUrl = upgradeThumbnailUrl(track.thumbnail) || track.thumbnail;
+      const artKey = deriveArtworkCacheKey(artUrl);
+      if (artUrl && artKey) {
+        void cacheArtworkUrl(artKey, artUrl).catch(() => {});
+      }
+
+      const cleanArtist = track.artist
+        .split(/[,&]/)[0]
+        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+        .trim();
+      if (cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
+        void getArtistImage(cleanArtist, settings.proxyServerUrl)
+          .then((res) => {
+            if (res.url) {
+              return saveCachedArtistImageUrl(cleanArtist, res.url);
+            }
+          })
+          .catch(() => {});
+      }
+
+      void loadCachedTrackLyrics(track.id, 'lrclib')
+        .then(async (existing) => {
+          if (existing) return;
+          const fetched = await prefetchLyricsForTrack(track, settings.proxyServerUrl);
+          if (fetched) {
+            await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
+          }
+        })
+        .catch(() => {});
+
+      let success = false;
+      try {
+        const res = await downloadAndCacheTrackAudio(
+          track.id,
+          settings.instancePreset,
+          settings.downloadQuality || settings.audioQuality,
+          settings.proxyServerUrl
+        );
+        if (res.ok && res.encryptedBytes) {
+          const mimeType = res.mimeType || 'audio/mp4';
+          setLikedEntries((prev) =>
+            prev.map((e) =>
+              e.track.id === track.id
+                ? {
+                    ...e,
+                    cacheStatus: 'audio_encrypted',
+                    encryptedBytes: res.encryptedBytes!,
+                    mimeType,
+                    cacheNote: undefined,
+                  }
+                : e
+            )
+          );
+          await refreshVaultStats();
+          success = true;
+        }
+      } catch {
+        // try fallback
+      }
+
+      if (!success) {
+        try {
+          const blobRes = await getStreamAudioBlob(track.id, settings.instancePreset, settings.proxyServerUrl);
+          if (blobRes.ok && blobRes.buffer) {
+            const mimeType = blobRes.mimeType || 'audio/mp4';
+            const encryptedBytes = await storeEncryptedAudio(track.id, new Uint8Array(blobRes.buffer), mimeType);
+            setLikedEntries((prev) =>
+              prev.map((e) =>
+                e.track.id === track.id
+                  ? {
+                      ...e,
+                      cacheStatus: 'audio_encrypted',
+                      encryptedBytes,
+                      mimeType,
+                      cacheNote: undefined,
+                    }
+                  : e
+              )
+            );
+            await refreshVaultStats();
+            success = true;
+          }
+        } catch {
+          // try direct mirrors
+        }
+      }
+
+      if (!success) {
+        const mirrors = [
+          'https://api.piped.private.coffee',
+          'https://pipedapi.adminforge.de',
+          'https://pipedapi.kavin.rocks',
+          'https://pipedapi.ducks.party',
+          'https://pipedapi.leptons.xyz',
+          'https://pipedapi.nosebs.ru',
+          'https://pipedapi-libre.kavin.rocks',
+          'https://pipedapi.darkness.services',
+        ];
+        for (const mirror of mirrors) {
+          if (success) break;
+          try {
+            const r = await fetch(`${mirror}/streams/${encodeURIComponent(track.id)}`, {
+              headers: { Accept: 'application/json' },
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!r.ok) continue;
+            const j = (await r.json()) as {
+              audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+            };
+            const streams = (j.audioStreams || []).filter((s) => Boolean(s.url));
+            streams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+            const best = streams.find((s) => s.mimeType?.includes('mp4')) || streams[0];
+            if (best?.url) {
+              const audioResp = await fetch(best.url, { signal: AbortSignal.timeout(15000) });
+              if (audioResp.ok) {
+                const buf = await audioResp.arrayBuffer();
+                if (buf.byteLength > 4096) {
+                  const mimeType = audioResp.headers.get('content-type')?.split(';')[0]?.trim() || best.mimeType || 'audio/mp4';
+                  const encryptedBytes = await storeEncryptedAudio(track.id, new Uint8Array(buf), mimeType);
+                  setLikedEntries((prev) =>
+                    prev.map((e) =>
+                      e.track.id === track.id
+                        ? {
+                            ...e,
+                            cacheStatus: 'audio_encrypted',
+                            encryptedBytes,
+                            mimeType,
+                            cacheNote: undefined,
+                          }
+                        : e
+                    )
+                  );
+                  await refreshVaultStats();
+                  success = true;
+                }
+              }
+            }
+          } catch {
+            // try next mirror
+          }
+        }
+      }
+
+      if (!success) {
+        setLikedEntries((prev) =>
+          prev.map((e) =>
+            e.track.id === track.id
+              ? {
+                  ...e,
+                  cacheStatus: 'metadata_encrypted',
+                  cacheNote: 'Audio download restricted by YouTube bot protection; attach audio file or play online',
+                }
+              : e
+          )
+        );
+      }
+      activeCachingIdsRef.current.delete(track.id);
+    },
+    [
+      refreshVaultStats,
+      settings.audioQuality,
+      settings.downloadLimitGb,
+      settings.instancePreset,
+      settings.proxyServerUrl,
+    ]
+  );
+
+  const requireLogin = useCallback(
+    (actionLabel: string) => {
+      if (currentUser) return true;
+      setNotice(`Sign in to ${actionLabel}.`);
+      setAuthModalOpen(true);
+      return false;
+    },
+    [currentUser]
+  );
+
+  const handleToggleLike = useCallback(
+    (track: Track) => {
+      if (!requireLogin('like songs')) return;
+      const exists = likedMap.has(track.id);
+      if (exists) {
+        setLikedEntries((prev) => prev.filter((e) => e.track.id !== track.id));
+        void removeEncryptedAudio(track.id).then(() => refreshVaultStats());
+        if (cloudUid) {
+          void removeLikedTrackFromCloud(cloudUid, track.id).catch(reportCloudError);
+        }
+        return;
+      }
+
+      const likedAt = Date.now();
+      const newEntry: LikedTrackEntry = {
+        track,
+        likedAt,
+        cacheStatus:
+          settings.autoCacheLiked && !effectiveOffline ? 'encrypting' : 'metadata_encrypted',
+        encryptedBytes: 0,
+      };
+      setLikedEntries((prev) => [newEntry, ...prev]);
+
+      if (cloudUid) {
+        void saveLikedTrackToCloud(cloudUid, track, likedAt).catch(reportCloudError);
+      }
+
+      if (settings.autoCacheLiked && !effectiveOffline) {
+        void cacheTrackAudioToVault(track);
+      }
+    },
+    [
+      cacheTrackAudioToVault,
+      cloudUid,
+      effectiveOffline,
+      likedMap,
+      refreshVaultStats,
+      reportCloudError,
+      requireLogin,
+      settings.autoCacheLiked,
+    ]
+  );
+
+  const handleAttachOfflineAudio = useCallback(
+    async (track: Track, file: File) => {
+      if (!requireLogin('like and cache offline tracks')) return;
+      if (file.size > 10 * 1024 * 1024) {
+        setNotice('File is too large. Maximum upload size limit is 10 MB.');
+        return;
+      }
+      try {
+        setLikedEntries((prev) =>
+          prev.map((e) =>
+            e.track.id === track.id ? { ...e, cacheStatus: 'encrypting' } : e
+          )
+        );
+        const buf = await file.arrayBuffer();
+        const encryptedBytes = await storeEncryptedAudio(
+          track.id,
+          new Uint8Array(buf),
+          file.type || 'audio/mpeg'
+        );
+        void saveTrackMetadataToCache(track).catch(() => {});
+        setLikedEntries((prev) =>
+          prev.map((e) =>
+            e.track.id === track.id
+              ? {
+                  ...e,
+                  cacheStatus: 'audio_encrypted',
+                  encryptedBytes,
+                  mimeType: file.type || 'audio/mpeg',
+                }
+              : e
+          )
+        );
+        await refreshVaultStats();
+        setNotice(`Encrypted "${track.title}" into AES-256-GCM offline vault.`);
+      } catch {
+        setNotice('Failed encrypting local audio file.');
+      }
+    },
+    [refreshVaultStats, requireLogin]
+  );
+
+  const handleSyncUncached = useCallback(() => {
+    if (!requireLogin('sync liked songs offline')) return;
+    const uncached = likedEntries.filter((e) => e.cacheStatus !== 'audio_encrypted');
+    if (uncached.length === 0) return;
+    for (const e of uncached) {
+      autoAttemptedIdsRef.current.delete(e.track.id);
+    }
+    void (async () => {
+      for (const entry of uncached) {
+        await cacheTrackAudioToVault(entry.track);
+      }
+    })();
+  }, [cacheTrackAudioToVault, likedEntries, requireLogin]);
+
+  useEffect(() => {
+    if (!effectiveOffline) {
+      autoAttemptedIdsRef.current.clear();
+    }
+  }, [effectiveOffline]);
+
+  useEffect(() => {
+    if (!currentUser || loadedScope !== storageScope || effectiveOffline || !settings.autoCacheLiked) return;
+    const pending = likedEntries.filter(
+      (e) =>
+        e.cacheStatus !== 'audio_encrypted' &&
+        e.cacheStatus !== 'encrypting' &&
+        !activeCachingIdsRef.current.has(e.track.id) &&
+        !autoAttemptedIdsRef.current.has(e.track.id)
+    );
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const entry of pending) {
+        if (cancelled) break;
+        autoAttemptedIdsRef.current.add(entry.track.id);
+        await cacheTrackAudioToVault(entry.track);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    cacheTrackAudioToVault,
+    currentUser,
+    effectiveOffline,
+    likedEntries,
+    loadedScope,
+    settings.autoCacheLiked,
+    storageScope,
+  ]);
+
+  const handlePlayTrack = useCallback(
+    (track: Track, queue?: Track[], options?: { suggestQueue?: boolean }) => {
+      userInteractedPlaybackRef.current = true;
+
+      queueSuggestAbortRef.current?.abort();
+      queueSuggestAbortRef.current = null;
+      const suggestSeq = ++queueSuggestSeqRef.current;
+
+      const shouldSuggest = Boolean(options?.suggestQueue) || !queue || queue.length <= 1;
+      const initialQueue = options?.suggestQueue ? [track] : queue;
+      player.playTrack(track, initialQueue);
+
+      if (shouldSuggest && !effectiveOffline) {
+        const controller = new AbortController();
+        queueSuggestAbortRef.current = controller;
+        setQueueSuggestLoading(true);
+        void getSuggestedQueueForTrack(
+          track,
+          settings.instancePreset,
+          settings.proxyServerUrl,
+          controller.signal
+        )
+          .then((suggestions) => {
+            if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
+            if (suggestions.length > 0) {
+              player.addToQueue(suggestions);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (queueSuggestSeqRef.current === suggestSeq) {
+              setQueueSuggestLoading(false);
+            }
+          });
+      } else {
+        setQueueSuggestLoading(false);
+      }
+    },
+    [effectiveOffline, player, settings.instancePreset, settings.proxyServerUrl]
+  );
+
+  const handleAddTracksToQueue = useCallback(
+    (tracksToAdd: Track[]) => {
+      if (tracksToAdd.length === 0) return;
+      if (!player.currentTrack && player.queue.length === 0) {
+        handlePlayTrack(tracksToAdd[0], tracksToAdd);
+        return;
+      }
+      player.addToQueue(tracksToAdd);
+      setNotice(
+        tracksToAdd.length === 1
+          ? `Added "${tracksToAdd[0].title}" to queue.`
+          : `Added ${tracksToAdd.length} tracks to queue.`
+      );
+    },
+    [handlePlayTrack, player]
+  );
+
+  const handleAddRecentSearch = useCallback(
+    (track: Track) => {
+      setRecentSearches((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 20));
+      if (cloudUid) {
+        void recordSearchHistoryInCloud(cloudUid, track).catch(reportCloudError);
+      }
+    },
+    [cloudUid, reportCloudError]
+  );
+
+  const handleRemoveRecentSearch = useCallback(
+    (trackId: string) => {
+      setRecentSearches((prev) => prev.filter((t) => t.id !== trackId));
+      if (cloudUid) {
+        void removeSearchHistoryItemInCloud(cloudUid, trackId).catch(reportCloudError);
+      }
+    },
+    [cloudUid, reportCloudError]
+  );
+
+  const handleClearRecentSearches = useCallback(() => {
+    setRecentSearches([]);
+    if (cloudUid) {
+      void clearSearchHistoryInCloud(cloudUid).catch(reportCloudError);
+    }
+  }, [cloudUid, reportCloudError]);
+
+  const handleRemoveFromRecent = useCallback(
+    (trackId: string) => {
+      setRecentTracks((prev) => prev.filter((t) => t.id !== trackId));
+      setStreamStats((prev) => prev.filter((s) => s.track.id !== trackId));
+      try {
+        const key = `luna_last_playback_pos_${storageScope}`;
+        const raw = localStorage.getItem(key);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { trackId?: string };
+          if (parsed?.trackId === trackId) localStorage.removeItem(key);
+        }
+      } catch {
+        // ignore
+      }
+      if (cloudUid) {
+        void removeStreamHistoryItemInCloud(cloudUid, trackId).catch(reportCloudError);
+      }
+    },
+    [cloudUid, reportCloudError, storageScope]
+  );
+
+  const handleClearAllRecent = useCallback(() => {
+    setRecentTracks([]);
+    setStreamStats([]);
+    try {
+      localStorage.removeItem(`luna_last_playback_pos_${storageScope}`);
+    } catch {
+      // ignore
+    }
+    if (cloudUid) {
+      void clearAllStreamHistoryInCloud(cloudUid).catch(reportCloudError);
+    }
+  }, [cloudUid, reportCloudError, storageScope]);
+
+  const handleCreatePlaylist = useCallback(
+    (name: string, description: string) => {
+      if (!requireLogin('create playlists')) return;
+      const newPlaylist: UserPlaylist = {
+        id: `pl-${Date.now()}`,
+        name,
+        description,
+        coverImage: PLAYLIST_COVERS[userPlaylists.length % PLAYLIST_COVERS.length],
+        createdAt: Date.now(),
+        tracks: [],
+        sourceType: 'created',
+      };
+      setUserPlaylists((prev) => [newPlaylist, ...prev]);
+      if (cloudUid) {
+        void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+      }
+    },
+    [cloudUid, reportCloudError, requireLogin, userPlaylists.length]
+  );
+
+  const handleImportYouTubePlaylist = useCallback(
+    async (
+      urlOrId: string,
+      customName?: string
+    ): Promise<{ ok: boolean; message: string; playlistId?: string }> => {
+      if (!currentUser) {
+        setNotice('Sign in to import and create playlists.');
+        setAuthModalOpen(true);
+        return {
+          ok: false,
+          message: 'Sign in required to create or import playlists.',
+        };
+      }
+      const ytPlaylistId = parseYouTubePlaylistId(urlOrId);
+      if (!ytPlaylistId) {
+        return {
+          ok: false,
+          message: 'Enter a valid YouTube or YouTube Music playlist URL or ID.',
+        };
+      }
+      if (effectiveOffline) {
+        return {
+          ok: false,
+          message: 'Go online to import a YouTube playlist.',
+        };
+      }
+      try {
+        const details = await getPlaylistDetails(ytPlaylistId, settings.proxyServerUrl, true);
+        const dedupedTracks: Track[] = [];
+        const seenIds = new Set<string>();
+        for (const t of details.tracks || []) {
+          if (!t.id || seenIds.has(t.id)) continue;
+          seenIds.add(t.id);
+          dedupedTracks.push(t);
+        }
+        if (dedupedTracks.length === 0) {
+          return {
+            ok: false,
+            message: 'No playable tracks were found in that YouTube playlist.',
+          };
+        }
+
+        const resolvedName = customName?.trim() || details.title || 'YouTube Playlist';
+        const newPlaylist: UserPlaylist = {
+          id: `yt-${Date.now()}`,
+          name: resolvedName,
+          description: details.subtitle || 'Imported from YouTube',
+          coverImage:
+            details.thumbnail ||
+            dedupedTracks[0]?.thumbnail ||
+            PLAYLIST_COVERS[userPlaylists.length % PLAYLIST_COVERS.length],
+          createdAt: Date.now(),
+          tracks: dedupedTracks,
+          sourceType: 'youtube_import',
+          sourcePlaylistId: ytPlaylistId,
+        };
+        setUserPlaylists((prev) => [newPlaylist, ...prev]);
+        if (cloudUid) {
+          void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+        }
+        setNotice(`Imported "${newPlaylist.name}" (${dedupedTracks.length} tracks).`);
+        return {
+          ok: true,
+          message: `Imported "${newPlaylist.name}" (${dedupedTracks.length} tracks).`,
+          playlistId: newPlaylist.id,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          message:
+            err instanceof Error && err.message
+              ? err.message
+              : 'Unable to import playlist from YouTube right now.',
+        };
+      }
+    },
+    [cloudUid, currentUser, effectiveOffline, reportCloudError, settings.proxyServerUrl, userPlaylists.length]
+  );
+
+  const handleDeletePlaylist = useCallback(
+    (id: string) => {
+      if (!requireLogin('manage playlists')) return;
+      setUserPlaylists((prev) => prev.filter((p) => p.id !== id));
+      if (cloudUid) {
+        void deletePlaylistInCloud(cloudUid, id).catch(reportCloudError);
+      }
+    },
+    [cloudUid, reportCloudError, requireLogin]
+  );
+
+  const handleAddToPlaylist = useCallback(
+    (playlistId: string, track: Track) => {
+      if (!requireLogin('add tracks to playlists')) return;
+      const target = userPlaylists.find((pl) => pl.id === playlistId);
+      if (!target || target.tracks.some((t) => t.id === track.id)) return;
+      const newCount = target.tracks.length + 1;
+
+      setUserPlaylists((prev) =>
+        prev.map((pl) => {
+          if (pl.id !== playlistId) return pl;
+          if (pl.tracks.some((t) => t.id === track.id)) return pl;
+          return { ...pl, tracks: [...pl.tracks, track] };
+        })
+      );
+      if (cloudUid) {
+        void addTrackToPlaylistInCloud(cloudUid, playlistId, track, newCount).catch(
+          reportCloudError
+        );
+      }
+    },
+    [cloudUid, reportCloudError, requireLogin, userPlaylists]
+  );
+
+  const handleRemoveTrackFromPlaylist = useCallback(
+    (playlistId: string, trackId: string) => {
+      if (!requireLogin('edit playlists')) return;
+      const target = userPlaylists.find((pl) => pl.id === playlistId);
+      const nextCount = target
+        ? Math.max(0, target.tracks.filter((t) => t.id !== trackId).length)
+        : 0;
+
+      setUserPlaylists((prev) =>
+        prev.map((pl) =>
+          pl.id === playlistId
+            ? { ...pl, tracks: pl.tracks.filter((t) => t.id !== trackId) }
+            : pl
+        )
+      );
+      if (cloudUid) {
+        void removeTrackFromPlaylistInCloud(cloudUid, playlistId, trackId, nextCount).catch(
+          reportCloudError
+        );
+      }
+    },
+    [cloudUid, reportCloudError, requireLogin, userPlaylists]
+  );
+
+  const handleOpenRemotePlaylist = useCallback(async (summary: PlaylistSummary) => {
+    setActivePage('playlists');
+    setNavHistory((prev) => {
+      const sliced = prev.slice(0, navIndex + 1);
+      const updated = sliced[sliced.length - 1] === 'playlists' ? sliced : [...sliced, 'playlists' as PageId].slice(-20);
+      setNavIndex(updated.length - 1);
+      return updated;
+    });
+    setRemotePlaylist({ summary, tracks: [], loading: true });
+    try {
+      const data = await getPlaylistDetails(summary.id, settings.proxyServerUrl);
+      setRemotePlaylist({ summary, tracks: data.tracks || [], loading: false });
+    } catch {
+      setRemotePlaylist({ summary, tracks: [], loading: false });
+    }
+  }, [navIndex, settings.proxyServerUrl]);
+
+  const handleSaveRemotePlaylistLocally = useCallback(
+    (summary: PlaylistSummary, tracks: Track[]) => {
+      if (!requireLogin('save playlists')) return;
+      const newPlaylist: UserPlaylist = {
+        id: `pl-${Date.now()}`,
+        name: summary.title,
+        description: summary.subtitle,
+        coverImage: summary.thumbnail || PLAYLIST_COVERS[userPlaylists.length % PLAYLIST_COVERS.length],
+        createdAt: Date.now(),
+        tracks,
+        sourceType: 'youtube_import',
+        sourcePlaylistId: summary.id,
+      };
+      setUserPlaylists((prev) => [newPlaylist, ...prev]);
+      if (cloudUid) {
+        void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
+      }
+      setNotice(`Saved "${summary.title}" to playlists.`);
+    },
+    [cloudUid, reportCloudError, requireLogin, userPlaylists.length]
+  );
+
+  const handlePurgeCache = useCallback(async () => {
+    await purgeAllEncryptedCache();
+    try {
+      localStorage.removeItem(`luna_last_playback_pos_${storageScope}`);
+    } catch {
+      // ignore
+    }
+    if (cloudUid) {
+      setLikedEntries((prev) =>
+        prev.map((e) => ({
+          ...e,
+          cacheStatus: 'metadata_encrypted',
+          encryptedBytes: 0,
+          mimeType: undefined,
+        }))
+      );
+    } else {
+      setLikedEntries([]);
+      setRecentTracks([]);
+      setRecentSearches([]);
+    }
+    await refreshVaultStats();
+  }, [cloudUid, refreshVaultStats, storageScope]);
+
+  const handleRemoveDownloads = useCallback(async () => {
+    const cached = await listCachedAudioTracks();
+    for (const trackId of cached.keys()) {
+      await removeEncryptedAudio(trackId).catch(() => {});
+    }
+    setLikedEntries((prev) =>
+      prev.map((e) => ({
+        ...e,
+        cacheStatus: 'metadata_encrypted',
+        encryptedBytes: 0,
+        mimeType: undefined,
+      }))
+    );
+    await refreshVaultStats();
+  }, [refreshVaultStats]);
+
+  const executeSignOut = useCallback(
+    async (removeDownloads: boolean) => {
+      setSignOutPromptOpen(false);
+      if (removeDownloads) {
+        const cached = await listCachedAudioTracks();
+        for (const trackId of cached.keys()) {
+          await removeEncryptedAudio(trackId).catch(() => {});
+        }
+      }
+      await signOut(auth);
+      await refreshVaultStats();
+    },
+    [refreshVaultStats]
+  );
+
+  const handleSignOut = useCallback(async () => {
+    const behavior = settings.signOutDownloadBehavior ?? 'keep';
+    const hasDownloads =
+      (vaultStatsRef.current?.cached_tracks ?? 0) > 0 ||
+      likedEntries.some((e) => e.cacheStatus === 'audio_encrypted');
+    if (behavior === 'ask' && hasDownloads) {
+      setSignOutPromptOpen(true);
+      return;
+    }
+    await executeSignOut(behavior === 'remove');
+  }, [executeSignOut, likedEntries, settings.signOutDownloadBehavior]);
+
+  const handleUpdateDisplayName = useCallback(
+    async (newName: string) => {
+      if (!currentUser) return;
+      try {
+        const { updateProfile } = await import('./lib/firebase');
+        await updateProfile(currentUser, { displayName: newName });
+        setCurrentUser((prev) => (prev ? ({ ...prev, displayName: newName } as User) : null));
+        if (currentUser.emailVerified) {
+          await ensureUserProfile(currentUser, 'google', newName).catch(() => {});
+        }
+      } catch (err) {
+        console.warn('Failed updating display name:', err);
+      }
+    },
+    [currentUser]
+  );
+
+  const handleOpenArtist = useCallback(
+    async (artist: { id?: string; name: string }) => {
+      const cleanName = artist.name.replace(/\s*-\s*Topic$/i, '').trim();
+      if (!cleanName && !artist.id) return;
+
+      if (effectiveOffline) {
+        setNotice('Go online to view artist pages.');
+        return;
+      }
+
+      setSearchOpen(false);
+      setProfileOpen(false);
+      setNowPlayingOpen(false);
+      setRemotePlaylist(null);
+      setActivePage('artist');
+      mainScrollRef.current?.scrollTo({ top: 0 });
+      setNavHistory((prev) => {
+        const sliced = prev.slice(0, navIndex + 1);
+        const updated = sliced[sliced.length - 1] === 'artist' ? sliced : [...sliced, 'artist' as PageId].slice(-20);
+        setNavIndex(updated.length - 1);
+        return updated;
+      });
+
+      const seq = ++artistFetchSeqRef.current;
+      setArtistPageState({
+        id: artist.id,
+        name: cleanName || 'Artist',
+        details: null,
+        loading: true,
+        error: null,
+      });
+
+      try {
+        const details = await getArtistDetails(
+          { id: artist.id, name: cleanName, preset: settings.instancePreset },
+          settings.proxyServerUrl
+        );
+        if (artistFetchSeqRef.current !== seq) return;
+        setArtistPageState({
+          id: details.id,
+          name: details.name || cleanName,
+          details,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (artistFetchSeqRef.current !== seq) return;
+        setArtistPageState({
+          id: artist.id,
+          name: cleanName || 'Artist',
+          details: null,
+          loading: false,
+          error: err instanceof Error ? err.message : 'Unable to load artist details',
+        });
+      }
+    },
+    [effectiveOffline, navIndex, settings.instancePreset, settings.proxyServerUrl]
+  );
+
+  const navigateToPage = useCallback(
+    (nextPage: PageId) => {
+      setSearchOpen(false);
+      if (nextPage !== 'playlists') setRemotePlaylist(null);
+      setActivePage(nextPage);
+      setNavHistory((prev) => {
+        const sliced = prev.slice(0, navIndex + 1);
+        if (sliced[sliced.length - 1] === nextPage) return sliced;
+        const updated = [...sliced, nextPage].slice(-20);
+        setNavIndex(updated.length - 1);
+        return updated;
+      });
+    },
+    [navIndex]
+  );
+
+  const canGoBack = navIndex > 0;
+  const canGoForward = navIndex < navHistory.length - 1;
+
+  const handleNavBack = useCallback(() => {
+    if (!canGoBack) return;
+    const nextIdx = navIndex - 1;
+    const target = navHistory[nextIdx];
+    setNavIndex(nextIdx);
+    setActivePage(target);
+    if (target !== 'playlists') setRemotePlaylist(null);
+  }, [canGoBack, navHistory, navIndex]);
+
+  const handleNavForward = useCallback(() => {
+    if (!canGoForward) return;
+    const nextIdx = navIndex + 1;
+    const target = navHistory[nextIdx];
+    setNavIndex(nextIdx);
+    setActivePage(target);
+    if (target !== 'playlists') setRemotePlaylist(null);
+  }, [canGoForward, navHistory, navIndex]);
+
+  const handleCloseAuthModal = useCallback(() => {
+    setAuthModalOpen(false);
+  }, []);
+
+  const activeAlert = player.playbackError || notice;
+
+  return (
+    <div className="fixed inset-0 w-full h-full bg-black text-white flex p-2 gap-2 overflow-hidden">
+      {/* Hidden YouTube Audio Bridge */}
+      <div
+        aria-hidden="true"
+        className="fixed -left-[9999px] -top-[9999px] w-48 h-48 opacity-0 pointer-events-none -z-50 overflow-hidden"
+      >
+        <div ref={player.ytContainerRef} />
+      </div>
+
+      {/* Floating Search Overlay */}
+      <SearchOverlay
+        isOpen={searchOpen}
+        isOffline={effectiveOffline}
+        onClose={() => setSearchOpen(false)}
+        recentSearches={recentSearches}
+        onAddRecentSearch={handleAddRecentSearch}
+        onRemoveRecentSearch={handleRemoveRecentSearch}
+        onClearRecentSearches={handleClearRecentSearches}
+        onPlayTrack={handlePlayTrack}
+        likedMap={likedMap}
+        onToggleLike={handleToggleLike}
+        userPlaylists={userPlaylists}
+        onAddToPlaylist={handleAddToPlaylist}
+        onOpenRemotePlaylist={handleOpenRemotePlaylist}
+        onOpenArtist={(a) => void handleOpenArtist(a)}
+        monochromeArtwork={settings.monochromeArtwork}
+        proxyServerUrl={settings.proxyServerUrl}
+        isLoggedIn={Boolean(currentUser)}
+        onOpenAuth={() => setAuthModalOpen(true)}
+      />
+
+      {/* Account Login / Registration Modal */}
+      <AuthModal
+        isOpen={authModalOpen}
+        user={currentUser}
+        likedCount={likedEntries.length}
+        playlistsCount={userPlaylists.length}
+        searchHistoryCount={recentSearches.length}
+        streamHistoryCount={recentTracks.length}
+        onClose={handleCloseAuthModal}
+        onVerificationRefreshed={async (refreshedUser) => {
+          setCurrentUser(refreshedUser);
+          setEmailVerifiedFlag(Boolean(refreshedUser.emailVerified));
+        }}
+      />
+
+      {/* Listening Stats & User Profile Popup Modal matching reference screenshot */}
+      <ProfileModal
+        isOpen={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        user={currentUser}
+        streamStats={streamStats}
+        recentTracks={recentTracks}
+        userPlaylists={userPlaylists}
+        currentTrack={player.currentTrack}
+        isPlaying={player.isPlaying}
+        currentTime={player.currentTime}
+        duration={player.duration}
+        onPlayTrack={handlePlayTrack}
+        onTogglePlay={player.togglePlay}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        onSignOut={handleSignOut}
+        onUpdateDisplayName={handleUpdateDisplayName}
+        onNavigatePlaylists={() => {
+          setProfileOpen(false);
+          navigateToPage('playlists');
+        }}
+        monochromeArtwork={settings.monochromeArtwork}
+      />
+
+      {/* Left Pure-Black Navigation Column */}
+      <SidebarSlider
+        activePage={activePage}
+        searchOpen={searchOpen}
+        onSelectPage={navigateToPage}
+        onOpenSearch={() => setSearchOpen((prev) => !prev)}
+        user={currentUser}
+        onOpenAuth={() => setAuthModalOpen(true)}
+        profileOpen={profileOpen}
+        onToggleProfile={() => setProfileOpen((prev) => !prev)}
+      />
+
+      {/* Right Column: Slim Top Window Strip + Floating Ash-Gray Page Viewport + Floating Miniplayer */}
+      <div className="flex-1 flex flex-col gap-2 min-w-0 overflow-hidden">
+        {/* Top App Strip with Back/Forward & Window Controls (Minimize / Maximize / Close) */}
+        <header
+          data-tauri-drag-region
+          className="h-6 flex items-center justify-between px-1 shrink-0 select-none"
+        >
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={handleNavBack}
+              disabled={!canGoBack}
+              title="Back"
+              aria-label="Go back"
+              className="w-6 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white hover:bg-[#161616] disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={handleNavForward}
+              disabled={!canGoForward}
+              title="Forward"
+              aria-label="Go forward"
+              className="w-6 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white hover:bg-[#161616] disabled:opacity-30 disabled:hover:bg-transparent cursor-pointer transition-colors"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() =>
+                void minimizeAppWindow(() => {
+                  setQueueOpen(false);
+                  setSearchOpen(false);
+                })
+              }
+              title="Minimize"
+              aria-label="Minimize window"
+              className="w-7 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white hover:bg-[#1A1A1A] cursor-pointer transition-colors"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void toggleMaximizeAppWindow()}
+              title="Maximize"
+              aria-label="Maximize window"
+              className="w-7 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white hover:bg-[#1A1A1A] cursor-pointer transition-colors"
+            >
+              <Square className="w-2.5 h-2.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void closeAppWindow(() => {
+                  setSearchOpen(false);
+                  setQueueOpen(false);
+                  navigateToPage('home');
+                })
+              }
+              title="Close"
+              aria-label="Close window"
+              className="w-7 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white hover:bg-red-600/80 cursor-pointer transition-colors"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        </header>
+
+        <div className="flex-1 flex min-h-0 gap-2 overflow-hidden">
+          <div className="flex-1 flex flex-col min-w-0 bg-[#121212] rounded-xl overflow-hidden relative">
+            {activeAlert && (
+              <div className="px-6 py-2.5 bg-[#1A1A1A] border-b border-white/10 flex items-center justify-between gap-4 text-xs text-zinc-200 shrink-0">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-white shrink-0" />
+                  <span>{activeAlert}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    player.clearError();
+                    setNotice(null);
+                  }}
+                  aria-label="Dismiss alert"
+                  className="text-zinc-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            <main
+              ref={mainScrollRef}
+              tabIndex={-1}
+              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar outline-none"
+            >
+              {activePage === 'home' && (
+                <HomePage
+                  tracks={homeTracks}
+                  playlistRows={homePlaylistRows}
+                  playlists={homePlaylists}
+                  isLoggedIn={Boolean(currentUser)}
+                  forYouTracks={forYouTracks}
+                  loading={homeLoading}
+                  loadingMore={homeLoadingMore}
+                  hasMore={homeHasMore}
+                  error={homeError}
+                  isOffline={effectiveOffline}
+                  offlineModeEnabled={settings.offlineMode}
+                  onGoOnline={() => setSettings((prev) => ({ ...prev, offlineMode: false }))}
+                  onRefresh={() => void fetchHomeFeed()}
+                  onFetchMore={() => void fetchMoreHomeFeed()}
+                  currentTrackId={player.currentTrack?.id}
+                  isPlaying={player.isPlaying}
+                  onPlayTrack={handlePlayTrack}
+                  onTogglePlay={player.togglePlay}
+                  likedMap={likedMap}
+                  onToggleLike={handleToggleLike}
+                  userPlaylists={userPlaylists}
+                  onAddToPlaylist={handleAddToPlaylist}
+                  onOpenRemotePlaylist={handleOpenRemotePlaylist}
+                  onOpenAuth={() => setAuthModalOpen(true)}
+                  monochromeArtwork={settings.monochromeArtwork}
+                />
+              )}
+
+                {activePage === 'library' && (
+                  <LibraryPage
+                    likedEntries={likedEntries}
+                    userPlaylists={userPlaylists}
+                    recentTracks={recentTracks}
+                    vaultStats={vaultStats}
+                    currentTrackId={player.currentTrack?.id}
+                    isPlaying={player.isPlaying}
+                    onPlayTrack={handlePlayTrack}
+                    onTogglePlay={player.togglePlay}
+                    likedMap={likedMap}
+                    onToggleLike={handleToggleLike}
+                    onAddToPlaylist={handleAddToPlaylist}
+                    onAddToQueue={handleAddTracksToQueue}
+                    onNavigate={navigateToPage}
+                    onOpenSearch={() => setSearchOpen(true)}
+                    onSelectPlaylist={(id) => {
+                      setRemotePlaylist(null);
+                      setSelectedPlaylistId(id);
+                    }}
+                    isLoggedIn={Boolean(currentUser)}
+                    isOffline={effectiveOffline}
+                    showCachedInLibrary={settings.showCachedInLibrary ?? true}
+                    onOpenAuth={() => setAuthModalOpen(true)}
+                    monochromeArtwork={settings.monochromeArtwork}
+                    onRemoveFromRecent={handleRemoveFromRecent}
+                    onClearAllRecent={handleClearAllRecent}
+                  />
+                )}
+
+                {activePage === 'liked' && (
+                  <LikedPage
+                    likedEntries={likedEntries}
+                    likedMap={likedMap}
+                    isOffline={effectiveOffline}
+                    isLoggedIn={Boolean(currentUser)}
+                    onOpenAuth={() => setAuthModalOpen(true)}
+                    currentTrackId={player.currentTrack?.id}
+                    isPlaying={player.isPlaying}
+                    onPlayTrack={handlePlayTrack}
+                    onTogglePlay={player.togglePlay}
+                    onToggleLike={handleToggleLike}
+                    onSyncUncached={handleSyncUncached}
+                    onCacheTrack={(t) => void cacheTrackAudioToVault(t)}
+                    onAttachOfflineAudio={handleAttachOfflineAudio}
+                    onAddToQueue={handleAddTracksToQueue}
+                    userPlaylists={userPlaylists}
+                    onAddToPlaylist={handleAddToPlaylist}
+                    onGoSearch={() => setSearchOpen(true)}
+                    monochromeArtwork={settings.monochromeArtwork}
+                  />
+                )}
+
+                {activePage === 'playlists' && (
+                  <PlaylistsPage
+                    playlists={userPlaylists}
+                    selectedPlaylistId={selectedPlaylistId}
+                    onSelectPlaylist={setSelectedPlaylistId}
+                    remotePlaylist={remotePlaylist}
+                    onClearRemotePlaylist={() => setRemotePlaylist(null)}
+                    onCreatePlaylist={handleCreatePlaylist}
+                    onImportYouTubePlaylist={handleImportYouTubePlaylist}
+                    onDeletePlaylist={handleDeletePlaylist}
+                    onRemoveTrackFromPlaylist={handleRemoveTrackFromPlaylist}
+                    onSaveRemotePlaylistLocally={handleSaveRemotePlaylistLocally}
+                    onAddToQueue={handleAddTracksToQueue}
+                    currentTrackId={player.currentTrack?.id}
+                    isPlaying={player.isPlaying}
+                    onPlayTrack={handlePlayTrack}
+                    onTogglePlay={player.togglePlay}
+                    likedMap={likedMap}
+                    onToggleLike={handleToggleLike}
+                    onAddToPlaylist={handleAddToPlaylist}
+                    monochromeArtwork={settings.monochromeArtwork}
+                    isLoggedIn={Boolean(currentUser)}
+                    isCloudSynced={Boolean(cloudUid)}
+                    onOpenAuth={() => setAuthModalOpen(true)}
+                  />
+                )}
+
+                {activePage === 'artist' && artistPageState && (
+                  <ArtistPage
+                    artistName={artistPageState.name}
+                    details={artistPageState.details}
+                    loading={artistPageState.loading}
+                    error={artistPageState.error}
+                    onRetry={() =>
+                      void handleOpenArtist({
+                        id: artistPageState.id,
+                        name: artistPageState.name,
+                      })
+                    }
+                    onBack={() => (canGoBack ? handleNavBack() : navigateToPage('home'))}
+                    currentTrackId={player.currentTrack?.id}
+                    isPlaying={player.isPlaying}
+                    onPlayTrack={handlePlayTrack}
+                    onTogglePlay={player.togglePlay}
+                    likedMap={likedMap}
+                    onToggleLike={handleToggleLike}
+                    userPlaylists={userPlaylists}
+                    onAddToPlaylist={handleAddToPlaylist}
+                    onOpenRemotePlaylist={handleOpenRemotePlaylist}
+                    onOpenArtist={(a) => void handleOpenArtist(a)}
+                    isLoggedIn={Boolean(currentUser)}
+                    onOpenAuth={() => setAuthModalOpen(true)}
+                    monochromeArtwork={settings.monochromeArtwork}
+                  />
+                )}
+
+                {activePage === 'settings' && (
+                  <SettingsPage
+                    settings={settings}
+                    onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+                    vaultStats={vaultStats}
+                    apiStatus={apiStatus}
+                    onRefreshStats={() => void refreshVaultStats()}
+                    onVerifyVault={verifyVaultRoundtrip}
+                    onPurgeCache={handlePurgeCache}
+                    onRemoveDownloads={handleRemoveDownloads}
+                    user={currentUser}
+                    isCloudSynced={Boolean(cloudUid)}
+                    likedCount={likedEntries.length}
+                    downloadedCount={
+                      likedEntries.filter((e) => e.cacheStatus === 'audio_encrypted').length
+                    }
+                    playlistsCount={userPlaylists.length}
+                    onOpenAuth={() => setAuthModalOpen(true)}
+                    onSignOut={handleSignOut}
+                  />
+                )}
+            </main>
+          </div>
+
+          {/* Optional Right Queue Panel */}
+          {queueOpen && (
+            <aside className="w-[290px] bg-[#121212] rounded-xl p-4 flex flex-col gap-3 shrink-0 overflow-hidden">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-white">Queue</h2>
+                <button
+                  type="button"
+                  onClick={() => setQueueOpen(false)}
+                  aria-label="Close queue"
+                  className="text-[#9E9E9E] hover:text-white cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar flex flex-col gap-1">
+                {player.queue.length === 0 ? (
+                  <p className="text-xs text-[#9E9E9E] py-6 text-center">Queue is empty</p>
+                ) : (
+                  player.queue.map((t) => {
+                    const isCurrent = t.id === player.currentTrack?.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => handlePlayTrack(t, player.queue)}
+                        className={`flex items-center gap-2.5 p-2 rounded-lg text-left cursor-pointer ${
+                          isCurrent ? 'bg-[#222222]' : 'hover:bg-[#1C1C1C]'
+                        }`}
+                      >
+                        <ArtworkImage
+                          src={t.thumbnail}
+                          trackId={t.id}
+                          alt={t.title}
+                          className="w-9 h-9 rounded"
+                          monochrome={settings.monochromeArtwork}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-medium text-white truncate">{t.title}</p>
+                          <p className="text-[11px] text-[#9E9E9E] truncate">{t.artist}</p>
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+                {queueSuggestLoading && (
+                  <p className="text-[11px] text-[#9E9E9E] px-2 py-2">
+                    Loading suggested Up Next tracks…
+                  </p>
+                )}
+              </div>
+            </aside>
+          )}
+        </div>
+
+        {/* Floating Ash-Gray Miniplayer */}
+        <PlayerBar
+          currentTrack={player.currentTrack}
+          isPlaying={player.isPlaying}
+          isBuffering={player.isBuffering}
+          currentTime={player.currentTime}
+          duration={player.duration}
+          volume={player.volume}
+          playbackRate={player.playbackRate}
+          eqPreset={player.eqPreset}
+          eqGains={player.eqGains}
+          playbackOrigin={player.playbackOrigin}
+          shuffle={player.shuffle}
+          repeat={player.repeat}
+          isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
+          monochromeArtwork={settings.monochromeArtwork}
+          queueOpen={queueOpen}
+          nowPlayingOpen={nowPlayingOpen}
+          onTogglePlay={player.togglePlay}
+          onPrev={player.prevTrack}
+          onNext={player.nextTrack}
+          onSeek={player.seek}
+          onVolume={player.setVolume}
+          onSetPlaybackRate={player.setPlaybackRate}
+          onApplyEqPreset={player.applyEqPreset}
+          onSetEqBand={player.setEqBand}
+          onToggleShuffle={() => player.setShuffle((s) => !s)}
+          onCycleRepeat={() =>
+            player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
+          }
+          onToggleLike={handleToggleLike}
+          onOpenSettings={() => {
+            setNowPlayingOpen(false);
+            navigateToPage('settings');
+          }}
+          onToggleQueue={() => setQueueOpen((q) => !q)}
+          onToggleNowPlaying={() => setNowPlayingOpen((n) => !n)}
+          onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
+        />
+      </div>
+
+      {/* Fullscreen Fullplayer with LRCLIB Synced Lyrics */}
+      <FullPlayer
+        isOpen={nowPlayingOpen}
+        currentTrack={player.currentTrack}
+        isPlaying={player.isPlaying}
+        isBuffering={player.isBuffering}
+        isOffline={effectiveOffline}
+        currentTime={player.currentTime}
+        duration={player.duration}
+        volume={player.volume}
+        playbackOrigin={player.playbackOrigin}
+        shuffle={player.shuffle}
+        repeat={player.repeat}
+        isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
+        monochromeArtwork={settings.monochromeArtwork}
+        onClose={() => setNowPlayingOpen(false)}
+        onTogglePlay={player.togglePlay}
+        onPrev={player.prevTrack}
+        onNext={player.nextTrack}
+        onSeek={player.seek}
+        onVolume={player.setVolume}
+        onToggleShuffle={() => player.setShuffle((s) => !s)}
+        onCycleRepeat={() =>
+          player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
+        }
+        onToggleLike={handleToggleLike}
+        onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
+      />
+
+      {signOutPromptOpen && (
+        <div
+          className="fixed inset-0 z-[75] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sign out downloads confirmation"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/10 p-6 shadow-2xl flex flex-col gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-white">Downloads when you sign out</h2>
+              <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
+                You have downloaded tracks stored locally on this device. Would you like to keep
+                them playable offline or remove them before signing out?
+              </p>
+            </div>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => void executeSignOut(false)}
+                className="h-9 px-4 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
+              >
+                Keep downloads &amp; sign out
+              </button>
+              <button
+                type="button"
+                onClick={() => void executeSignOut(true)}
+                className="h-9 px-4 rounded-xl bg-[#242424] hover:bg-[#2E2E2E] text-xs font-medium text-white transition-colors cursor-pointer"
+              >
+                Remove downloads &amp; sign out
+              </button>
+              <button
+                type="button"
+                onClick={() => setSignOutPromptOpen(false)}
+                className="h-9 px-4 rounded-xl text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

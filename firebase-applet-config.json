@@ -1,0 +1,12 @@
+{
+  "projectId": "dev-lunamusic",
+  "appId": "1:235716334882:web:b02be02472bbbd19ae017b",
+  "apiKey": "AIzaSyDvAsWidCMGeEvFWi_IpgUH7khcNEe6mtE",
+  "authDomain": "dev-lunamusic.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "dev-lunamusic.firebasestorage.app",
+  "messagingSenderId": "235716334882",
+  "measurementId": "",
+  "oAuthClientId": "",
+  "recaptchaSiteKey": ""
+}

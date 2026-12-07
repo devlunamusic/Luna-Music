@@ -1,0 +1,1145 @@
+import {
+  Check,
+  CheckCircle2,
+  Copy,
+  Database,
+  Folder,
+  HardDrive,
+  Heart,
+  Info,
+  Mail,
+  Palette,
+  Play,
+  Search,
+  ShieldCheck,
+  Trash2,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
+import type { ApiStatus, AppSettings, VaultStats } from '../../types/music';
+import { formatBytes } from '../../utils/format';
+
+type SettingsSectionId = 'account' | 'playback' | 'appearance' | 'storage' | 'about';
+
+interface SettingsPageProps {
+  settings: AppSettings;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  vaultStats: VaultStats | null;
+  apiStatus: ApiStatus | null;
+  onRefreshStats: () => void;
+  onVerifyVault: () => Promise<{ ok: boolean; latencyMs: number }>;
+  onPurgeCache: () => Promise<void>;
+  onRemoveDownloads?: () => Promise<void>;
+  user: User | null;
+  isCloudSynced: boolean;
+  likedCount: number;
+  downloadedCount: number;
+  playlistsCount: number;
+  onOpenAuth: () => void;
+  onSignOut: () => Promise<void>;
+}
+
+interface NavGroup {
+  label: string;
+  items: Array<{
+    id: SettingsSectionId;
+    label: string;
+    keywords: string;
+    icon: React.ComponentType<{ className?: string }>;
+  }>;
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: 'Account',
+    items: [
+      {
+        id: 'account',
+        label: 'Account',
+        keywords: 'account profile email password google login sign out sync',
+        icon: UserIcon,
+      },
+    ],
+  },
+  {
+    label: 'Player',
+    items: [
+      {
+        id: 'playback',
+        label: 'Playback',
+        keywords: 'playback streaming audio quality bitrate download quality skip silence auto mix fade out normalization sound level transitions',
+        icon: Play,
+      },
+    ],
+  },
+  {
+    label: 'Interface',
+    items: [
+      {
+        id: 'appearance',
+        label: 'Appearance',
+        keywords: 'appearance grayscale monochrome artwork cover theme visual',
+        icon: Palette,
+      },
+    ],
+  },
+  {
+    label: 'Application',
+    items: [
+      {
+        id: 'storage',
+        label: 'Cache & Storage',
+        keywords: 'cache storage vault aes encrypt download liked songs folder path verify purge',
+        icon: Database,
+      },
+      {
+        id: 'about',
+        label: 'About',
+        keywords: 'about luna music runtime cipher engine version',
+        icon: Info,
+      },
+    ],
+  },
+];
+
+const SECTION_META: Record<SettingsSectionId, { title: string }> = {
+  account: { title: 'Account' },
+  playback: { title: 'Playback' },
+  appearance: { title: 'Appearance' },
+  storage: { title: 'Cache & Storage' },
+  about: { title: 'About' },
+};
+
+function ToggleSwitch({
+  checked,
+  label,
+  onToggle,
+}: {
+  checked: boolean;
+  label: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={onToggle}
+      className={`w-11 h-6 rounded-full p-0.5 transition-colors duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+        checked ? 'bg-[#E4F0CC]' : 'bg-[#2C2C2C]'
+      }`}
+    >
+      <span
+        className={`block w-5 h-5 rounded-full transition-transform duration-150 ${
+          checked ? 'translate-x-5 bg-black' : 'translate-x-0 bg-zinc-400'
+        }`}
+      />
+    </button>
+  );
+}
+
+export function SettingsPage({
+  settings,
+  onUpdateSettings,
+  vaultStats,
+  apiStatus,
+  onRefreshStats,
+  onVerifyVault,
+  onPurgeCache,
+  onRemoveDownloads,
+  user,
+  isCloudSynced,
+  likedCount: _likedCount,
+  downloadedCount,
+  playlistsCount: _playlistsCount,
+  onOpenAuth,
+  onSignOut,
+}: SettingsPageProps) {
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>('account');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [verifyResult, setVerifyResult] = useState<string | null>(null);
+  const [confirmPurge, setConfirmPurge] = useState(false);
+  const [purging, setPurging] = useState(false);
+  const [confirmRemoveDownloads, setConfirmRemoveDownloads] = useState(false);
+  const [removingDownloads, setRemovingDownloads] = useState(false);
+  const [accountNotice, setAccountNotice] = useState<string | null>(null);
+  const [accountBusy, setAccountBusy] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
+  const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredNavGroups = useMemo(() => {
+    if (!normalizedQuery) return NAV_GROUPS;
+    return NAV_GROUPS.map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) =>
+          item.label.toLowerCase().includes(normalizedQuery) ||
+          item.keywords.includes(normalizedQuery) ||
+          group.label.toLowerCase().includes(normalizedQuery)
+      ),
+    })).filter((group) => group.items.length > 0);
+  }, [normalizedQuery]);
+
+  const effectiveSection: SettingsSectionId = useMemo(() => {
+    if (!normalizedQuery) return activeSection;
+    const flat = filteredNavGroups.flatMap((g) => g.items);
+    if (flat.some((item) => item.id === activeSection)) return activeSection;
+    return flat[0]?.id ?? activeSection;
+  }, [activeSection, filteredNavGroups, normalizedQuery]);
+
+  const handleVerify = async () => {
+    const res = await onVerifyVault();
+    setVerifyResult(
+      res.ok
+        ? `AES-256-GCM encryption & auth tag verified (${res.latencyMs} ms)`
+        : 'Vault integrity verification failed'
+    );
+    onRefreshStats();
+  };
+
+  const handlePurge = async () => {
+    setPurging(true);
+    try {
+      await onPurgeCache();
+      setConfirmPurge(false);
+      setVerifyResult('Encrypted local vault purged.');
+    } finally {
+      setPurging(false);
+    }
+  };
+
+  const handleRemoveDownloads = async () => {
+    setRemovingDownloads(true);
+    try {
+      if (onRemoveDownloads) {
+        await onRemoveDownloads();
+      } else {
+        await onPurgeCache();
+      }
+      setConfirmRemoveDownloads(false);
+      setVerifyResult('All downloaded songs removed from this device.');
+      onRefreshStats();
+    } finally {
+      setRemovingDownloads(false);
+    }
+  };
+
+  const handlePasswordReset = async () => {
+    if (!user?.email || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await sendPasswordResetEmail(auth, user.email);
+      setAccountNotice(`Password reset link sent to ${user.email}.`);
+    } catch (err) {
+      setAccountNotice(err instanceof Error ? err.message : 'Unable to send password reset email.');
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleSignOutClick = async () => {
+    if (accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await onSignOut();
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const isGoogleUser = Boolean(user?.providerData?.some((p) => p.providerId === 'google.com'));
+  const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
+  const avatarInitial = displayName.charAt(0).toUpperCase();
+
+  const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
+  const audioBytes = vaultStats?.audio_bytes ?? 0;
+  const cacheBytes =
+    vaultStats?.cache_bytes ?? Math.max(0, totalBytes - audioBytes);
+  const totalBytesFormatted = formatBytes(totalBytes);
+  const [totalNumberPart, totalUnitPart = ''] = totalBytesFormatted.split(' ');
+  const cachedTracksCount = vaultStats?.cached_tracks ?? 0;
+  const cachedArtworkCount = vaultStats?.cached_artwork ?? 0;
+  const cachedLyricsCount = vaultStats?.cached_lyrics ?? 0;
+  const audioSharePercent =
+    totalBytes > 0 ? Math.round((audioBytes / totalBytes) * 100) : 0;
+  const metaSharePercent =
+    totalBytes > 0 ? Math.max(0, 100 - audioSharePercent) : 0;
+
+  const handleCopyVaultPath = async () => {
+    const path = vaultStats?.vault_path;
+    if (!path || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopiedPath(true);
+      setTimeout(() => setCopiedPath(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const meta = SECTION_META[effectiveSection];
+
+  useEffect(() => {
+    if (effectiveSection !== 'storage' || typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+      return;
+    }
+    let active = true;
+    navigator.storage
+      .estimate()
+      .then((est) => {
+        if (!active) return;
+        if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota > est.usage) {
+          setFreeStorageBytes(est.quota - est.usage);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [effectiveSection, totalBytes]);
+
+  const downloadLimitGb =
+    settings.downloadLimitGb === undefined ? 2 : settings.downloadLimitGb;
+  const showCachedInLibrary = settings.showCachedInLibrary ?? true;
+
+  const downloadLimitHint =
+    downloadLimitGb === 2
+      ? 'About 610 songs. Downloading pauses when full.'
+      : downloadLimitGb === 5
+        ? 'About 1,500 songs. Downloading pauses when full.'
+        : downloadLimitGb === 20
+          ? 'About 6,100 songs. Downloading pauses when full.'
+          : 'No storage limit for offline downloads.';
+
+  return (
+    <div className="h-full flex flex-col md:flex-row overflow-hidden bg-[#121212]">
+      {/* Left Settings Sidebar */}
+      <aside className="w-full md:w-[232px] lg:w-[248px] bg-[#0D0D0D] border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col shrink-0">
+        <div className="p-3 pb-2">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search settings..."
+              aria-label="Search settings"
+              className="w-full h-9 pl-8 pr-8 rounded-lg bg-[#1A1A1A] border border-white/[0.06] text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25 transition-colors"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear settings search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <nav
+          aria-label="Settings categories"
+          className="flex-1 overflow-x-auto md:overflow-x-hidden md:overflow-y-auto no-scrollbar px-3 py-2 flex md:flex-col gap-3 md:gap-4"
+        >
+          {filteredNavGroups.length === 0 ? (
+            <p className="px-2.5 py-2 text-xs text-zinc-500">
+              No settings match &ldquo;{searchQuery}&rdquo;.
+            </p>
+          ) : (
+            filteredNavGroups.map((group) => (
+              <div key={group.label} className="flex md:flex-col gap-1 shrink-0">
+                <span className="hidden md:block px-2.5 pb-1 text-[11px] font-medium text-zinc-500">
+                  {group.label}
+                </span>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = effectiveSection === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveSection(item.id)}
+                      className={`h-9 px-2.5 rounded-lg flex items-center gap-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-[#202020] text-white'
+                          : 'text-zinc-400 hover:text-white hover:bg-[#161616]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
+          )}
+        </nav>
+      </aside>
+
+      {/* Right Scrollable Settings Panel */}
+      <div className="flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar px-6 py-5 lg:px-7 lg:py-6">
+        <div className="w-full flex flex-col gap-6">
+          <div className="flex items-center justify-between gap-4">
+            <h1
+              className="text-2xl font-semibold text-white tracking-tight"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              {meta.title}
+            </h1>
+          </div>
+
+          {/* ACCOUNT SECTION */}
+          {effectiveSection === 'account' && (
+            <div className="flex flex-col gap-6">
+              {user ? (
+                <>
+                  {/* Profile Header */}
+                  <div className="flex items-center gap-4">
+                    {user.photoURL ? (
+                      <img
+                        src={user.photoURL}
+                        alt={displayName}
+                        referrerPolicy="no-referrer"
+                        className="w-14 h-14 rounded-xl object-cover border border-white/10 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-14 h-14 rounded-xl bg-[#202020] border border-white/10 flex items-center justify-center text-xl font-semibold text-white shrink-0">
+                        {avatarInitial}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <h2
+                        className="text-lg font-semibold text-white truncate"
+                        style={{ fontFamily: 'var(--font-display)' }}
+                      >
+                        {displayName}
+                      </h2>
+                      <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                        {user.email}
+                        {' · '}
+                        {isGoogleUser ? 'Google account' : 'Email account'}
+                        {' · '}
+                        {isCloudSynced ? 'Cloud sync active' : 'Verification pending'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {accountNotice && (
+                    <div className="px-4 py-2.5 rounded-xl bg-[#1A1A1A] border border-white/10 text-xs text-zinc-200 flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
+                      <span>{accountNotice}</span>
+                    </div>
+                  )}
+
+                  {/* Sign-in Details */}
+                  <section className="flex flex-col gap-2">
+                    <h3 className="text-xs font-medium text-zinc-300 px-1">Sign-in</h3>
+                    <div className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                            <Mail className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white">Email</p>
+                            <p className="text-xs text-zinc-400 truncate mt-0.5">
+                              {user.email || 'No email address'}
+                              {' · '}
+                              {user.emailVerified ? 'Verified' : 'Not verified'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onOpenAuth}
+                          className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                        >
+                          {user.emailVerified ? 'Manage' : 'Verify'}
+                        </button>
+                      </div>
+
+                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                            <ShieldCheck className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white">Password</p>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              {isGoogleUser
+                                ? 'Managed through your Google account'
+                                : 'Send a password reset link to your email'}
+                            </p>
+                          </div>
+                        </div>
+                        {!isGoogleUser && (
+                          <button
+                            type="button"
+                            disabled={accountBusy}
+                            onClick={() => void handlePasswordReset()}
+                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                            <Database className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white">Personal Cloud Sync</p>
+                          </div>
+                        </div>
+                        <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
+                          {isCloudSynced ? 'Active' : 'Verify email'}
+                        </span>
+                      </div>
+                    </div>
+                  </section>
+
+
+
+                  <div className="pt-2 flex justify-center">
+                    <button
+                      type="button"
+                      disabled={accountBusy}
+                      onClick={() => void handleSignOutClick()}
+                      className="h-9 px-5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Sign out
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-xl bg-[#181818] border border-white/[0.06] p-8 flex flex-col items-center text-center gap-4">
+                  <div className="w-12 h-12 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300">
+                    <UserIcon className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <p className="text-base font-medium text-white">Sign in to Luna Music</p>
+                    <p className="text-xs text-zinc-400 mt-1 max-w-md">
+                      Sign in to like songs, create or import playlists, and sync your library across sessions.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenAuth}
+                    className="h-9 px-5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
+                  >
+                    Sign in
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* PLAYBACK SECTION */}
+          {effectiveSection === 'playback' && (
+            <section className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+              {/* Preferred Audio Quality */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Preferred Audio Quality</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Bitrate target for online streaming
+                  </p>
+                </div>
+                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                  {(['best', 'balanced', 'saver'] as const).map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => onUpdateSettings({ audioQuality: q })}
+                      className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
+                        settings.audioQuality === q
+                          ? 'bg-[#2A2A2A] text-white font-medium'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Preferred Download Quality */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Prefered Download Quality</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Bitrate target when saving and downloading songs for offline playback
+                  </p>
+                </div>
+                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                  {(['best', 'balanced', 'saver'] as const).map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      onClick={() => onUpdateSettings({ downloadQuality: q })}
+                      className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
+                        (settings.downloadQuality || settings.audioQuality) === q
+                          ? 'bg-[#2A2A2A] text-white font-medium'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Skip Silence */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Skip Silence</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Skip silence before the song starts
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={settings.skipSilence ?? true}
+                  label="Toggle Skip Silence"
+                  onToggle={() =>
+                    onUpdateSettings({ skipSilence: !(settings.skipSilence ?? true) })
+                  }
+                />
+              </div>
+
+              {/* Auto Mix */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Auto Mix</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Will change into next song in smooth random transitions
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={settings.autoMix ?? false}
+                  label="Toggle Auto Mix"
+                  onToggle={() =>
+                    onUpdateSettings({ autoMix: !(settings.autoMix ?? false) })
+                  }
+                />
+              </div>
+
+              {/* Fade Out */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Fade Out</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Will give a fade out transition for the song when it clicks to stop
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={settings.fadeOutOnStop ?? true}
+                  label="Toggle Fade Out"
+                  onToggle={() =>
+                    onUpdateSettings({ fadeOutOnStop: !(settings.fadeOutOnStop ?? true) })
+                  }
+                />
+              </div>
+
+              {/* Audio Normalization */}
+              <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium text-white">Audio Normalization</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Will normalize sound level for all songs
+                  </p>
+                </div>
+                <ToggleSwitch
+                  checked={settings.audioNormalization ?? true}
+                  label="Toggle Audio Normalization"
+                  onToggle={() =>
+                    onUpdateSettings({
+                      audioNormalization: !(settings.audioNormalization ?? true),
+                    })
+                  }
+                />
+              </div>
+            </section>
+          )}
+
+          {/* APPEARANCE SECTION */}
+          {effectiveSection === 'appearance' && (
+            <div className="flex flex-col gap-6">
+              {/* Theme Sub-Settings */}
+              <section className="flex flex-col gap-2.5">
+                <h3 className="text-sm font-semibold text-white px-1">Theme</h3>
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Color Theme</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Choose visual color palette for the app
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                      {(['dark', 'midnight', 'solar', 'synth'] as const).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => onUpdateSettings({ theme: t })}
+                          className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
+                            (settings.theme || 'dark') === t
+                              ? 'bg-[#2A2A2A] text-white font-medium'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {/* Liquid Glass Style Sub-Settings */}
+              <section className="flex flex-col gap-2.5">
+                <h3 className="text-sm font-semibold text-white px-1">Liquid Glass Style</h3>
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Translucent Glass Effect</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Enable frosted glass blur styling for panels and overlays
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.liquidGlassStyle ?? true}
+                      label="Toggle Liquid Glass Style"
+                      onToggle={() =>
+                        onUpdateSettings({ liquidGlassStyle: !(settings.liquidGlassStyle ?? true) })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Miniplayer Sub-Settings */}
+              <section className="flex flex-col gap-2.5">
+                <h3 className="text-sm font-semibold text-white px-1">Miniplayer</h3>
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Floating Miniplayer</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Keep floating playback bar accessible across pages
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.miniplayer ?? true}
+                      label="Toggle Miniplayer"
+                      onToggle={() =>
+                        onUpdateSettings({ miniplayer: !(settings.miniplayer ?? true) })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Fullplayer Sub-Settings */}
+              <section className="flex flex-col gap-2.5">
+                <h3 className="text-sm font-semibold text-white px-1">Fullplayer</h3>
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Immersive Fullplayer View</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Enable full-screen immersive artwork view mode
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.fullplayer ?? true}
+                      label="Toggle Fullplayer"
+                      onToggle={() =>
+                        onUpdateSettings({ fullplayer: !(settings.fullplayer ?? true) })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* CACHE & STORAGE SECTION */}
+          {effectiveSection === 'storage' && (
+            <div className="flex flex-col gap-6">
+              {/* Storage Breakdown Readout */}
+              <div className="flex flex-col gap-3">
+                <div className="flex items-baseline justify-between gap-4">
+                  <div className="flex items-baseline gap-1.5 font-mono tabular-nums">
+                    <span className="text-3xl font-bold text-white tracking-tight">
+                      {totalNumberPart}
+                    </span>
+                    <span className="text-sm font-medium text-zinc-400">{totalUnitPart}</span>
+                  </div>
+                  <span className="text-xs text-zinc-400 font-mono tabular-nums">
+                    {freeStorageBytes !== null
+                      ? `${formatBytes(freeStorageBytes)} free`
+                      : `${cachedTracksCount} ${cachedTracksCount === 1 ? 'song' : 'songs'} cached`}
+                  </span>
+                </div>
+
+                <div className="h-2 w-full rounded-full bg-[#242424] overflow-hidden flex">
+                  {audioSharePercent > 0 && (
+                    <div
+                      className="h-full bg-white transition-all duration-300"
+                      style={{ width: `${audioSharePercent}%` }}
+                    />
+                  )}
+                  {metaSharePercent > 0 && (
+                    <div
+                      className="h-full bg-[#525252] transition-all duration-300"
+                      style={{ width: `${metaSharePercent}%` }}
+                    />
+                  )}
+                </div>
+
+                <div className="flex items-center gap-5 text-xs text-zinc-400 font-mono tabular-nums flex-wrap">
+                  <span className="inline-flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-white shrink-0" />
+                    <span>Your music {formatBytes(audioBytes)}</span>
+                  </span>
+                  <span className="inline-flex items-center gap-2">
+                    <span className="w-2 h-2 rounded-full bg-[#525252] shrink-0" />
+                    <span>Cache {formatBytes(cacheBytes)}</span>
+                  </span>
+                </div>
+              </div>
+
+              {/* Downloads Group */}
+              <section className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <h3 className="text-sm font-semibold text-white">Downloads</h3>
+                  <button
+                    type="button"
+                    onClick={() => setVaultPanelOpen((v) => !v)}
+                    title="Inspect local encrypted vault folder"
+                    aria-label="Inspect local encrypted vault folder"
+                    className={`p-1 rounded-md transition-colors cursor-pointer ${
+                      vaultPanelOpen ? 'text-white bg-white/10' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <Folder className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                        <Heart className="w-4 h-4 fill-current" />
+                      </div>
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-white">Liked songs</p>
+                        <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
+                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} · new likes download too
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="px-3.5 py-1.5 rounded-full bg-[#262626] text-xs font-medium font-mono tabular-nums text-zinc-200 whitespace-nowrap">
+                        {formatBytes(audioBytes)}
+                      </span>
+                      <ToggleSwitch
+                        checked={settings.autoCacheLiked}
+                        label="Toggle auto-encrypt liked songs"
+                        onToggle={() => onUpdateSettings({ autoCacheLiked: !settings.autoCacheLiked })}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Space for downloads</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">{downloadLimitHint}</p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-xl bg-[#222222] shrink-0">
+                      {(
+                        [
+                          { label: '2 GB', value: 2 },
+                          { label: '5 GB', value: 5 },
+                          { label: '20 GB', value: 20 },
+                          { label: 'No limit', value: null },
+                        ] as const
+                      ).map((opt) => {
+                        const active = downloadLimitGb === opt.value;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => onUpdateSettings({ downloadLimitGb: opt.value })}
+                            className={`px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#383838] text-white font-medium'
+                                : 'text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Remove downloads</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Delete all downloaded songs from this device to free up storage space.
+                      </p>
+                    </div>
+                    {!confirmRemoveDownloads ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveDownloads(true)}
+                        className="h-8 px-3.5 rounded-lg border border-white/10 hover:border-white/20 hover:bg-white/5 text-xs font-medium text-zinc-300 hover:text-white flex items-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove downloads</span>
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs text-zinc-400">Remove all downloads?</span>
+                        <button
+                          type="button"
+                          disabled={removingDownloads}
+                          onClick={() => void handleRemoveDownloads()}
+                          className="h-8 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold cursor-pointer transition-colors disabled:opacity-50"
+                        >
+                          {removingDownloads ? 'Removing...' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveDownloads(false)}
+                          className="h-8 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </section>
+
+              {/* Cache Group */}
+              <section className="flex flex-col gap-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <h3 className="text-sm font-semibold text-white">Cache</h3>
+                  <button
+                    type="button"
+                    onClick={() => setVaultPanelOpen((v) => !v)}
+                    title="Inspect local cache path & integrity"
+                    aria-label="Inspect local cache path and integrity"
+                    className={`p-1 rounded-md transition-colors cursor-pointer ${
+                      vaultPanelOpen ? 'text-white bg-white/10' : 'text-zinc-400 hover:text-white'
+                    }`}
+                  >
+                    <Folder className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Songs, lyrics and artwork</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Saved while you listen. Luna gets them again when needed.
+                      </p>
+                    </div>
+                    <span className="px-3.5 py-1.5 rounded-full bg-[#262626] text-xs font-medium font-mono tabular-nums text-zinc-200 whitespace-nowrap shrink-0">
+                      {formatBytes(cacheBytes)}
+                    </span>
+                  </div>
+
+                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Show cached songs in library</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        When off, they appear only in offline mode.
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={showCachedInLibrary}
+                      label="Toggle show cached songs in library"
+                      onToggle={() =>
+                        onUpdateSettings({ showCachedInLibrary: !showCachedInLibrary })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Expandable Encrypted Vault Details & Maintenance */}
+              {vaultPanelOpen && (
+                <section className="flex flex-col gap-2.5">
+                  <h3 className="text-sm font-semibold text-white px-1">Encrypted Vault</h3>
+                  <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                    <div className="px-5 py-4 flex items-center justify-between gap-4">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-white">PC Cache Folder Path</p>
+                        <p className="text-xs text-zinc-400 font-mono break-all mt-0.5">
+                          {vaultStats?.vault_path || 'Local cache folder'}
+                        </p>
+                      </div>
+                      {vaultStats?.vault_path && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyVaultPath()}
+                          className="h-8 px-3 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                        >
+                          {copiedPath ? (
+                            <>
+                              <Check className="w-3.5 h-3.5" />
+                              <span>Copied</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>Copy</span>
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="px-5 py-4 flex items-center justify-between gap-4">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-white">Encryption &amp; Key Storage</p>
+                        <p className="text-xs text-zinc-400 mt-0.5 truncate">
+                          {vaultStats?.key_storage || 'Hardware / Non-extractable Key'}
+                          {' · '}
+                          {cachedArtworkCount} artwork · {cachedLyricsCount} lyrics
+                        </p>
+                      </div>
+                      <span className="px-3 py-1 rounded-full bg-[#262626] text-xs font-mono text-zinc-200 whitespace-nowrap shrink-0">
+                        AES-256-GCM
+                      </span>
+                    </div>
+
+                    <div className="px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => void handleVerify()}
+                        className="h-9 px-4 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white flex items-center gap-2 transition-colors cursor-pointer"
+                      >
+                        <HardDrive className="w-3.5 h-3.5" />
+                        <span>Verify Vault Integrity</span>
+                      </button>
+
+                      {!confirmPurge ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmPurge(true)}
+                          className="h-9 px-4 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white hover:bg-white/5 flex items-center gap-2 transition-colors cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Purge Encrypted Cache</span>
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs text-zinc-400">Delete all cached files?</span>
+                          <button
+                            type="button"
+                            disabled={purging}
+                            onClick={() => void handlePurge()}
+                            className="h-8 px-3 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
+                          >
+                            {purging ? 'Purging...' : 'Confirm Purge'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmPurge(false)}
+                            className="h-8 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
+              {verifyResult && (
+                <div className="px-4 py-3 rounded-xl bg-[#181818] border border-white/10 text-xs text-zinc-200 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
+                  <span>{verifyResult}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ABOUT SECTION */}
+          {effectiveSection === 'about' && (
+            <div className="flex flex-col gap-6">
+              <div className="rounded-xl bg-[#181818] border border-white/[0.06] p-5 flex items-start gap-4">
+                <div className="w-12 h-12 rounded-xl bg-[#242424] border border-white/[0.06] flex items-center justify-center shrink-0">
+                  <img src="/luna-icon.ico" alt="Luna Music" className="w-7 h-7 object-contain" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <h2
+                      className="text-base font-semibold text-white"
+                      style={{ fontFamily: 'var(--font-display)' }}
+                    >
+                      Luna Music
+                    </h2>
+                    <span className="text-xs font-mono tabular-nums text-zinc-400 shrink-0">
+                      v1.0.0
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400 leading-relaxed mt-2">
+                    Luna Music is a dark desktop music player built for distraction-free listening,
+                    live YouTube Music streaming, synchronized lyrics, cloud-synced playlists, and
+                    encrypted offline playback.
+                  </p>
+                </div>
+              </div>
+
+              <section className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <p className="text-sm font-medium text-white">Version</p>
+                  <p className="text-xs font-mono tabular-nums text-zinc-300">1.0.0</p>
+                </div>
+
+                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <p className="text-sm font-medium text-white">Runtime Engine</p>
+                  <p className="text-xs text-zinc-300">{vaultStats?.runtime || 'Detecting...'}</p>
+                </div>
+
+                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <p className="text-sm font-medium text-white">Vault Cipher</p>
+                  <p className="text-xs font-mono text-zinc-300">
+                    {vaultStats?.cipher || 'AES-256-GCM'}
+                  </p>
+                </div>
+
+                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <p className="text-sm font-medium text-white">Streaming Backend</p>
+                  <p className="text-xs text-zinc-300">
+                    {apiStatus?.newpipeConfigured ? 'NewPipe API' : 'YouTube Music & Public Piped'}
+                  </p>
+                </div>
+              </section>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

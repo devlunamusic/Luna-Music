@@ -1,0 +1,1190 @@
+import type {
+  ApiStatus,
+  ArtistDetails,
+  ArtistSummary,
+  LyricsCandidate,
+  LyricsResponse,
+  PlaylistRow,
+  PlaylistSummary,
+  Track,
+} from '../types/music';
+import { upgradeAvatarUrl, upgradeThumbnailUrl } from '../utils/format';
+import {
+  fetchQueueSuggestionsNative,
+  fetchYouTubePlaylistNative,
+  isTauriRuntime,
+} from './vaultBridge';
+
+export function getCleanBaseUrl(customProxyUrl?: string): string {
+  if (customProxyUrl && customProxyUrl.trim()) {
+    return customProxyUrl.trim().replace(/\/+$/, '');
+  }
+  return '';
+}
+
+/**
+ * Safely fetches a URL and parses JSON only if it is actually JSON.
+ * Returns null if the response is HTML (e.g. <!DOCTYPE index.html in Tauri) or fails.
+ */
+export async function safeFetchJson<T>(
+  url: string,
+  init?: RequestInit
+): Promise<{ ok: boolean; data?: T; isHtml?: boolean; status?: number }> {
+  try {
+    const res = await fetch(url, init);
+    const contentType = res.headers.get('content-type') || '';
+    const text = await res.text();
+
+    const trimmed = text.trim();
+    if (trimmed.startsWith('<!DOCTYPE') || trimmed.startsWith('<html') || trimmed.startsWith('<!doctype')) {
+      return { ok: false, isHtml: true, status: res.status };
+    }
+
+    if (!res.ok) {
+      return { ok: false, isHtml: false, status: res.status };
+    }
+
+    if (!contentType.includes('application/json') && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return { ok: false, isHtml: false, status: res.status };
+    }
+
+    const data = JSON.parse(text) as T;
+    return { ok: true, data, status: res.status };
+  } catch {
+    return { ok: false, status: 0 };
+  }
+}
+
+/**
+ * Safe JSON wrapper for generic fetch
+ */
+export async function safeApiJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const result = await safeFetchJson<T>(url, init);
+  if (result.ok && result.data !== undefined) {
+    return result.data;
+  }
+  return handleGenericFallback<T>(url);
+}
+
+async function handleGenericFallback<T>(url: string): Promise<T> {
+  const urlObj = new URL(url, window.location.origin);
+  const pathname = urlObj.pathname;
+
+  if (pathname.includes('/api/newpipe/home')) {
+    const home = await getHomeFeed(1);
+    return home as unknown as T;
+  }
+  if (pathname.includes('/api/newpipe/status')) {
+    const status = await getApiStatus();
+    return status as unknown as T;
+  }
+  if (pathname.includes('/api/lyrics')) {
+    const lyrics = await getLyrics(urlObj.searchParams);
+    return lyrics as unknown as T;
+  }
+  if (pathname.includes('/api/artist-image')) {
+    const img = await getArtistImage(urlObj.searchParams.get('artist') || '');
+    return img as unknown as T;
+  }
+  if (pathname.includes('/api/newpipe/search')) {
+    const q = urlObj.searchParams.get('q') || '';
+    const s = await searchMusic(q);
+    return s as unknown as T;
+  }
+
+  throw new Error(`Fallback handler not found for ${url}`);
+}
+
+/**
+ * Fetches Home Feed from live NewPipe/YouTube Music backend or proxy
+ */
+export async function getHomeFeed(
+  batch: number = 1,
+  preset: string = 'auto',
+  customProxyUrl?: string
+): Promise<{
+  tracks: Track[];
+  playlists: PlaylistSummary[];
+  playlistRows: PlaylistRow[];
+  hasMore: boolean;
+  source: string;
+}> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}`;
+
+  const result = await safeFetchJson<{
+    tracks?: Track[];
+    playlists?: PlaylistSummary[];
+    playlistRows?: PlaylistRow[];
+    hasMore?: boolean;
+  }>(targetUrl);
+
+  if (result.ok && result.data) {
+    const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
+    const playlists =
+      Array.isArray(result.data.playlists) && result.data.playlists.length > 0
+        ? result.data.playlists
+        : rows.flatMap((r) => r.items);
+
+    return {
+      tracks: Array.isArray(result.data.tracks) ? result.data.tracks : [],
+      playlists,
+      playlistRows: rows,
+      hasMore: Boolean(result.data.hasMore),
+      source: 'proxy_server',
+    };
+  }
+
+  return {
+    tracks: [],
+    playlists: [],
+    playlistRows: [],
+    hasMore: false,
+    source: 'unavailable',
+  };
+}
+
+/**
+ * Fetches status of the streaming engine or proxy
+ */
+export async function getApiStatus(customProxyUrl?: string): Promise<ApiStatus> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const result = await safeFetchJson<ApiStatus>(`${base}/api/newpipe/status`);
+  if (result.ok && result.data) {
+    return result.data;
+  }
+  return {
+    newpipeConfigured: Boolean(customProxyUrl),
+    apiKeyConfigured: false,
+    zeroServerStorage: true,
+    presets: ['auto', 'piped_private', 'piped_adminforge', 'piped_kavin'],
+  };
+}
+
+/**
+ * Searches for music (prioritizing audio tracks first)
+ */
+function sortAudioFirst(tracks: Track[]): Track[] {
+  const rank = (t: Track) => (t.isAudio === true ? 0 : t.isAudio === false ? 2 : 1);
+  return [...tracks].sort((a, b) => rank(a) - rank(b));
+}
+
+export async function searchMusic(
+  query: string,
+  filter: string = 'all',
+  customProxyUrl?: string,
+  signal?: AbortSignal
+): Promise<{ tracks: Track[]; playlists: PlaylistSummary[]; artists: ArtistSummary[] }> {
+  const trimmed = query.trim();
+  if (!trimmed) return { tracks: [], playlists: [], artists: [] };
+
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/newpipe/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(filter)}`;
+
+  // 1. Try remote or local proxy
+  const result = await safeFetchJson<{
+    tracks?: Track[];
+    playlists?: PlaylistSummary[];
+    artists?: ArtistSummary[];
+  }>(targetUrl, { signal });
+  if (
+    result.ok &&
+    result.data &&
+    ((Array.isArray(result.data.tracks) && result.data.tracks.length > 0) ||
+      (Array.isArray(result.data.artists) && result.data.artists.length > 0))
+  ) {
+    const normalizedTracks = (result.data.tracks || []).map((t) => ({
+      ...t,
+      thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+    }));
+    return {
+      tracks: sortAudioFirst(normalizedTracks),
+      playlists: (result.data.playlists || []).map((p) => ({
+        ...p,
+        thumbnail: upgradeThumbnailUrl(p.thumbnail),
+      })),
+      artists: (result.data.artists || []).map((a) => ({
+        ...a,
+        thumbnail: upgradeAvatarUrl(a.thumbnail),
+      })),
+    };
+  }
+
+  // 2. Direct client-side search via public Piped instances
+  const mirrors = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ];
+
+  for (const mirror of mirrors) {
+    try {
+      const [songsResp, channelsResp] = await Promise.all([
+        fetch(`${mirror}/search?q=${encodeURIComponent(trimmed)}&filter=music_songs`, {
+          headers: { Accept: 'application/json' },
+          signal: signal || AbortSignal.timeout(4500),
+        }),
+        fetch(`${mirror}/search?q=${encodeURIComponent(trimmed)}&filter=channels`, {
+          headers: { Accept: 'application/json' },
+          signal: signal || AbortSignal.timeout(4500),
+        }).catch(() => null),
+      ]);
+
+      let artists: ArtistSummary[] = [];
+      if (channelsResp?.ok) {
+        const chJson = (await channelsResp.json()) as {
+          items?: Array<{
+            url?: string;
+            name?: string;
+            thumbnail?: string;
+            avatarUrl?: string;
+            subscribers?: number;
+          }>;
+        };
+        artists = (chJson.items || [])
+          .map((ch): ArtistSummary | null => {
+            const match = ch.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
+            const id = match?.[1];
+            if (!id || !ch.name) return null;
+            const sub =
+              typeof ch.subscribers === 'number' && ch.subscribers > 0
+                ? `${new Intl.NumberFormat('en', { notation: 'compact' }).format(ch.subscribers)} subscribers`
+                : undefined;
+            return {
+              id,
+              name: ch.name,
+              thumbnail: upgradeAvatarUrl(ch.avatarUrl || ch.thumbnail || ''),
+              ...(sub ? { subscriberText: sub } : {}),
+            };
+          })
+          .filter((a): a is ArtistSummary => a !== null)
+          .slice(0, 8);
+      }
+
+      if (songsResp.ok) {
+        const json = (await songsResp.json()) as {
+          items?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            duration?: number;
+            thumbnail?: string;
+          }>;
+        };
+
+        const tracks: Track[] = (json.items || [])
+          .map((item): Track | null => {
+            const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+            const id = match?.[1];
+            if (!id) return null;
+            const dur = item.duration || 180;
+            const mins = Math.floor(dur / 60);
+            const secs = dur % 60;
+            return {
+              id,
+              title: item.title || trimmed,
+              artist: item.uploaderName || 'Unknown Artist',
+              durationSeconds: dur,
+              durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+              thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
+              source: 'newpipe',
+              isAudio: true,
+            };
+          })
+          .filter((t): t is Track => t !== null);
+
+        if (tracks.length > 0 || artists.length > 0) {
+          return { tracks: sortAudioFirst(tracks), playlists: [], artists };
+        }
+      }
+    } catch {
+      // Try next mirror
+    }
+  }
+
+  return {
+    tracks: [],
+    playlists: [],
+    artists: [],
+  };
+}
+
+/**
+ * Fetches full artist page & discography via NewPipe API / YouTube Music
+ */
+export async function getArtistDetails(
+  params: { id?: string; name?: string; preset?: string },
+  customProxyUrl?: string
+): Promise<ArtistDetails> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const qs = new URLSearchParams();
+  if (params.id) qs.set('id', params.id);
+  if (params.name) qs.set('name', params.name);
+  if (params.preset) qs.set('preset', params.preset);
+
+  const result = await safeFetchJson<ArtistDetails>(`${base}/api/newpipe/artist?${qs.toString()}`);
+  if (result.ok && result.data) {
+    return {
+      ...result.data,
+      thumbnail: upgradeAvatarUrl(result.data.thumbnail || ''),
+      bannerUrl: upgradeThumbnailUrl(result.data.bannerUrl || result.data.thumbnail || ''),
+      topTracks: (result.data.topTracks || []).map((t) => ({
+        ...t,
+        thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      })),
+      albums: (result.data.albums || []).map((al) => ({
+        ...al,
+        thumbnail: upgradeThumbnailUrl(al.thumbnail),
+      })),
+      playlists: (result.data.playlists || []).map((pl) => ({
+        ...pl,
+        thumbnail: upgradeThumbnailUrl(pl.thumbnail),
+      })),
+      relatedArtists: (result.data.relatedArtists || []).map((ra) => ({
+        ...ra,
+        thumbnail: upgradeAvatarUrl(ra.thumbnail),
+      })),
+    };
+  }
+
+  // Browser direct Piped mirror fallback
+  const fallbackName = (params.name || params.id || 'Artist').split(',')[0].trim();
+  const mirrors = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ];
+
+  let channelId = params.id && /^UC[a-zA-Z0-9_-]{10,}$/.test(params.id) ? params.id : '';
+  let resolvedName = fallbackName;
+  let thumbnail = '';
+  let bannerUrl = '';
+  let description = '';
+  let subscriberText = '';
+  const topTracks: Track[] = [];
+
+  for (const mirror of mirrors) {
+    try {
+      if (!channelId && fallbackName) {
+        const chSearch = await fetch(
+          `${mirror}/search?q=${encodeURIComponent(fallbackName)}&filter=channels`,
+          { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4500) }
+        );
+        if (chSearch.ok) {
+          const chJson = (await chSearch.json()) as {
+            items?: Array<{ url?: string; name?: string; thumbnail?: string; avatarUrl?: string }>;
+          };
+          const hit = (chJson.items || [])[0];
+          const m = hit?.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
+          if (m?.[1]) {
+            channelId = m[1];
+            if (hit?.name) resolvedName = hit.name;
+            if (hit?.avatarUrl || hit?.thumbnail) {
+              thumbnail = upgradeAvatarUrl(hit.avatarUrl || hit.thumbnail || '');
+            }
+          }
+        }
+      }
+
+      if (channelId) {
+        const chResp = await fetch(`${mirror}/channel/${encodeURIComponent(channelId)}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (chResp.ok) {
+          const ch = (await chResp.json()) as {
+            name?: string;
+            avatarUrl?: string;
+            bannerUrl?: string;
+            description?: string;
+            subscriberCount?: number;
+            relatedStreams?: Array<{
+              url?: string;
+              title?: string;
+              uploaderName?: string;
+              duration?: number;
+              thumbnail?: string;
+              type?: string;
+            }>;
+          };
+          if (ch.name) resolvedName = ch.name;
+          if (ch.avatarUrl) thumbnail = upgradeAvatarUrl(ch.avatarUrl);
+          if (ch.bannerUrl) bannerUrl = upgradeThumbnailUrl(ch.bannerUrl);
+          if (ch.description) description = ch.description;
+          if (typeof ch.subscriberCount === 'number' && ch.subscriberCount > 0) {
+            subscriberText = `${new Intl.NumberFormat('en', { notation: 'compact' }).format(ch.subscriberCount)} subscribers`;
+          }
+          for (const s of ch.relatedStreams || []) {
+            if (s.type && s.type !== 'stream') continue;
+            const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+            const id = m?.[1];
+            if (!id) continue;
+            const dur = Number(s.duration || 0);
+            const mins = Math.floor(dur / 60);
+            const secs = dur % 60;
+            topTracks.push({
+              id,
+              title: s.title?.trim() || 'Untitled Track',
+              artist: s.uploaderName?.trim() || resolvedName,
+              durationSeconds: dur,
+              durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+              thumbnail: upgradeThumbnailUrl(s.thumbnail, id),
+              source: 'newpipe',
+            });
+          }
+          if (topTracks.length > 0 || resolvedName) break;
+        }
+      }
+    } catch {
+      // try next mirror
+    }
+  }
+
+  if (topTracks.length < 8 && resolvedName) {
+    const searchRes = await searchMusic(resolvedName, 'songs', customProxyUrl);
+    const seen = new Set(topTracks.map((t) => t.id));
+    for (const t of searchRes.tracks) {
+      if (!seen.has(t.id)) {
+        seen.add(t.id);
+        topTracks.push(t);
+      }
+    }
+  }
+
+  return {
+    id: channelId || resolvedName,
+    name: resolvedName,
+    thumbnail: thumbnail || topTracks[0]?.thumbnail || '',
+    bannerUrl: bannerUrl || thumbnail || topTracks[0]?.thumbnail || '',
+    description,
+    subscriberText,
+    topTracks: sortAudioFirst(topTracks).slice(0, 30),
+    albums: [],
+    playlists: [],
+    relatedArtists: [],
+    source: 'newpipe',
+  };
+}
+
+export function parseYouTubePlaylistId(input: string): string | null {
+  const trimmed = input.trim().replace(/^["'<(\s]+|["'>).\s]+$/g, '');
+  if (!trimmed) return null;
+
+  const normalizeCandidate = (raw: string): string | null => {
+    const clean = raw.trim().replace(/^["'<(\s]+|["'>).\s]+$/g, '');
+    if (!/^[a-zA-Z0-9_-]{2,128}$/.test(clean)) return null;
+    if (clean.startsWith('MPREb_')) return clean;
+    return clean.startsWith('VL') ? clean.slice(2) : clean;
+  };
+
+  if (/^[a-zA-Z0-9_-]{8,128}$/.test(trimmed)) {
+    return normalizeCandidate(trimmed);
+  }
+
+  // Extract first URL if pasted with surrounding share text
+  const urlInTextMatch = trimmed.match(/https?:\/\/[^\s"'<>]+/i);
+  const candidateStrings = urlInTextMatch ? [urlInTextMatch[0], trimmed] : [trimmed];
+
+  for (const rawStr of candidateStrings) {
+    let decoded = rawStr;
+    try {
+      if (/%3A%2F%2F|%3Flist%3D|%26list%3D/i.test(rawStr)) {
+        decoded = decodeURIComponent(rawStr);
+      }
+    } catch {
+      // keep raw
+    }
+
+    for (const attempt of [rawStr, decoded]) {
+      try {
+        const withProto = /^https?:\/\//i.test(attempt) ? attempt : `https://${attempt}`;
+        const url = new URL(withProto);
+        const listParam = url.searchParams.get('list')?.trim();
+        if (listParam) {
+          const norm = normalizeCandidate(listParam);
+          if (norm) return norm;
+        }
+        const nextParam = url.searchParams.get('next') || url.searchParams.get('q') || url.searchParams.get('u');
+        if (nextParam && nextParam !== attempt) {
+          const nested = parseYouTubePlaylistId(nextParam);
+          if (nested) return nested;
+        }
+        const browseMatch = url.pathname.match(/\/browse\/([a-zA-Z0-9_-]{8,128})/);
+        if (browseMatch?.[1]) {
+          const norm = normalizeCandidate(browseMatch[1]);
+          if (norm) return norm;
+        }
+      } catch {
+        const m = attempt.match(/[?&]list=([a-zA-Z0-9_-]{2,128})/);
+        if (m?.[1]) {
+          const norm = normalizeCandidate(m[1]);
+          if (norm) return norm;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Fetches playlist track listing & metadata.
+ */
+export async function getPlaylistDetails(
+  playlistId: string,
+  customProxyUrl?: string,
+  strict: boolean = false
+): Promise<{
+  id?: string;
+  title?: string;
+  subtitle?: string;
+  thumbnail?: string;
+  tracks: Track[];
+}> {
+  const cleanId = playlistId.startsWith('VL') ? playlistId.slice(2) : playlistId;
+
+  // 1. Try proxy / local backend server
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/newpipe/playlist/${encodeURIComponent(playlistId)}`;
+  const result = await safeFetchJson<{
+    id?: string;
+    title?: string;
+    subtitle?: string;
+    thumbnail?: string;
+    tracks?: Track[];
+  }>(targetUrl);
+  if (result.ok && result.data && Array.isArray(result.data.tracks) && result.data.tracks.length > 0) {
+    return {
+      id: result.data.id || cleanId,
+      title: result.data.title,
+      subtitle: result.data.subtitle,
+      thumbnail: upgradeThumbnailUrl(result.data.thumbnail),
+      tracks: result.data.tracks.map((t) => ({
+        ...t,
+        thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+      })),
+    };
+  }
+
+  // 2. Tauri Desktop native YouTube Innertube + Next + Invidious resolver (zero CORS)
+  if (isTauriRuntime()) {
+    const nativePlaylist = await fetchYouTubePlaylistNative(playlistId, customProxyUrl);
+    if (nativePlaylist && nativePlaylist.tracks.length > 0) {
+      return nativePlaylist;
+    }
+  }
+
+  // 3. Direct CORS-enabled Invidious playlist lookup
+  for (const invBase of ['https://inv.nadeko.net', 'https://yewtu.be']) {
+    try {
+      const resp = await fetch(`${invBase}/api/v1/playlists/${encodeURIComponent(cleanId)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6500),
+      });
+      if (!resp.ok) continue;
+      const ct = resp.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) continue;
+      const json = (await resp.json()) as {
+        title?: string;
+        author?: string;
+        playlistThumbnail?: string;
+        videos?: Array<{
+          videoId?: string;
+          title?: string;
+          author?: string;
+          lengthSeconds?: number;
+          videoThumbnails?: Array<{ url?: string; width?: number }>;
+        }>;
+      };
+      const seen = new Set<string>();
+      const tracks: Track[] = [];
+      for (const v of json.videos || []) {
+        const id = v.videoId?.trim() || '';
+        if (!/^[a-zA-Z0-9_-]{11}$/.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        const dur = Number(v.lengthSeconds || 0);
+        const mins = Math.floor(dur / 60);
+        const secs = dur % 60;
+        const rawThumb =
+          (v.videoThumbnails || []).find((t) => t.url?.startsWith('https://'))?.url || '';
+        tracks.push({
+          id,
+          title: v.title?.trim() || 'Playlist Track',
+          artist: v.author?.trim() || 'Artist',
+          durationSeconds: dur,
+          durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+          thumbnail: upgradeThumbnailUrl(rawThumb, id),
+          source: 'ytmusic',
+        });
+      }
+      if (tracks.length > 0) {
+        const cover =
+          json.playlistThumbnail && json.playlistThumbnail.startsWith('https://')
+            ? upgradeThumbnailUrl(json.playlistThumbnail)
+            : '';
+        return {
+          id: cleanId,
+          title: json.title?.trim() || 'YouTube Playlist',
+          subtitle: json.author?.trim() || 'Imported from YouTube',
+          thumbnail: cover || tracks[0]?.thumbnail || '',
+          tracks,
+        };
+      }
+    } catch {
+      // try next Invidious node
+    }
+  }
+
+  // 4. Direct Piped playlist lookup fallback
+  const mirrors = ['https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks'];
+  for (const mirror of mirrors) {
+    try {
+      const resp = await fetch(`${mirror}/playlists/${encodeURIComponent(cleanId)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          name?: string;
+          uploader?: string;
+          thumbnailUrl?: string;
+          relatedStreams?: Array<{
+            url?: string;
+            title?: string;
+            uploaderName?: string;
+            duration?: number;
+            thumbnail?: string;
+          }>;
+        };
+        const tracks: Track[] = (json.relatedStreams || [])
+          .map((item): Track | null => {
+            const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+            const id = match?.[1];
+            if (!id) return null;
+            const dur = item.duration || 180;
+            const mins = Math.floor(dur / 60);
+            const secs = dur % 60;
+            return {
+              id,
+              title: item.title || 'Playlist Track',
+              artist: item.uploaderName || 'Artist',
+              durationSeconds: dur,
+              durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+              thumbnail: upgradeThumbnailUrl(item.thumbnail, id),
+              source: 'newpipe',
+            };
+          })
+          .filter((t): t is Track => t !== null);
+
+        if (tracks.length > 0) {
+          return {
+            id: cleanId,
+            title: json.name || 'YouTube Playlist',
+            subtitle: json.uploader || 'Imported from YouTube',
+            thumbnail: upgradeThumbnailUrl(json.thumbnailUrl) || tracks[0]?.thumbnail || '',
+            tracks,
+          };
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  if (strict) {
+    throw new Error('Could not load tracks from that YouTube playlist. Make sure it is public or unlisted.');
+  }
+
+  return { tracks: [] };
+}
+
+/**
+ * Fetches lyrics with support for LRCLIB, KuGou, Musixmatch, SimpMusic, and Paxsenicx
+ */
+export async function getLyrics(
+  params: URLSearchParams,
+  customProxyUrl?: string
+): Promise<LyricsResponse> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/lyrics?${params.toString()}`;
+
+  const result = await safeFetchJson<LyricsResponse>(targetUrl);
+  if (result.ok && result.data) {
+    return result.data;
+  }
+
+  const title = params.get('title') || 'Song';
+  const artist = params.get('artist') || 'Artist';
+  const videoId = params.get('videoId') || '';
+  const providerKey = (params.get('provider') || 'lrclib').toLowerCase();
+  const labels: Record<string, string> = {
+    lrclib: 'LRCLIB',
+    kugou: 'KuGou',
+    musixmatch: 'Musixmatch',
+    simpmusic: 'SimpMusic',
+    paxsenicx: 'Paxsenicx',
+  };
+  const provider = labels[providerKey] || 'LRCLIB';
+
+  if (providerKey === 'simpmusic' && videoId) {
+    try {
+      const resp = await fetch(`https://api-lyrics.simpmusic.org/v1/${encodeURIComponent(videoId)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(4500),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          data?: Array<{ syncedLyrics?: string; plainLyric?: string; plainLyrics?: string }>;
+        };
+        const first = Array.isArray(json.data) ? json.data[0] : json.data;
+        if (first?.syncedLyrics || first?.plainLyrics || first?.plainLyric) {
+          return {
+            provider,
+            trackName: title,
+            artistName: artist,
+            syncedLyrics: first.syncedLyrics || null,
+            plainLyrics: first.plainLyrics || first.plainLyric || null,
+            candidates: [
+              {
+                id: 1,
+                trackName: title,
+                artistName: artist,
+                syncedLyrics: first.syncedLyrics || null,
+                plainLyrics: first.plainLyrics || first.plainLyric || null,
+              },
+            ],
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Direct client-side LRCLIB fetch (CORS supported) when LRCLIB selected
+  if (providerKey === 'lrclib') {
+    try {
+      const lrclibResp = await fetch(
+        `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`,
+        {
+          headers: { 'User-Agent': 'LunaMusic/1.0' },
+          signal: AbortSignal.timeout(4500),
+        }
+      );
+      if (lrclibResp.ok) {
+        const list = (await lrclibResp.json()) as Array<{
+          trackName?: string;
+          artistName?: string;
+          syncedLyrics?: string;
+          plainLyrics?: string;
+        }>;
+        const best = list[0];
+        if (best) {
+          return {
+            provider,
+            trackName: best.trackName || title,
+            artistName: best.artistName || artist,
+            syncedLyrics: best.syncedLyrics || null,
+            plainLyrics: best.plainLyrics || null,
+            candidates: [
+              {
+                id: 1,
+                trackName: best.trackName || title,
+                artistName: best.artistName || artist,
+                syncedLyrics: best.syncedLyrics || null,
+                plainLyrics: best.plainLyrics || null,
+              },
+            ],
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    provider,
+    trackName: title,
+    artistName: artist,
+    syncedLyrics: null,
+    plainLyrics: null,
+    candidates: [],
+  };
+}
+
+/**
+ * Fetches artist image
+ */
+export async function getArtistImage(
+  artist: string,
+  customProxyUrl?: string
+): Promise<{ url: string }> {
+  const clean = artist
+    .split(/[,&]/)[0]
+    .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+    .trim();
+
+  if (!clean || /^(unknown artist|various artists|artist)$/i.test(clean)) {
+    return { url: '' };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { url: '' };
+  }
+
+  // 1. Desktop Tauri native resolver (Deezer + YouTube Music + Piped, zero CORS issues, saves to local cache/artwork)
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { fetchAndCacheArtistImage } = await import('./vaultBridge');
+      const dataUrl = await fetchAndCacheArtistImage(clean);
+      if (dataUrl) {
+        return { url: dataUrl };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  // 2. Local Express backend or custom proxy server
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/artist-image?artist=${encodeURIComponent(clean)}`;
+
+  const result = await safeFetchJson<{ url?: string }>(targetUrl);
+  if (result.ok && result.data?.url) {
+    return { url: upgradeAvatarUrl(result.data.url) };
+  }
+
+  // 3. Direct Piped mirrors (unwrapping ?host= before sizing)
+  const mirrors = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ];
+  for (const mirror of mirrors) {
+    try {
+      const resp = await fetch(`${mirror}/search?q=${encodeURIComponent(clean)}&filter=channels`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          items?: Array<{ name?: string; verified?: boolean; thumbnail?: string; avatarUrl?: string }>;
+        };
+        const items = json.items || [];
+        const best =
+          items.find((it) => it.name?.toLowerCase() === clean.toLowerCase()) ||
+          items.find((it) => it.verified) ||
+          items[0];
+        const raw = best?.avatarUrl || best?.thumbnail;
+        if (raw) {
+          return { url: upgradeAvatarUrl(raw) };
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // 4. Piped music_songs uploaderAvatar fallback
+  for (const mirror of mirrors) {
+    try {
+      const resp = await fetch(`${mirror}/search?q=${encodeURIComponent(clean)}&filter=music_songs`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as {
+          items?: Array<{ uploaderAvatar?: string }>;
+        };
+        const hit = (json.items || []).find((it) => Boolean(it.uploaderAvatar));
+        if (hit?.uploaderAvatar) {
+          return { url: upgradeAvatarUrl(hit.uploaderAvatar) };
+        }
+      }
+    } catch {
+      // try next
+    }
+  }
+
+  // 5. Browser CORS-safe iTunes artwork fallback
+  try {
+    const itunesResp = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=musicTrack&limit=1`,
+      { signal: AbortSignal.timeout(3500) }
+    );
+    if (itunesResp.ok) {
+      const itunesJson = (await itunesResp.json()) as {
+        results?: Array<{ artworkUrl100?: string }>;
+      };
+      const art = itunesJson.results?.[0]?.artworkUrl100;
+      if (art) {
+        return { url: art.replace(/100x100bb\./, '600x600bb.') };
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return { url: '' };
+}
+
+/**
+ * Resolves audio playback stream info
+ */
+export async function getStreamInfo(
+  videoId: string,
+  preset: string = 'auto',
+  customProxyUrl?: string
+): Promise<{ playbackMode: 'direct' | 'embed'; streamProxyUrl: string | null; durationSeconds?: number }> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+
+  const result = await safeFetchJson<{
+    playbackMode: 'direct' | 'embed';
+    streamProxyUrl: string | null;
+    durationSeconds?: number;
+  }>(targetUrl);
+
+  if (result.ok && result.data) {
+    return result.data;
+  }
+
+  return {
+    playbackMode: 'embed',
+    streamProxyUrl: null,
+    durationSeconds: 180,
+  };
+}
+
+/**
+ * Fetches lyrics across providers for background offline caching
+ */
+export async function prefetchLyricsForTrack(
+  track: Track,
+  customProxyUrl?: string
+): Promise<{ provider: 'lrclib' | 'simpmusic' | 'kugou'; candidate: LyricsCandidate } | null> {
+  const providers: Array<'lrclib' | 'simpmusic' | 'kugou'> = ['lrclib', 'simpmusic', 'kugou'];
+  for (const prov of providers) {
+    try {
+      const params = new URLSearchParams({
+        title: track.title,
+        artist: track.artist,
+        videoId: track.id,
+        duration: String(Math.round(track.durationSeconds || 0)),
+        provider: prov,
+      });
+      if (track.album) params.set('album', track.album);
+      const data = await getLyrics(params, customProxyUrl);
+      if (data.syncedLyrics || data.plainLyrics) {
+        return {
+          provider: prov,
+          candidate: {
+            id: 1,
+            trackName: data.trackName || track.title,
+            artistName: data.artistName || track.artist,
+            syncedLyrics: data.syncedLyrics,
+            plainLyrics: data.plainLyrics,
+          },
+        };
+      }
+    } catch {
+      // continue to next provider
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetches stream audio binary for offline encryption vault (web browser fallback)
+ */
+export async function getStreamAudioBlob(
+  videoId: string,
+  preset: string = 'auto',
+  customProxyUrl?: string
+): Promise<{ ok: boolean; buffer?: ArrayBuffer; mimeType?: string; error?: string }> {
+  const base = getCleanBaseUrl(customProxyUrl);
+  const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+
+  try {
+    const resp = await fetch(targetUrl);
+    const contentType = resp.headers.get('content-type') || '';
+    if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
+      const buffer = await resp.arrayBuffer();
+      if (buffer.byteLength > 4096) {
+        return { ok: true, buffer, mimeType: contentType.split(';')[0] || 'audio/mp4' };
+      }
+    }
+  } catch {
+    // continue to Piped browser fallback
+  }
+
+  const mirrors = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.leptons.xyz',
+    'https://pipedapi.nosebs.ru',
+    'https://pipedapi-libre.kavin.rocks',
+    'https://pipedapi.darkness.services',
+  ];
+
+  for (const mirror of mirrors) {
+    try {
+      const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!streamResp.ok) continue;
+      const json = (await streamResp.json()) as {
+        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+      };
+      const audioStreams = (json.audioStreams || []).filter((s) => Boolean(s.url));
+      audioStreams.sort((a, b) => {
+        const aMp4 = (a.mimeType || '').includes('mp4') ? 1 : 0;
+        const bMp4 = (b.mimeType || '').includes('mp4') ? 1 : 0;
+        if (aMp4 !== bMp4) return bMp4 - aMp4;
+        return (b.bitrate || 0) - (a.bitrate || 0);
+      });
+      for (const candidate of audioStreams.slice(0, 2)) {
+        if (!candidate.url) continue;
+        try {
+          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(25000) });
+          if (!audioResp.ok) continue;
+          const ct = audioResp.headers.get('content-type') || candidate.mimeType || 'audio/mp4';
+          if (ct.includes('text/html')) continue;
+          const buffer = await audioResp.arrayBuffer();
+          if (buffer.byteLength > 4096) {
+            return { ok: true, buffer, mimeType: ct.split(';')[0].trim() || 'audio/mp4' };
+          }
+        } catch {
+          // try next stream candidate
+        }
+      }
+    } catch {
+      // try next mirror
+    }
+  }
+
+  return { ok: false, error: 'Raw stream proxy unavailable in current browser environment' };
+}
+
+/**
+ * Fetches YouTube Music / NewPipe Up Next suggested queue tracks for a single song.
+ */
+export async function getSuggestedQueueForTrack(
+  track: Track,
+  preset: string = 'auto',
+  customProxyUrl?: string,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  if (!track?.id) return [];
+
+  const seen = new Set<string>([track.id]);
+  const filterFresh = (list: Track[]): Track[] => {
+    const out: Track[] = [];
+    for (const item of list) {
+      if (!item?.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      out.push({
+        ...item,
+        thumbnail: upgradeThumbnailUrl(item.thumbnail, item.id),
+      });
+    }
+    return out;
+  };
+
+  // 1. Server backend / custom proxy (/api/newpipe/suggestions/:videoId uses NEWPIPE_API_KEY + YouTube Music Radio)
+  const base = getCleanBaseUrl(customProxyUrl);
+  const qs = new URLSearchParams({ preset });
+  if (track.title) qs.set('title', track.title);
+  if (track.artist) qs.set('artist', track.artist);
+  const targetUrl = `${base}/api/newpipe/suggestions/${encodeURIComponent(track.id)}?${qs.toString()}`;
+
+  const result = await safeFetchJson<{ tracks?: Track[] }>(targetUrl, { signal });
+  if (signal?.aborted) return [];
+  if (result.ok && Array.isArray(result.data?.tracks) && result.data.tracks.length > 0) {
+    return filterFresh(result.data.tracks);
+  }
+
+  // 2. Tauri Desktop native YouTube Music / YouTube / Piped Up Next resolver
+  if (isTauriRuntime()) {
+    const native = await fetchQueueSuggestionsNative(track, customProxyUrl);
+    if (signal?.aborted) return [];
+    if (native.length > 0) {
+      return filterFresh(native);
+    }
+  }
+
+  // 3. Browser direct Piped /streams/:videoId relatedStreams fallback
+  const mirrors =
+    preset === 'piped_kavin'
+      ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.adminforge.de']
+      : preset === 'piped_adminforge'
+        ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks']
+        : ['https://api.piped.private.coffee', 'https://pipedapi.adminforge.de', 'https://pipedapi.kavin.rocks'];
+
+  for (const mirror of mirrors) {
+    if (signal?.aborted) return [];
+    try {
+      const resp = await fetch(`${mirror}/streams/${encodeURIComponent(track.id)}`, {
+        headers: { Accept: 'application/json' },
+        signal: signal || AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as {
+        relatedStreams?: Array<{
+          url?: string;
+          title?: string;
+          uploaderName?: string;
+          duration?: number;
+          thumbnail?: string;
+          type?: string;
+        }>;
+      };
+      const out: Track[] = [];
+      for (const s of json.relatedStreams || []) {
+        if (s.type && s.type !== 'stream') continue;
+        const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+        const id = m?.[1];
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const dur = Number(s.duration || 0);
+        const mins = Math.floor(dur / 60);
+        const secs = dur % 60;
+        out.push({
+          id,
+          title: s.title?.trim() || 'Untitled Track',
+          artist: s.uploaderName?.trim() || 'Unknown Artist',
+          durationSeconds: dur,
+          durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+          thumbnail: upgradeThumbnailUrl(s.thumbnail, id),
+          source: 'newpipe',
+        });
+      }
+      if (out.length > 0) return out.slice(0, 25);
+    } catch {
+      // try next mirror
+    }
+  }
+
+  // 4. Artist search fallback if upstream relatedStreams unavailable
+  const cleanArtist = track.artist
+    .split(/[,&]/)[0]
+    .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+    .trim();
+  const q = cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)
+    ? cleanArtist
+    : track.title;
+  if (q && !signal?.aborted) {
+    try {
+      const searchRes = await searchMusic(q, 'songs', customProxyUrl, signal);
+      return filterFresh(searchRes.tracks).slice(0, 20);
+    } catch {
+      // ignore
+    }
+  }
+
+  return [];
+}

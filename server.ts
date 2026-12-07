@@ -1,0 +1,3308 @@
+import 'dotenv/config';
+import crypto from 'crypto';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import zlib from 'zlib';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
+const PLAYLIST_ID_RE = /^[a-zA-Z0-9_-]{2,128}$/;
+
+const PIPED_ALLOWLIST: Record<string, string> = {
+  auto: '',
+  piped_kavin: 'https://pipedapi.kavin.rocks',
+  piped_adminforge: 'https://pipedapi.adminforge.de',
+  piped_private: 'https://api.piped.private.coffee',
+};
+
+export interface NormalizedTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album?: string;
+  durationSeconds: number;
+  durationLabel: string;
+  thumbnail: string;
+  source: 'newpipe' | 'ytmusic';
+  isAudio?: boolean;
+}
+
+export interface NormalizedPlaylist {
+  id: string;
+  title: string;
+  subtitle: string;
+  thumbnail: string;
+  trackCount?: number;
+}
+
+export interface PlaylistRow {
+  id: string;
+  title: string;
+  items: NormalizedPlaylist[];
+}
+
+export interface NormalizedArtist {
+  id: string;
+  name: string;
+  thumbnail: string;
+  subscriberText?: string;
+}
+
+function getConfiguredNewpipeBase(): string | null {
+  const raw = process.env.NEWPIPE_API_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+function buildNewpipeHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'User-Agent': 'LunaMusic-Tauri/1.0',
+  };
+  const apiKey = process.env.NEWPIPE_API_KEY?.trim();
+  if (apiKey) {
+    headers['Authorization'] = `Bearer ${apiKey}`;
+    headers['X-API-Key'] = apiKey;
+  }
+  return headers;
+}
+
+function parseDurationToSeconds(text: string): number {
+  if (!text) return 0;
+  const parts = text.split(':').map((p) => Number(p.trim()));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function formatSeconds(sec: number): string {
+  if (!sec || sec <= 0) return '0:00';
+  const hrs = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const secs = Math.floor(sec % 60);
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function extractText(node: unknown): string {
+  if (!node || typeof node !== 'object') return '';
+  const obj = node as Record<string, unknown>;
+  if (typeof obj.simpleText === 'string') return obj.simpleText;
+  if (Array.isArray(obj.runs)) {
+    return obj.runs
+      .map((r) => (r && typeof r === 'object' && typeof (r as Record<string, unknown>).text === 'string'
+        ? String((r as Record<string, unknown>).text)
+        : ''))
+      .join('');
+  }
+  return '';
+}
+
+function unwrapImageProxyUrl(rawUrl: string): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  let trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('//')) trimmed = `https:${trimmed}`;
+  try {
+    const parsed = new URL(trimmed);
+    const proxiedHost = parsed.searchParams.get('host')?.trim();
+    if (proxiedHost && /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(proxiedHost)) {
+      const rest = new URLSearchParams(parsed.searchParams);
+      rest.delete('host');
+      const qs = rest.toString();
+      return `https://${proxiedHost}${parsed.pathname}${qs ? `?${qs}` : ''}`;
+    }
+  } catch {
+    // ignore
+  }
+  return trimmed;
+}
+
+function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
+  const unwrapped = unwrapImageProxyUrl(url);
+  if (!unwrapped) {
+    if (fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId)) {
+      return `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`;
+    }
+    return '';
+  }
+  if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
+    const clean = unwrapped.replace(/=[^/?#]+$/, '');
+    return `${clean}=w1080-h1080-l90-rj`;
+  }
+  if (unwrapped.includes('ytimg.com/vi_webp/') && fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId)) {
+    return `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`;
+  }
+  if (unwrapped.includes('ytimg.com/vi/')) {
+    return unwrapped.replace(/\/(mqdefault|default)\.jpg/g, '/hqdefault.jpg');
+  }
+  return unwrapped;
+}
+
+function pickLargestThumbnail(thumbContainer: unknown, fallbackVideoId?: string): string {
+  let url = '';
+  if (thumbContainer && typeof thumbContainer === 'object') {
+    const obj = thumbContainer as Record<string, unknown>;
+    const thumbs =
+      (obj.musicThumbnailRenderer as Record<string, unknown> | undefined)?.thumbnail as Record<string, unknown> | undefined
+      ?? obj;
+    const list = (thumbs?.thumbnails as Array<{ url?: string; width?: number }> | undefined) || [];
+    if (list.length > 0) {
+      const sorted = [...list].sort((a, b) => (b.width || 0) - (a.width || 0));
+      const found = sorted[0]?.url;
+      if (found && found.startsWith('https://')) {
+        url = found;
+      }
+    }
+  }
+  return upgradeThumbnailUrl(url, fallbackVideoId);
+}
+
+
+function collectNodesByKey(root: unknown, targetKey: string, out: Record<string, unknown>[] = []): Record<string, unknown>[] {
+  if (!root || typeof root !== 'object') return out;
+  if (Array.isArray(root)) {
+    for (const item of root) collectNodesByKey(item, targetKey, out);
+    return out;
+  }
+  const rec = root as Record<string, unknown>;
+  if (rec[targetKey] && typeof rec[targetKey] === 'object') {
+    out.push(rec[targetKey] as Record<string, unknown>);
+  }
+  for (const key of Object.keys(rec)) {
+    if (key !== targetKey) {
+      collectNodesByKey(rec[key], targetKey, out);
+    }
+  }
+  return out;
+}
+
+function parseResponsiveTrack(item: Record<string, unknown>): NormalizedTrack | null {
+  const overlay = item.overlay as Record<string, unknown> | undefined;
+  const playEndpoint =
+    ((overlay?.musicItemThumbnailOverlayRenderer as Record<string, unknown> | undefined)
+      ?.content as Record<string, unknown> | undefined)
+      ?.musicPlayButtonRenderer as Record<string, unknown> | undefined;
+  const nav =
+    (playEndpoint?.playNavigationEndpoint as Record<string, unknown> | undefined)
+    ?? (item.navigationEndpoint as Record<string, unknown> | undefined);
+
+  const watchEndpoint = nav?.watchEndpoint as Record<string, unknown> | undefined;
+  let videoId = typeof watchEndpoint?.videoId === 'string' ? watchEndpoint.videoId : '';
+
+  if (!videoId && Array.isArray(item.flexColumns)) {
+    const rawStr = JSON.stringify(item);
+    const match = rawStr.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+    if (match) videoId = match[1];
+  }
+
+  if (!VIDEO_ID_RE.test(videoId)) return null;
+
+  const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+  const titleText = extractText(
+    (flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
+  );
+  const subText = extractText(
+    (flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
+  );
+
+  if (!titleText) return null;
+
+  const subParts = subText.split('•').map((s) => s.trim()).filter(Boolean);
+  let artist = 'Unknown Artist';
+  let album: string | undefined;
+  let durationLabel = '';
+  let durationSeconds = 0;
+  let explicitMediaType: 'audio' | 'video' | undefined;
+
+  for (const part of subParts) {
+    if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(part)) {
+      durationLabel = part;
+      durationSeconds = parseDurationToSeconds(part);
+    } else if (/^Song$/i.test(part)) {
+      explicitMediaType = 'audio';
+      continue;
+    } else if (/^Video$/i.test(part)) {
+      explicitMediaType = 'video';
+      continue;
+    } else if (/^(Single|EP)$/i.test(part)) {
+      continue;
+    } else if (artist === 'Unknown Artist') {
+      artist = part;
+    } else if (!album) {
+      album = part;
+    }
+  }
+
+  const fixedCols = (item.fixedColumns as Array<Record<string, unknown>> | undefined) || [];
+  if (!durationLabel) {
+    for (const fc of fixedCols) {
+      const fixedDur = extractText(
+        (fc?.musicResponsiveListItemFixedColumnRenderer as Record<string, unknown> | undefined)?.text
+      ).trim();
+      if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(fixedDur)) {
+        durationLabel = fixedDur;
+        durationSeconds = parseDurationToSeconds(fixedDur);
+        break;
+      }
+    }
+  }
+  if (!durationLabel && flexCols.length > 2) {
+    for (let i = 2; i < flexCols.length; i++) {
+      const colText = extractText(
+        (flexCols[i]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
+      ).trim();
+      for (const token of colText.split('•').map((s) => s.trim())) {
+        if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(token)) {
+          durationLabel = token;
+          durationSeconds = parseDurationToSeconds(token);
+          break;
+        }
+      }
+      if (durationLabel) break;
+    }
+  }
+
+  if (artist === 'Unknown Artist') {
+    const accLabel = (
+      (playEndpoint?.accessibilityPlayData as Record<string, unknown> | undefined)
+        ?.accessibilityData as Record<string, unknown> | undefined
+    )?.label;
+    if (typeof accLabel === 'string' && accLabel.startsWith('Play ')) {
+      const rest = accLabel.slice(5);
+      const dashIdx = rest.lastIndexOf(' - ');
+      if (dashIdx > 0) {
+        const extracted = rest.slice(dashIdx + 3).trim();
+        if (extracted) artist = extracted;
+      }
+    }
+  }
+
+  const musicConfig = (
+    (watchEndpoint?.watchEndpointMusicSupportedConfigs as Record<string, unknown> | undefined)
+      ?.watchEndpointMusicConfig as Record<string, unknown> | undefined
+  );
+  const musicVideoType = typeof musicConfig?.musicVideoType === 'string' ? musicConfig.musicVideoType : '';
+  let isAudio: boolean | undefined;
+  if (musicVideoType === 'MUSIC_VIDEO_TYPE_ATV') {
+    isAudio = true;
+  } else if (musicVideoType === 'MUSIC_VIDEO_TYPE_OMV' || musicVideoType === 'MUSIC_VIDEO_TYPE_UGC') {
+    isAudio = false;
+  } else if (explicitMediaType === 'audio') {
+    isAudio = true;
+  } else if (explicitMediaType === 'video') {
+    isAudio = false;
+  }
+
+  const thumbnail = pickLargestThumbnail(item.thumbnail, videoId);
+
+  return {
+    id: videoId,
+    title: titleText,
+    artist,
+    album,
+    durationSeconds,
+    durationLabel: durationLabel || '0:00',
+    thumbnail,
+    source: 'ytmusic',
+    ...(isAudio !== undefined ? { isAudio } : {}),
+  };
+}
+
+function parseTwoRowPlaylist(item: Record<string, unknown>): NormalizedPlaylist | null {
+  const nav = item.navigationEndpoint as Record<string, unknown> | undefined;
+  const browseId = (nav?.browseEndpoint as Record<string, unknown> | undefined)?.browseId;
+  const watchPlaylistId = (nav?.watchPlaylistEndpoint as Record<string, unknown> | undefined)?.playlistId;
+  const rawId = typeof watchPlaylistId === 'string'
+    ? watchPlaylistId
+    : typeof browseId === 'string' &&
+        (browseId.startsWith('VL') ||
+          browseId.startsWith('PL') ||
+          browseId.startsWith('RD') ||
+          browseId.startsWith('OLAK5uy_') ||
+          browseId.startsWith('MPREb_'))
+      ? browseId
+      : '';
+
+  if (!rawId || !PLAYLIST_ID_RE.test(rawId)) return null;
+
+  const title = extractText(item.title);
+  const subtitle = extractText(item.subtitle);
+  const thumbnail = pickLargestThumbnail(item.thumbnailRenderer);
+  if (!title || !thumbnail) return null;
+
+  return {
+    id: rawId,
+    title,
+    subtitle: subtitle || 'YouTube Music Collection',
+    thumbnail,
+  };
+}
+
+function extractContinuationToken(payload: Record<string, unknown>): string | null {
+  try {
+    const raw = JSON.stringify(payload);
+    const match = raw.match(/"continuation":"([^"]+)"/);
+    return match?.[1] ? decodeURIComponent(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractNamedPlaylistRows(pages: Record<string, unknown>[]): PlaylistRow[] {
+  const rowMap = new Map<string, { title: string; seenIds: Set<string>; items: NormalizedPlaylist[] }>();
+
+  for (const page of pages) {
+    const shelves = collectNodesByKey(page, 'musicCarouselShelfRenderer');
+    for (const shelf of shelves) {
+      const header = (shelf.header as Record<string, unknown> | undefined)
+        ?.musicCarouselShelfBasicHeaderRenderer as Record<string, unknown> | undefined;
+      const shelfTitle = extractText(header?.title).trim();
+      if (!shelfTitle) continue;
+
+      const contents = (shelf.contents as Array<Record<string, unknown>> | undefined) || [];
+      // Skip "Moods & genres" navigation button shelves (not playlist collections)
+      const hasOnlyNavButtons =
+        contents.length > 0 && contents.every((c) => Boolean(c.musicNavigationButtonRenderer));
+      if (hasOnlyNavButtons) continue;
+
+      const twoRows = contents
+        .map((c) => c.musicTwoRowItemRenderer as Record<string, unknown> | undefined)
+        .filter((node): node is Record<string, unknown> => Boolean(node));
+
+      if (twoRows.length === 0) continue;
+
+      const parsedItems: NormalizedPlaylist[] = [];
+      for (const node of twoRows) {
+        const pl = parseTwoRowPlaylist(node);
+        if (pl) parsedItems.push(pl);
+      }
+
+      if (parsedItems.length === 0) continue;
+
+      const key = shelfTitle.toLowerCase();
+      let bucket = rowMap.get(key);
+      if (!bucket) {
+        bucket = { title: shelfTitle, seenIds: new Set<string>(), items: [] };
+        rowMap.set(key, bucket);
+      }
+      for (const pl of parsedItems) {
+        if (!bucket.seenIds.has(pl.id)) {
+          bucket.seenIds.add(pl.id);
+          bucket.items.push(pl);
+        }
+      }
+    }
+  }
+
+  return Array.from(rowMap.entries()).map(([key, bucket]) => ({
+    id: `row-${key.replace(/[^a-z0-9]+/g, '-')}`,
+    title: bucket.title,
+    items: bucket.items,
+  }));
+}
+
+async function fetchYtMusicBrowse(
+  browseId: string,
+  visitorData?: string,
+  extraBody?: Record<string, unknown>
+): Promise<Record<string, unknown>> {
+  const client: Record<string, unknown> = {
+    clientName: 'WEB_REMIX',
+    clientVersion: '1.20241120.01.00',
+    hl: 'en',
+    gl: 'US',
+  };
+  if (visitorData) client.visitorData = visitorData;
+
+  const resp = await fetch('https://music.youtube.com/youtubei/v1/browse?prettyPrint=false', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    },
+    body: JSON.stringify({
+      context: { client },
+      browseId,
+      ...(extraBody || {}),
+    }),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!resp.ok) throw new Error(`YTMusic browse HTTP ${resp.status}`);
+  return (await resp.json()) as Record<string, unknown>;
+}
+
+async function fetchYtMusicContinuation(continuation: string, visitorData?: string): Promise<Record<string, unknown>> {
+  const client: Record<string, unknown> = {
+    clientName: 'WEB_REMIX',
+    clientVersion: '1.20241120.01.00',
+    hl: 'en',
+    gl: 'US',
+  };
+  if (visitorData) client.visitorData = visitorData;
+
+  const url = `https://music.youtube.com/youtubei/v1/browse?prettyPrint=false&continuation=${encodeURIComponent(continuation)}&ctoken=${encodeURIComponent(continuation)}&type=next`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    },
+    body: JSON.stringify({
+      context: { client },
+    }),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!resp.ok) throw new Error(`YTMusic continuation HTTP ${resp.status}`);
+  return (await resp.json()) as Record<string, unknown>;
+}
+
+async function executeYtMusicSearch(
+  query: string,
+  filter: string
+): Promise<{ tracks: NormalizedTrack[]; playlists: NormalizedPlaylist[]; artists: NormalizedArtist[] }> {
+  const paramsMap: Record<string, string> = {
+    songs: 'EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D',
+    albums: 'EgWKAQIYAWoKEAMQBBAJEAoQBQ%3D%3D',
+    playlists: 'EgWKAQIoAWoKEAMQBBAJEAoQBQ%3D%3D',
+    artists: 'EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D',
+  };
+  const body: Record<string, unknown> = {
+    context: {
+      client: {
+        clientName: 'WEB_REMIX',
+        clientVersion: '1.20241120.01.00',
+        hl: 'en',
+        gl: 'US',
+      },
+    },
+    query,
+  };
+  if (paramsMap[filter]) {
+    body.params = decodeURIComponent(paramsMap[filter]);
+  }
+
+  const resp = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(9000),
+  });
+  if (!resp.ok) throw new Error(`YTMusic search HTTP ${resp.status}`);
+  const data = (await resp.json()) as Record<string, unknown>;
+
+  const rawItems = collectNodesByKey(data, 'musicResponsiveListItemRenderer');
+  const seenTracks = new Set<string>();
+  const tracks: NormalizedTrack[] = [];
+  const playlists: NormalizedPlaylist[] = [];
+  const seenPlaylists = new Set<string>();
+  const artists: NormalizedArtist[] = [];
+  const seenArtists = new Set<string>();
+
+  for (const item of rawItems) {
+    const nav = item.navigationEndpoint as Record<string, unknown> | undefined;
+    const browseEp = nav?.browseEndpoint as Record<string, unknown> | undefined;
+    const browseId = browseEp?.browseId;
+    const pageType = (
+      (browseEp?.browseEndpointContextSupportedConfigs as Record<string, unknown> | undefined)
+        ?.browseEndpointContextMusicConfig as Record<string, unknown> | undefined
+    )?.pageType;
+
+    if (
+      typeof browseId === 'string' &&
+      ((browseId.startsWith('UC') && /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId)) ||
+        pageType === 'MUSIC_PAGE_TYPE_ARTIST')
+    ) {
+      const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+      const name = extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text).trim();
+      const rawSub = extractText((flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text).trim();
+      const subscriberText = rawSub
+        .replace(/^Artist\s*[•·-]\s*/i, '')
+        .replace(/^Artist$/i, '')
+        .trim();
+      const thumb = pickLargestThumbnail(item.thumbnail);
+      if (name && !seenArtists.has(browseId)) {
+        seenArtists.add(browseId);
+        artists.push({
+          id: browseId,
+          name,
+          thumbnail: thumb,
+          ...(subscriberText ? { subscriberText } : {}),
+        });
+      }
+      continue;
+    }
+
+    if (typeof browseId === 'string' && (browseId.startsWith('VL') || browseId.startsWith('PL') || browseId.startsWith('MPREb_'))) {
+      const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+      const title = extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text);
+      const subtitle = extractText((flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text);
+      const thumb = pickLargestThumbnail(item.thumbnail);
+      if (title && !seenPlaylists.has(browseId) && PLAYLIST_ID_RE.test(browseId)) {
+        seenPlaylists.add(browseId);
+        playlists.push({ id: browseId, title, subtitle: subtitle || 'Playlist', thumbnail: thumb });
+      }
+      continue;
+    }
+
+    const track = parseResponsiveTrack(item);
+    if (track && !seenTracks.has(track.id)) {
+      seenTracks.add(track.id);
+      if (filter === 'songs') {
+        track.isAudio = true;
+      }
+      tracks.push(track);
+    }
+  }
+
+  return { tracks, playlists, artists };
+}
+
+function prioritizeAudioTracks(tracks: NormalizedTrack[]): NormalizedTrack[] {
+  const audioTracks: NormalizedTrack[] = [];
+  const neutralTracks: NormalizedTrack[] = [];
+  const videoTracks: NormalizedTrack[] = [];
+  const seen = new Set<string>();
+
+  for (const t of tracks) {
+    if (seen.has(t.id)) continue;
+    seen.add(t.id);
+    if (t.isAudio === true) {
+      audioTracks.push(t);
+    } else if (t.isAudio === false) {
+      videoTracks.push(t);
+    } else {
+      neutralTracks.push(t);
+    }
+  }
+
+  return [...audioTracks, ...neutralTracks, ...videoTracks];
+}
+
+async function fetchYtMusicSearch(
+  query: string,
+  filter: string
+): Promise<{ tracks: NormalizedTrack[]; playlists: NormalizedPlaylist[]; artists: NormalizedArtist[] }> {
+  if (filter === 'all') {
+    const [songsOutcome, artistsOutcome, generalOutcome] = await Promise.allSettled([
+      executeYtMusicSearch(query, 'songs'),
+      executeYtMusicSearch(query, 'artists'),
+      executeYtMusicSearch(query, 'all'),
+    ]);
+
+    const songTracks = songsOutcome.status === 'fulfilled' ? songsOutcome.value.tracks : [];
+    const generalTracks = generalOutcome.status === 'fulfilled' ? generalOutcome.value.tracks : [];
+    const playlists = generalOutcome.status === 'fulfilled' ? generalOutcome.value.playlists : [];
+
+    const seenArtists = new Set<string>();
+    const artists: NormalizedArtist[] = [];
+    const addArtistList = (list: NormalizedArtist[]) => {
+      for (const a of list) {
+        if (!seenArtists.has(a.id)) {
+          seenArtists.add(a.id);
+          artists.push(a);
+        }
+      }
+    };
+    if (artistsOutcome.status === 'fulfilled') addArtistList(artistsOutcome.value.artists);
+    if (generalOutcome.status === 'fulfilled') addArtistList(generalOutcome.value.artists);
+
+    const qLower = query.trim().toLowerCase();
+    artists.sort((a, b) => {
+      const aIsProfile = (a.subscriberText || '').toLowerCase().startsWith('profile');
+      const bIsProfile = (b.subscriberText || '').toLowerCase().startsWith('profile');
+      if (aIsProfile !== bIsProfile) return aIsProfile ? 1 : -1;
+      const aExact = a.name.trim().toLowerCase() === qLower;
+      const bExact = b.name.trim().toLowerCase() === qLower;
+      if (aExact !== bExact) return aExact ? -1 : 1;
+      const aStarts = a.name.trim().toLowerCase().startsWith(qLower);
+      const bStarts = b.name.trim().toLowerCase().startsWith(qLower);
+      if (aStarts !== bStarts) return aStarts ? -1 : 1;
+      return 0;
+    });
+
+    if (songTracks.length === 0 && generalTracks.length === 0 && playlists.length === 0 && artists.length === 0) {
+      if (generalOutcome.status === 'rejected') throw generalOutcome.reason;
+      if (songsOutcome.status === 'rejected') throw songsOutcome.reason;
+    }
+
+    // Prioritize dedicated audio song results first, then general audio tracks, then video results
+    const tracks = prioritizeAudioTracks([...songTracks, ...generalTracks]);
+    return { tracks, playlists, artists: artists.slice(0, 8) };
+  }
+
+  const single = await executeYtMusicSearch(query, filter);
+  return {
+    tracks: prioritizeAudioTracks(single.tracks),
+    playlists: single.playlists,
+    artists: single.artists.slice(0, 8),
+  };
+}
+
+function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string | null): boolean {
+  try {
+    const parsed = new URL(candidateUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return false;
+    }
+    if (host.endsWith('.googlevideo.com')) return true;
+    if (configuredBase) {
+      const baseHost = new URL(configuredBase).hostname.toLowerCase();
+      if (host === baseHost) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+interface ResolvedStreamInfo {
+  videoId: string;
+  title: string;
+  uploader: string;
+  durationSeconds: number;
+  thumbnail: string;
+  audioUrl: string | null;
+  mimeType: string;
+  bitrate: number;
+  playbackMode: 'direct' | 'embed';
+  provider: string;
+}
+
+async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
+  const configuredBase = getConfiguredNewpipeBase();
+  const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
+
+  if (configuredBase) {
+    candidates.push({ name: 'configured_newpipe', url: configuredBase, withKey: true });
+  }
+  if (preset && PIPED_ALLOWLIST[preset]) {
+    candidates.push({ name: preset, url: PIPED_ALLOWLIST[preset], withKey: false });
+  }
+
+  for (const node of candidates) {
+    try {
+      const resp = await fetch(`${node.url}/streams/${videoId}`, {
+        headers: node.withKey ? buildNewpipeHeaders() : { Accept: 'application/json' },
+        signal: AbortSignal.timeout(5500),
+      });
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as {
+        title?: string;
+        uploader?: string;
+        duration?: number;
+        thumbnailUrl?: string;
+        audioStreams?: Array<{
+          url?: string;
+          mimeType?: string;
+          bitrate?: number;
+          audioTrackType?: string;
+        }>;
+      };
+      const streams = (json.audioStreams || [])
+        .filter((s) => typeof s.url === 'string' && isAllowedUpstreamAudioUrl(s.url, configuredBase))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+      const best = streams.find((s) => s.mimeType?.includes('mp4')) || streams[0];
+      if (best?.url) {
+        return {
+          videoId,
+          title: json.title || 'Unknown Track',
+          uploader: json.uploader || 'Unknown Artist',
+          durationSeconds: json.duration || 0,
+          thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          audioUrl: best.url,
+          mimeType: best.mimeType || 'audio/mp4',
+          bitrate: best.bitrate || 128000,
+          playbackMode: 'direct',
+          provider: node.name,
+        };
+      }
+    } catch {
+      // try next node
+    }
+  }
+
+  // Try direct Innertube player clients (works from desktop / residential IPs)
+  let visitorData = '';
+  try {
+    const vdResp = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: 'https://www.youtube.com' },
+      body: JSON.stringify({
+        context: { client: { clientName: 'WEB', clientVersion: '2.20250219.01.00', hl: 'en', gl: 'US' } },
+      }),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (vdResp.ok) {
+      const vdJson = (await vdResp.json()) as { responseContext?: { visitorData?: string } };
+      visitorData = vdJson.responseContext?.visitorData || '';
+    }
+  } catch {
+    // optional
+  }
+
+  const innertubeClients = [
+    {
+      name: 'innertube_android_vr',
+      id: '28',
+      version: '1.60.19',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32,
+      },
+    },
+    {
+      name: 'innertube_ios',
+      id: '5',
+      version: '20.10.4',
+      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.10.4',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+      },
+    },
+    {
+      name: 'innertube_android_music',
+      id: '21',
+      version: '8.05.51',
+      ua: 'com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip',
+      client: { clientName: 'ANDROID_MUSIC', clientVersion: '8.05.51', androidSdkVersion: 34 },
+    },
+  ];
+
+  for (const ic of innertubeClients) {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'User-Agent': ic.ua,
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+        'X-YouTube-Client-Name': ic.id,
+        'X-YouTube-Client-Version': ic.version,
+      };
+      if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+
+      const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          context: { client: { ...ic.client, hl: 'en', gl: 'US', ...(visitorData ? { visitorData } : {}) } },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!resp.ok) continue;
+      const pj = (await resp.json()) as {
+        playabilityStatus?: { status?: string };
+        videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+        streamingData?: {
+          adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        };
+      };
+      const audio = (pj.streamingData?.adaptiveFormats || [])
+        .filter((f) => f.mimeType?.startsWith('audio/') && typeof f.url === 'string' && isAllowedUpstreamAudioUrl(f.url, configuredBase))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+      const best = audio.find((f) => f.mimeType?.includes('mp4')) || audio[0];
+      if (best?.url) {
+        return {
+          videoId,
+          title: pj.videoDetails?.title || 'Unknown Track',
+          uploader: pj.videoDetails?.author || 'Unknown Artist',
+          durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
+          thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+          audioUrl: best.url,
+          mimeType: best.mimeType || 'audio/mp4',
+          bitrate: best.bitrate || 128000,
+          playbackMode: 'direct',
+          provider: ic.name,
+        };
+      }
+    } catch {
+      // fallback to embed
+    }
+  }
+
+  // Fallback: fetch track metadata from oEmbed so UI never stores or invents fake track data
+  let title = 'Track';
+  let uploader = 'YouTube Music';
+  try {
+    const oembedResp = await fetch(
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`,
+      { signal: AbortSignal.timeout(4000) }
+    );
+    if (oembedResp.ok) {
+      const oe = (await oembedResp.json()) as { title?: string; author_name?: string };
+      if (oe.title) title = oe.title;
+      if (oe.author_name) uploader = oe.author_name;
+    }
+  } catch {
+    // ignore oembed failure
+  }
+
+  return {
+    videoId,
+    title,
+    uploader,
+    durationSeconds: 0,
+    thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+    audioUrl: null,
+    mimeType: 'audio/mp4',
+    bitrate: 0,
+    playbackMode: 'embed',
+    provider: 'youtube_embed',
+  };
+}
+
+async function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json());
+
+  app.get('/api/newpipe/status', (_req, res) => {
+    const configuredBase = getConfiguredNewpipeBase();
+    res.json({
+      newpipeConfigured: Boolean(configuredBase),
+      apiKeyConfigured: Boolean(process.env.NEWPIPE_API_KEY?.trim()),
+      zeroServerStorage: true,
+      presets: Object.keys(PIPED_ALLOWLIST),
+    });
+  });
+
+  app.get('/api/newpipe/home', async (req, res) => {
+    try {
+      const batch = Number(req.query.batch || 1);
+      const configuredBase = getConfiguredNewpipeBase();
+      let newpipeTracks: NormalizedTrack[] = [];
+
+      if (configuredBase && batch === 1) {
+        try {
+          const npResp = await fetch(`${configuredBase}/trending?region=US`, {
+            headers: buildNewpipeHeaders(),
+            signal: AbortSignal.timeout(5500),
+          });
+          if (npResp.ok) {
+            const items = (await npResp.json()) as Array<{
+              url?: string;
+              title?: string;
+              uploaderName?: string;
+              duration?: number;
+              thumbnail?: string;
+            }>;
+            for (const item of items) {
+              const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = match?.[1];
+              if (id && VIDEO_ID_RE.test(id)) {
+                newpipeTracks.push({
+                  id,
+                  title: item.title || 'Untitled',
+                  artist: item.uploaderName || 'Unknown Artist',
+                  durationSeconds: item.duration || 0,
+                  durationLabel: formatSeconds(item.duration || 0),
+                  thumbnail: item.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                  source: 'newpipe',
+                });
+              }
+            }
+          }
+        } catch {
+          // fall through to live YouTube Music charts
+        }
+      }
+
+      const emptyObj = (): Record<string, unknown> => ({});
+      const pages: Record<string, unknown>[] = [];
+      let tracks: NormalizedTrack[] = [...newpipeTracks];
+      const seenTracks = new Set<string>(newpipeTracks.map((t) => t.id));
+      const playlistRows: PlaylistRow[] = [];
+
+      if (batch <= 1) {
+        const [usTopPlaylistPage, moodsGenresPage] = await Promise.all([
+          fetchYtMusicBrowse('VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks').catch(emptyObj),
+          fetchYtMusicBrowse('FEmusic_moods_and_genres').catch(emptyObj),
+        ]);
+
+        // Extract category buttons from Moods & Genres for US English playlist collections
+        const navButtons = collectNodesByKey(moodsGenresPage, 'musicNavigationButtonRenderer');
+        const findCategory = (name: string) => {
+          const match = navButtons.find(
+            (b) => extractText(b.buttonText).trim().toLowerCase() === name.toLowerCase()
+          );
+          const ep = (match?.clickCommand as Record<string, unknown> | undefined)
+            ?.browseEndpoint as Record<string, unknown> | undefined;
+          return typeof ep?.params === 'string' ? ep.params : null;
+        };
+
+        const popParams = findCategory('Pop');
+        const chillParams = findCategory('Chill');
+        const danceParams = findCategory('Dance & electronic');
+        const rockParams = findCategory('Rock') || findCategory('Party') || findCategory('Focus');
+
+        const [popPage, chillPage, dancePage, rockPage] = await Promise.all([
+          popParams
+            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: popParams }).catch(emptyObj)
+            : Promise.resolve(emptyObj()),
+          chillParams
+            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: chillParams }).catch(emptyObj)
+            : Promise.resolve(emptyObj()),
+          danceParams
+            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: danceParams }).catch(emptyObj)
+            : Promise.resolve(emptyObj()),
+          rockParams
+            ? fetchYtMusicBrowse('FEmusic_moods_and_genres_category', undefined, { params: rockParams }).catch(emptyObj)
+            : Promise.resolve(emptyObj()),
+        ]);
+
+        const usedRowTitles = new Set<string>();
+
+        // Row 1: Pop Hits (from YouTube Music Pop Featured playlists)
+        const popRows = extractNamedPlaylistRows([popPage]);
+        const popFeatured = popRows.find((r) => r.title.toLowerCase().includes('featured')) || popRows[0];
+        if (popFeatured && popFeatured.items.length > 0) {
+          playlistRows.push({
+            id: 'row-pop-hits',
+            title: 'Pop Hits',
+            items: popFeatured.items,
+          });
+          usedRowTitles.add(popFeatured.title.toLowerCase());
+        }
+
+        // Row 2: Feel-Good R&B (from YouTube Music Relaxing R&B & Soul)
+        const chillRows = extractNamedPlaylistRows([chillPage]);
+        const rnbRow =
+          chillRows.find((r) => r.title.toLowerCase().includes('r&b')) ||
+          chillRows.find((r) => r.title.toLowerCase().includes('soul')) ||
+          chillRows[0];
+        if (rnbRow && rnbRow.items.length > 0) {
+          playlistRows.push({
+            id: 'row-feel-good-rnb',
+            title: 'Feel-Good R&B',
+            items: rnbRow.items,
+          });
+          usedRowTitles.add(rnbRow.title.toLowerCase());
+        }
+
+        // Row 3: Dance & Electronic
+        const danceRows = extractNamedPlaylistRows([dancePage]);
+        const danceRow =
+          danceRows.find((r) => r.title.toLowerCase().includes('dance') || r.title.toLowerCase().includes('electronic')) ||
+          danceRows[0];
+        if (danceRow && danceRow.items.length > 0) {
+          playlistRows.push({
+            id: 'row-dance-electronic',
+            title: 'Dance & Electronic',
+            items: danceRow.items,
+          });
+          usedRowTitles.add(danceRow.title.toLowerCase());
+        }
+
+        // Row 4: Rock Essentials & Hits
+        const rockRows = extractNamedPlaylistRows([rockPage]);
+        const rockRow =
+          rockRows.find((r) => r.title.toLowerCase().includes('rock') || r.title.toLowerCase().includes('party')) ||
+          rockRows[0];
+        if (rockRow && rockRow.items.length > 0) {
+          playlistRows.push({
+            id: 'row-rock-hits',
+            title: 'Rock Essentials',
+            items: rockRow.items,
+          });
+          usedRowTitles.add(rockRow.title.toLowerCase());
+        }
+
+        // Backfill up to 4 rows from other discovered shelves if needed
+        if (playlistRows.length < 4) {
+          const allOtherRows = [
+            ...popRows,
+            ...chillRows,
+            ...danceRows,
+            ...rockRows,
+            ...extractNamedPlaylistRows([usTopPlaylistPage]),
+          ];
+          for (const cand of allOtherRows) {
+            if (playlistRows.length >= 4) break;
+            const normTitle = cand.title.toLowerCase();
+            if (!usedRowTitles.has(normTitle) && cand.items.length > 0) {
+              usedRowTitles.add(normTitle);
+              playlistRows.push(cand);
+            }
+          }
+        }
+
+        pages.push(usTopPlaylistPage, popPage, chillPage, dancePage, rockPage);
+      } else {
+        const usTrendingPage = await fetchYtMusicBrowse('VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM').catch(emptyObj);
+        pages.push(usTrendingPage);
+      }
+
+      const trackNodes = pages.flatMap((p) =>
+        collectNodesByKey(p, 'musicResponsiveListItemRenderer')
+      );
+      for (const node of trackNodes) {
+        const parsed = parseResponsiveTrack(node);
+        if (parsed && !seenTracks.has(parsed.id)) {
+          seenTracks.add(parsed.id);
+          tracks.push(parsed);
+        }
+      }
+
+      const seenPlaylists = new Set<string>();
+      const playlists: NormalizedPlaylist[] = [];
+      for (const row of playlistRows) {
+        for (const pl of row.items) {
+          if (!seenPlaylists.has(pl.id)) {
+            seenPlaylists.add(pl.id);
+            playlists.push(pl);
+          }
+        }
+      }
+
+      res.json({
+        tracks: tracks.slice(0, 48),
+        playlists: playlists.slice(0, 96),
+        playlistRows: playlistRows.slice(0, 4),
+        source: newpipeTracks.length > 0 ? 'newpipe' : 'ytmusic',
+        hasMore: false,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to load live music feed',
+      });
+    }
+  });
+
+  app.get('/api/newpipe/search', async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const filter = typeof req.query.filter === 'string' ? req.query.filter.trim() : 'all';
+    if (!q || q.length > 160) {
+      return res.status(400).json({ error: 'Search query must be between 1 and 160 characters.' });
+    }
+
+    try {
+      const configuredBase = getConfiguredNewpipeBase();
+      if (configuredBase) {
+        try {
+          const npFilter = filter === 'playlists' ? 'music_playlists' : 'music_songs';
+          const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+          const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+          const [npResp, npArtistsResp] = await Promise.all([
+            fetch(`${configuredBase}/search?q=${encodeURIComponent(q)}&filter=${npFilter}${keyQuery}`, {
+              headers: buildNewpipeHeaders(),
+              signal: AbortSignal.timeout(5500),
+            }),
+            filter === 'all' || filter === 'artists'
+              ? fetch(`${configuredBase}/search?q=${encodeURIComponent(q)}&filter=channels${keyQuery}`, {
+                  headers: buildNewpipeHeaders(),
+                  signal: AbortSignal.timeout(4500),
+                }).catch(() => null)
+              : Promise.resolve(null),
+          ]);
+
+          const artists: NormalizedArtist[] = [];
+          if (npArtistsResp?.ok) {
+            const aj = (await npArtistsResp.json()) as {
+              items?: Array<{
+                url?: string;
+                name?: string;
+                thumbnail?: string;
+                avatarUrl?: string;
+                subscribers?: number;
+              }>;
+            };
+            for (const ch of aj.items || []) {
+              const chMatch = ch.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
+              const chId = chMatch?.[1];
+              if (chId && ch.name) {
+                const subText =
+                  typeof ch.subscribers === 'number' && ch.subscribers > 0
+                    ? `${new Intl.NumberFormat('en', { notation: 'compact' }).format(ch.subscribers)} subscribers`
+                    : undefined;
+                artists.push({
+                  id: chId,
+                  name: ch.name,
+                  thumbnail: upgradeThumbnailUrl(ch.avatarUrl || ch.thumbnail || ''),
+                  ...(subText ? { subscriberText: subText } : {}),
+                });
+              }
+            }
+          }
+
+          if (npResp.ok) {
+            const json = (await npResp.json()) as {
+              items?: Array<{
+                url?: string;
+                title?: string;
+                name?: string;
+                uploaderName?: string;
+                duration?: number;
+                thumbnail?: string;
+                type?: string;
+              }>;
+            };
+            const tracks: NormalizedTrack[] = [];
+            const playlists: NormalizedPlaylist[] = [];
+            for (const item of json.items || []) {
+              const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = match?.[1];
+              if (id && VIDEO_ID_RE.test(id)) {
+                const isVideoItem = item.type === 'video' && npFilter !== 'music_songs';
+                tracks.push({
+                  id,
+                  title: item.title || item.name || 'Untitled',
+                  artist: item.uploaderName || 'Unknown Artist',
+                  durationSeconds: item.duration || 0,
+                  durationLabel: formatSeconds(item.duration || 0),
+                  thumbnail: upgradeThumbnailUrl(item.thumbnail || '', id),
+                  source: 'newpipe',
+                  isAudio: !isVideoItem,
+                });
+              }
+            }
+            if (tracks.length > 0 || playlists.length > 0 || artists.length > 0) {
+              return res.json({
+                tracks: prioritizeAudioTracks(tracks),
+                playlists,
+                artists: artists.slice(0, 8),
+                source: 'newpipe',
+              });
+            }
+          }
+        } catch {
+          // fallback to direct YouTube Music search
+        }
+      }
+
+      const result = await fetchYtMusicSearch(q, filter);
+      res.json({ ...result, source: 'ytmusic' });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Search request failed',
+      });
+    }
+  });
+
+  app.get('/api/newpipe/playlist/:playlistId', async (req, res) => {
+    const playlistId = req.params.playlistId?.trim() || '';
+    if (!PLAYLIST_ID_RE.test(playlistId)) {
+      return res.status(400).json({ error: 'Invalid playlist ID' });
+    }
+    const cleanListId = playlistId.startsWith('VL') ? playlistId.slice(2) : playlistId;
+    const browseId =
+      playlistId.startsWith('VL') || playlistId.startsWith('MPREb_')
+        ? playlistId
+        : `VL${playlistId}`;
+
+    const extractAnyText = (node: unknown): string => {
+      if (typeof node === 'string') return node;
+      if (!node || typeof node !== 'object') return '';
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.content === 'string') return rec.content;
+      return extractText(rec);
+    };
+
+    const pickLargestImageFromSources = (container: unknown, fallbackVideoId?: string): string => {
+      if (container && typeof container === 'object') {
+        const rec = container as Record<string, unknown>;
+        const sources = Array.isArray(rec.sources)
+          ? (rec.sources as Array<{ url?: string; width?: number }>)
+          : undefined;
+        if (sources && sources.length > 0) {
+          const sorted = [...sources].sort((a, b) => (b.width || 0) - (a.width || 0));
+          const found = sorted.find((s) => typeof s.url === 'string' && s.url.startsWith('https://'))?.url;
+          if (found) return upgradeThumbnailUrl(found, fallbackVideoId);
+        }
+      }
+      return pickLargestThumbnail(container, fallbackVideoId);
+    };
+
+    const parsePlaylistVideoRenderer = (item: Record<string, unknown>): NormalizedTrack | null => {
+      const videoId = typeof item.videoId === 'string' ? item.videoId : '';
+      if (!VIDEO_ID_RE.test(videoId)) return null;
+      const title = extractAnyText(item.title).trim();
+      if (!title) return null;
+      const artist =
+        extractAnyText(item.shortBylineText).trim() ||
+        extractAnyText(item.longBylineText).trim() ||
+        'Unknown Artist';
+      const durText = extractAnyText(item.lengthText).trim();
+      const durSec =
+        Number(item.lengthSeconds || 0) || (durText ? parseDurationToSeconds(durText) : 0);
+      const thumbnail = pickLargestThumbnail(item.thumbnail, videoId);
+      return {
+        id: videoId,
+        title,
+        artist,
+        durationSeconds: durSec,
+        durationLabel: durText || formatSeconds(durSec),
+        thumbnail,
+        source: 'ytmusic',
+      };
+    };
+
+    const parseLockupViewModelTrack = (lvm: Record<string, unknown>): NormalizedTrack | null => {
+      const contentType = typeof lvm.contentType === 'string' ? lvm.contentType : '';
+      if (
+        contentType &&
+        contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO' &&
+        contentType !== 'LOCKUP_CONTENT_TYPE_GENERIC_VIDEO'
+      ) {
+        return null;
+      }
+
+      const rendererCtx = lvm.rendererContext as Record<string, unknown> | undefined;
+      const cmdCtx = rendererCtx?.commandContext as Record<string, unknown> | undefined;
+      const onTap = cmdCtx?.onTap as Record<string, unknown> | undefined;
+      const innertubeCmd = onTap?.innertubeCommand as Record<string, unknown> | undefined;
+      const watchEndpoint = innertubeCmd?.watchEndpoint as Record<string, unknown> | undefined;
+      const videoId =
+        (typeof lvm.contentId === 'string' && VIDEO_ID_RE.test(lvm.contentId) ? lvm.contentId : '') ||
+        (typeof watchEndpoint?.videoId === 'string' && VIDEO_ID_RE.test(watchEndpoint.videoId)
+          ? watchEndpoint.videoId
+          : '');
+      if (!videoId) return null;
+
+      const metaContainer = lvm.metadata as Record<string, unknown> | undefined;
+      const lockupMeta = metaContainer?.lockupMetadataViewModel as Record<string, unknown> | undefined;
+      const title = extractAnyText(lockupMeta?.title).trim();
+      if (!title) return null;
+
+      let artist = 'Unknown Artist';
+      const contentMeta = (lockupMeta?.metadata as Record<string, unknown> | undefined)
+        ?.contentMetadataViewModel as Record<string, unknown> | undefined;
+      const rows = (contentMeta?.metadataRows as Array<Record<string, unknown>> | undefined) || [];
+      for (const row of rows) {
+        const parts = (row.metadataParts as Array<Record<string, unknown>> | undefined) || [];
+        for (const part of parts) {
+          const candidate = extractAnyText(part.text).trim();
+          if (
+            candidate &&
+            !/\bviews?\b/i.test(candidate) &&
+            !/\bago\b/i.test(candidate) &&
+            !/^\d{1,2}:\d{2}(:\d{2})?$/.test(candidate) &&
+            !/^[\d.,]+[KMB]?\s*$/i.test(candidate)
+          ) {
+            artist = candidate;
+            break;
+          }
+        }
+        if (artist !== 'Unknown Artist') break;
+      }
+
+      let durText = '';
+      const contentImage = lvm.contentImage as Record<string, unknown> | undefined;
+      const tvm = contentImage?.thumbnailViewModel as Record<string, unknown> | undefined;
+      const overlays = (tvm?.overlays as Array<Record<string, unknown>> | undefined) || [];
+      for (const ov of overlays) {
+        const bottom = ov.thumbnailBottomOverlayViewModel as Record<string, unknown> | undefined;
+        const badges = (bottom?.badges as Array<Record<string, unknown>> | undefined) || [];
+        for (const badge of badges) {
+          const text = (badge.thumbnailBadgeViewModel as Record<string, unknown> | undefined)?.text;
+          if (typeof text === 'string' && /^\d{1,2}:\d{2}(:\d{2})?$/.test(text.trim())) {
+            durText = text.trim();
+            break;
+          }
+        }
+        if (durText) break;
+      }
+
+      const durSec = durText ? parseDurationToSeconds(durText) : 0;
+      const thumbnail = pickLargestImageFromSources(tvm?.image, videoId);
+
+      return {
+        id: videoId,
+        title,
+        artist,
+        durationSeconds: durSec,
+        durationLabel: durText || formatSeconds(durSec),
+        thumbnail,
+        source: 'ytmusic',
+      };
+    };
+
+    const collectWebHeaderAndTracks = (
+      ytData: Record<string, unknown>,
+      state: {
+        title: string;
+        subtitle: string;
+        thumbnail: string;
+        seen: Set<string>;
+        tracks: NormalizedTrack[];
+      }
+    ) => {
+      const plHeaders = collectNodesByKey(ytData, 'playlistHeaderRenderer');
+      for (const h of plHeaders) {
+        if (!state.title) state.title = extractAnyText(h.title).trim();
+        if (!state.subtitle) {
+          state.subtitle =
+            extractAnyText(h.ownerText).trim() || extractAnyText(h.descriptionText).trim();
+        }
+        if (!state.thumbnail) {
+          state.thumbnail = pickLargestThumbnail(
+            (h.playlistHeaderBanner as Record<string, unknown> | undefined)
+              ?.heroPlaylistThumbnailRenderer || h.thumbnail
+          );
+        }
+      }
+
+      const pageHeaders = collectNodesByKey(ytData, 'pageHeaderRenderer');
+      for (const h of pageHeaders) {
+        if (!state.title && typeof h.pageTitle === 'string') {
+          state.title = h.pageTitle.trim();
+        }
+        const vm = (h.content as Record<string, unknown> | undefined)?.pageHeaderViewModel as
+          | Record<string, unknown>
+          | undefined;
+        if (vm) {
+          if (!state.title) {
+            const dynTitle = (vm.title as Record<string, unknown> | undefined)
+              ?.dynamicTextViewModel as Record<string, unknown> | undefined;
+            state.title = extractAnyText(dynTitle?.text).trim();
+          }
+          if (!state.subtitle) {
+            const metaVm = (vm.metadata as Record<string, unknown> | undefined)
+              ?.contentMetadataViewModel as Record<string, unknown> | undefined;
+            const rows = (metaVm?.metadataRows as Array<Record<string, unknown>> | undefined) || [];
+            for (const row of rows) {
+              const parts = (row.metadataParts as Array<Record<string, unknown>> | undefined) || [];
+              for (const part of parts) {
+                const avatarText = extractAnyText(
+                  ((part.avatarStack as Record<string, unknown> | undefined)
+                    ?.avatarStackViewModel as Record<string, unknown> | undefined)?.text
+                ).trim();
+                const plainText = extractAnyText(part.text).trim();
+                const picked = avatarText || plainText;
+                if (picked) {
+                  state.subtitle = picked.replace(/^by\s+/i, '').trim();
+                  break;
+                }
+              }
+              if (state.subtitle) break;
+            }
+          }
+          if (!state.thumbnail) {
+            const heroImg = (vm.heroImage as Record<string, unknown> | undefined)
+              ?.contentPreviewImageViewModel as Record<string, unknown> | undefined;
+            state.thumbnail = pickLargestImageFromSources(heroImg?.image);
+          }
+        }
+      }
+
+      for (const item of collectNodesByKey(ytData, 'playlistVideoRenderer')) {
+        const parsed = parsePlaylistVideoRenderer(item);
+        if (parsed && !state.seen.has(parsed.id)) {
+          state.seen.add(parsed.id);
+          state.tracks.push(parsed);
+        }
+      }
+
+      for (const lvm of collectNodesByKey(ytData, 'lockupViewModel')) {
+        const parsed = parseLockupViewModelTrack(lvm);
+        if (parsed && !state.seen.has(parsed.id)) {
+          state.seen.add(parsed.id);
+          state.tracks.push(parsed);
+        }
+      }
+    };
+
+    try {
+      const state = {
+        seen: new Set<string>(),
+        tracks: [] as NormalizedTrack[],
+        title: '',
+        subtitle: '',
+        thumbnail: '',
+      };
+
+      // 1. Try YouTube Music browse first (+ up to 3 continuations for large playlists)
+      const ytmData = await fetchYtMusicBrowse(browseId).catch(() => null);
+      if (ytmData) {
+        const headers = [
+          ...collectNodesByKey(ytmData, 'musicResponsiveHeaderRenderer'),
+          ...collectNodesByKey(ytmData, 'musicDetailHeaderRenderer'),
+          ...collectNodesByKey(ytmData, 'musicEditablePlaylistDetailHeaderRenderer'),
+        ];
+        for (const h of headers) {
+          if (!state.title) state.title = extractAnyText(h.title).trim();
+          if (!state.subtitle) {
+            state.subtitle =
+              extractAnyText(h.subtitle).trim() ||
+              extractAnyText(h.description).trim() ||
+              extractAnyText(h.straplineTextOne).trim();
+          }
+          if (!state.thumbnail) {
+            state.thumbnail = pickLargestThumbnail(h.thumbnail || h.foregroundThumbnail);
+          }
+        }
+
+        let currentYtmPage: Record<string, unknown> | null = ytmData;
+        for (let pageIdx = 0; pageIdx < 4 && currentYtmPage; pageIdx++) {
+          const rawItems = collectNodesByKey(currentYtmPage, 'musicResponsiveListItemRenderer');
+          for (const item of rawItems) {
+            const parsed = parseResponsiveTrack(item);
+            if (parsed && !state.seen.has(parsed.id)) {
+              state.seen.add(parsed.id);
+              state.tracks.push(parsed);
+            }
+          }
+          const nextCont = extractContinuationToken(currentYtmPage);
+          if (!nextCont || state.tracks.length === 0 || state.tracks.length >= 400) break;
+          currentYtmPage = await fetchYtMusicContinuation(nextCont).catch(() => null);
+        }
+      }
+
+      // 2. Standard YouTube WEB browse (handles non-music playlists, user playlists, lockupViewModel)
+      if (state.tracks.length === 0) {
+        const postYtWebBrowse = async (payload: Record<string, unknown>) => {
+          const resp = await fetch('https://www.youtube.com/youtubei/v1/browse?prettyPrint=false', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept-Language': 'en-US,en;q=0.9',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            },
+            body: JSON.stringify({
+              context: {
+                client: {
+                  clientName: 'WEB',
+                  clientVersion: '2.20241120.01.00',
+                  hl: 'en',
+                  gl: 'US',
+                },
+              },
+              ...payload,
+            }),
+            signal: AbortSignal.timeout(9000),
+          }).catch(() => null);
+          if (!resp?.ok) return null;
+          return (await resp.json()) as Record<string, unknown>;
+        };
+
+        let ytPage = await postYtWebBrowse({
+          browseId: browseId.startsWith('VL') ? browseId : `VL${cleanListId}`,
+        });
+        for (let pageIdx = 0; pageIdx < 4 && ytPage; pageIdx++) {
+          const beforeCount: number = state.tracks.length;
+          collectWebHeaderAndTracks(ytPage, state);
+          if (state.tracks.length === beforeCount && pageIdx > 0) break;
+          const contItems = collectNodesByKey(ytPage, 'continuationCommand');
+          const nextToken =
+            typeof contItems[0]?.token === 'string'
+              ? contItems[0].token
+              : extractContinuationToken(ytPage);
+          if (!nextToken || state.tracks.length === 0 || state.tracks.length >= 400) break;
+          ytPage = await postYtWebBrowse({ continuation: nextToken });
+        }
+      }
+
+      // 3. YouTube WEB /youtubei/v1/next (essential for Mixes & Radios starting with RD...)
+      if (state.tracks.length === 0) {
+        const nextResp = await fetch('https://www.youtube.com/youtubei/v1/next?prettyPrint=false', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          },
+          body: JSON.stringify({
+            context: {
+              client: {
+                clientName: 'WEB',
+                clientVersion: '2.20241120.01.00',
+                hl: 'en',
+                gl: 'US',
+              },
+            },
+            playlistId: cleanListId,
+          }),
+          signal: AbortSignal.timeout(9000),
+        }).catch(() => null);
+
+        if (nextResp?.ok) {
+          const nextData = (await nextResp.json()) as Record<string, unknown>;
+          const panelPlaylists = collectNodesByKey(nextData, 'playlistPanelRenderer');
+          for (const pl of panelPlaylists) {
+            if (!state.title) state.title = extractAnyText(pl.titleText || pl.title).trim();
+            if (!state.subtitle) state.subtitle = extractAnyText(pl.ownerName).trim();
+          }
+          for (const item of collectNodesByKey(nextData, 'playlistPanelVideoRenderer')) {
+            const parsed = parsePlaylistVideoRenderer(item);
+            if (parsed && !state.seen.has(parsed.id)) {
+              state.seen.add(parsed.id);
+              state.tracks.push(parsed);
+            }
+          }
+        }
+      }
+
+      // 4. YouTube webpage ytInitialData HTML fallback
+      if (state.tracks.length === 0) {
+        try {
+          const htmlResp = await fetch(
+            `https://www.youtube.com/playlist?list=${encodeURIComponent(cleanListId)}&hl=en`,
+            {
+              headers: {
+                'Accept-Language': 'en-US,en;q=0.9',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              },
+              signal: AbortSignal.timeout(9000),
+            }
+          );
+          if (htmlResp.ok) {
+            const html = await htmlResp.text();
+            const match = html.match(/var\s+ytInitialData\s*=\s*(\{[\s\S]*?\});\s*<\/script>/);
+            if (match?.[1]) {
+              const initialData = JSON.parse(match[1]) as Record<string, unknown>;
+              collectWebHeaderAndTracks(initialData, state);
+            }
+          }
+        } catch {
+          // ignore HTML parse failure
+        }
+      }
+
+      // 5. Invidious public API fallback
+      if (state.tracks.length === 0) {
+        for (const invBase of ['https://inv.nadeko.net', 'https://yewtu.be']) {
+          try {
+            const invResp = await fetch(
+              `${invBase}/api/v1/playlists/${encodeURIComponent(cleanListId)}`,
+              {
+                headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' },
+                signal: AbortSignal.timeout(6500),
+              }
+            );
+            if (!invResp.ok) continue;
+            const ct = invResp.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) continue;
+            const json = (await invResp.json()) as {
+              title?: string;
+              author?: string;
+              playlistThumbnail?: string;
+              videos?: Array<{
+                videoId?: string;
+                title?: string;
+                author?: string;
+                lengthSeconds?: number;
+                videoThumbnails?: Array<{ url?: string; width?: number }>;
+              }>;
+            };
+            if (!state.title && json.title) state.title = json.title.trim();
+            if (!state.subtitle && json.author) state.subtitle = json.author.trim();
+            if (!state.thumbnail && json.playlistThumbnail?.startsWith('https://')) {
+              state.thumbnail = upgradeThumbnailUrl(json.playlistThumbnail);
+            }
+            for (const v of json.videos || []) {
+              const id = v.videoId?.trim() || '';
+              if (!VIDEO_ID_RE.test(id) || state.seen.has(id)) continue;
+              state.seen.add(id);
+              const dur = Number(v.lengthSeconds || 0);
+              const thumbCandidate =
+                (v.videoThumbnails || []).find((t) => t.url?.startsWith('https://'))?.url || '';
+              state.tracks.push({
+                id,
+                title: v.title?.trim() || 'Untitled Track',
+                artist: v.author?.trim() || 'Unknown Artist',
+                durationSeconds: dur,
+                durationLabel: formatSeconds(dur),
+                thumbnail: upgradeThumbnailUrl(thumbCandidate, id),
+                source: 'ytmusic',
+              });
+            }
+            if (state.tracks.length > 0) break;
+          } catch {
+            // try next Invidious instance
+          }
+        }
+      }
+
+      // 6. Fallback to public Piped mirrors if still empty
+      if (state.tracks.length === 0) {
+        for (const base of [
+          PIPED_ALLOWLIST.piped_private,
+          PIPED_ALLOWLIST.piped_adminforge,
+          PIPED_ALLOWLIST.piped_kavin,
+        ]) {
+          try {
+            const pipedResp = await fetch(`${base}/playlists/${encodeURIComponent(cleanListId)}`, {
+              headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' },
+              signal: AbortSignal.timeout(5500),
+            });
+            if (!pipedResp.ok) continue;
+            const json = (await pipedResp.json()) as {
+              name?: string;
+              uploader?: string;
+              thumbnailUrl?: string;
+              relatedStreams?: Array<{
+                url?: string;
+                title?: string;
+                uploaderName?: string;
+                duration?: number;
+                thumbnail?: string;
+              }>;
+            };
+            if (!state.title && json.name) state.title = json.name.trim();
+            if (!state.subtitle && json.uploader) state.subtitle = json.uploader.trim();
+            if (!state.thumbnail && json.thumbnailUrl) {
+              state.thumbnail = upgradeThumbnailUrl(json.thumbnailUrl);
+            }
+            for (const s of json.relatedStreams || []) {
+              const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = m?.[1];
+              if (!id || !VIDEO_ID_RE.test(id) || state.seen.has(id)) continue;
+              state.seen.add(id);
+              const dur = Number(s.duration || 0);
+              state.tracks.push({
+                id,
+                title: s.title || 'Untitled Track',
+                artist: s.uploaderName || 'Unknown Artist',
+                durationSeconds: dur,
+                durationLabel: formatSeconds(dur),
+                thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
+                source: 'newpipe',
+              });
+            }
+            if (state.tracks.length > 0) break;
+          } catch {
+            // try next mirror
+          }
+        }
+      }
+
+      if (!state.thumbnail && state.tracks[0]?.thumbnail) {
+        state.thumbnail = state.tracks[0].thumbnail;
+      }
+
+      res.json({
+        id: cleanListId,
+        title: state.title || 'YouTube Playlist',
+        subtitle: state.subtitle || 'Imported from YouTube',
+        thumbnail: state.thumbnail,
+        tracks: state.tracks,
+      });
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : 'Playlist load failed' });
+    }
+  });
+
+  app.get('/api/newpipe/suggestions/:videoId', async (req, res) => {
+    const videoId = req.params.videoId?.trim() || '';
+    if (!VIDEO_ID_RE.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
+    const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const hintTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const hintArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+
+    const seen = new Set<string>([videoId]);
+    const tracks: NormalizedTrack[] = [];
+    let resolvedSource = 'ytmusic_radio';
+
+    const pushUnique = (candidate: NormalizedTrack | null) => {
+      if (!candidate || !VIDEO_ID_RE.test(candidate.id) || seen.has(candidate.id)) return;
+      seen.add(candidate.id);
+      tracks.push(candidate);
+    };
+
+    const extractAnyText = (node: unknown): string => {
+      if (typeof node === 'string') return node;
+      if (!node || typeof node !== 'object') return '';
+      const rec = node as Record<string, unknown>;
+      if (typeof rec.content === 'string') return rec.content;
+      return extractText(rec);
+    };
+
+    const cleanArtistText = (raw: string): string => {
+      const firstPart = raw.split('•')[0]?.trim() || raw.trim();
+      return firstPart || 'Unknown Artist';
+    };
+
+    const parsePanelItem = (item: Record<string, unknown>): NormalizedTrack | null => {
+      const id = typeof item.videoId === 'string' ? item.videoId.trim() : '';
+      if (!VIDEO_ID_RE.test(id)) return null;
+      const title = extractAnyText(item.title).trim();
+      if (!title) return null;
+      const rawArtist =
+        extractAnyText(item.shortBylineText).trim() ||
+        extractAnyText(item.longBylineText).trim() ||
+        'Unknown Artist';
+      const durText = extractAnyText(item.lengthText).trim();
+      const durSec =
+        Number(item.lengthSeconds || 0) || (durText ? parseDurationToSeconds(durText) : 0);
+      return {
+        id,
+        title,
+        artist: cleanArtistText(rawArtist),
+        durationSeconds: durSec,
+        durationLabel: durText || formatSeconds(durSec),
+        thumbnail: pickLargestThumbnail(item.thumbnail, id),
+        source: 'ytmusic',
+      };
+    };
+
+    try {
+      const configuredBase = getConfiguredNewpipeBase();
+      const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+      const newpipeHeaders = buildNewpipeHeaders();
+
+      // 1. Configured NewPipe API /streams/:videoId (relatedStreams) & radio playlist with NEWPIPE_API_KEY
+      if (configuredBase) {
+        const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+        try {
+          const npResp = await fetch(`${configuredBase}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
+            headers: newpipeHeaders,
+            signal: AbortSignal.timeout(5500),
+          });
+          if (npResp.ok) {
+            const json = (await npResp.json()) as {
+              relatedStreams?: Array<{
+                url?: string;
+                title?: string;
+                uploaderName?: string;
+                duration?: number;
+                thumbnail?: string;
+                type?: string;
+              }>;
+            };
+            for (const s of json.relatedStreams || []) {
+              if (s.type && s.type !== 'stream') continue;
+              const match = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = match?.[1];
+              if (!id) continue;
+              const dur = Number(s.duration || 0);
+              pushUnique({
+                id,
+                title: s.title?.trim() || 'Untitled Track',
+                artist: s.uploaderName?.trim() || 'Unknown Artist',
+                durationSeconds: dur,
+                durationLabel: formatSeconds(dur),
+                thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
+                source: 'newpipe',
+              });
+            }
+            if (tracks.length > 0) {
+              resolvedSource = 'newpipe_api';
+            }
+          }
+        } catch {
+          // continue to YouTube Music Up Next
+        }
+      }
+
+      // 2. YouTube Music WEB_REMIX /youtubei/v1/next (Up Next / Radio mix: RDAMVM + videoId)
+      if (tracks.length < 10) {
+        try {
+          const ytmResp = await fetch('https://music.youtube.com/youtubei/v1/next?prettyPrint=false', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept-Language': 'en-US,en;q=0.9',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            },
+            body: JSON.stringify({
+              context: {
+                client: {
+                  clientName: 'WEB_REMIX',
+                  clientVersion: '1.20241120.01.00',
+                  hl: 'en',
+                  gl: 'US',
+                },
+              },
+              videoId,
+              playlistId: `RDAMVM${videoId}`,
+              isAudioOnly: true,
+            }),
+            signal: AbortSignal.timeout(7000),
+          });
+          if (ytmResp.ok) {
+            const ytmData = (await ytmResp.json()) as Record<string, unknown>;
+            for (const item of collectNodesByKey(ytmData, 'playlistPanelVideoRenderer')) {
+              pushUnique(parsePanelItem(item));
+            }
+          }
+        } catch {
+          // fall through to standard YouTube /next
+        }
+      }
+
+      // 3. Standard YouTube WEB /youtubei/v1/next (handles RD + videoId radio & Up Next panel)
+      if (tracks.length === 0) {
+        try {
+          const webResp = await fetch('https://www.youtube.com/youtubei/v1/next?prettyPrint=false', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept-Language': 'en-US,en;q=0.9',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            },
+            body: JSON.stringify({
+              context: {
+                client: {
+                  clientName: 'WEB',
+                  clientVersion: '2.20241120.01.00',
+                  hl: 'en',
+                  gl: 'US',
+                },
+              },
+              videoId,
+              playlistId: `RD${videoId}`,
+            }),
+            signal: AbortSignal.timeout(7000),
+          });
+          if (webResp.ok) {
+            const webData = (await webResp.json()) as Record<string, unknown>;
+            for (const item of collectNodesByKey(webData, 'playlistPanelVideoRenderer')) {
+              pushUnique(parsePanelItem(item));
+            }
+            for (const item of collectNodesByKey(webData, 'compactVideoRenderer')) {
+              pushUnique(parsePanelItem(item));
+            }
+            if (tracks.length > 0) resolvedSource = 'youtube_next';
+          }
+        } catch {
+          // continue to Piped mirrors
+        }
+      }
+
+      // 4. Piped mirrors /streams/:videoId (with optional NEWPIPE_API_KEY)
+      if (tracks.length === 0) {
+        const orderedMirrors = [
+          ...(preset && PIPED_ALLOWLIST[preset] ? [PIPED_ALLOWLIST[preset]] : []),
+          PIPED_ALLOWLIST.piped_private,
+          PIPED_ALLOWLIST.piped_adminforge,
+          PIPED_ALLOWLIST.piped_kavin,
+        ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
+
+        const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+        for (const base of orderedMirrors) {
+          try {
+            const pResp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
+              headers: newpipeHeaders,
+              signal: AbortSignal.timeout(5000),
+            });
+            if (!pResp.ok) continue;
+            const json = (await pResp.json()) as {
+              relatedStreams?: Array<{
+                url?: string;
+                title?: string;
+                uploaderName?: string;
+                duration?: number;
+                thumbnail?: string;
+                type?: string;
+              }>;
+            };
+            for (const s of json.relatedStreams || []) {
+              if (s.type && s.type !== 'stream') continue;
+              const match = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = match?.[1];
+              if (!id) continue;
+              const dur = Number(s.duration || 0);
+              pushUnique({
+                id,
+                title: s.title?.trim() || 'Untitled Track',
+                artist: s.uploaderName?.trim() || 'Unknown Artist',
+                durationSeconds: dur,
+                durationLabel: formatSeconds(dur),
+                thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
+                source: 'newpipe',
+              });
+            }
+            if (tracks.length > 0) {
+              resolvedSource = 'piped_related';
+              break;
+            }
+          } catch {
+            // try next mirror
+          }
+        }
+      }
+
+      // 5. Artist-based fallback search if still empty
+      if (tracks.length === 0 && (hintArtist || hintTitle)) {
+        try {
+          const searchRes = await fetchYtMusicSearch(hintArtist || hintTitle, 'songs');
+          for (const t of searchRes.tracks) {
+            pushUnique(t);
+          }
+          if (tracks.length > 0) resolvedSource = 'ytmusic_artist_mix';
+        } catch {
+          // ignore
+        }
+      }
+
+      res.json({
+        videoId,
+        tracks: tracks.slice(0, 25),
+        source: resolvedSource,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Queue suggestion lookup failed',
+      });
+    }
+  });
+
+  // Cached anonymous desktop token for Musixmatch
+  let cachedMxmToken: { token: string; expiresAt: number } | null = null;
+
+  async function getMusixmatchToken(): Promise<string | null> {
+    const envToken = process.env.MUSIXMATCH_USER_TOKEN?.trim();
+    if (envToken) return envToken;
+    if (cachedMxmToken && cachedMxmToken.expiresAt > Date.now()) {
+      return cachedMxmToken.token;
+    }
+    try {
+      const guid = crypto.randomUUID();
+      const resp = await fetch(
+        `https://apic-desktop.musixmatch.com/ws/1.1/token.get?app_id=web-desktop-app-v1.0&guid=${encodeURIComponent(guid)}`,
+        {
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(5500),
+        }
+      );
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as {
+        message?: { header?: { status_code?: number }; body?: { user_token?: string } };
+      };
+      const tok = json?.message?.body?.user_token;
+      if (tok && tok !== 'UpgradeOnlyUpgradeOnlyUpgradeOnlyUpgradeOnly') {
+        cachedMxmToken = { token: tok, expiresAt: Date.now() + 10 * 60 * 1000 };
+        return tok;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  function formatLrcTimestamp(ms: number): string {
+    const safeMs = Math.max(0, ms);
+    const totalSec = Math.floor(safeMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    const centis = Math.floor((safeMs % 1000) / 10);
+    return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}]`;
+  }
+
+  function decodeKrcToLrc(base64Content: string): { synced: string | null; plain: string | null } {
+    const rawBuf = Buffer.from(base64Content, 'base64');
+    if (rawBuf.length <= 4) return { synced: null, plain: null };
+
+    // Verify krc1 header or decode XOR payload
+    const key = [0x40, 0x37, 0x70, 0x32, 0x72, 0x41, 0x24, 0x6d, 0x2d, 0x72, 0x40, 0x72, 0x54, 0x26, 0x5f, 0x23];
+    const hasHeader = rawBuf.subarray(0, 4).toString('ascii') === 'krc1';
+    const encoded = hasHeader ? rawBuf.subarray(4) : rawBuf;
+    const xored = Buffer.allocUnsafe(encoded.length);
+    for (let i = 0; i < encoded.length; i++) {
+      xored[i] = encoded[i] ^ key[i % key.length];
+    }
+
+    const decoded = zlib.inflateSync(xored).toString('utf8');
+    const syncedLines: string[] = [];
+    const plainLines: string[] = [];
+
+    for (const line of decoded.split(/\r?\n/)) {
+      const m = line.match(/^\[(\d+),(\d+)\](.*)$/);
+      if (!m) continue;
+      const startMs = Number(m[1]);
+      const cleanLine = m[3].replace(/<[^>]+>/g, '').trim();
+      if (!cleanLine) continue;
+      syncedLines.push(`${formatLrcTimestamp(startMs)}${cleanLine}`);
+      plainLines.push(cleanLine);
+    }
+
+    if (syncedLines.length === 0) return { synced: null, plain: null };
+    return { synced: syncedLines.join('\n'), plain: plainLines.join('\n') };
+  }
+
+  function parseTtmlOrPaxsenixToLrc(payload: unknown): { synced: string | null; plain: string | null } {
+    if (!payload || typeof payload !== 'object') return { synced: null, plain: null };
+    const obj = payload as Record<string, unknown>;
+
+    if (typeof obj.lyrics === 'string' && obj.lyrics.includes('[')) {
+      const plain = obj.lyrics.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
+      return { synced: obj.lyrics, plain };
+    }
+
+    const content = Array.isArray(obj.content)
+      ? obj.content
+      : Array.isArray(obj.lyrics)
+        ? obj.lyrics
+        : null;
+    if (content) {
+      const syncedLines: string[] = [];
+      const plainLines: string[] = [];
+      for (const row of content) {
+        if (!row || typeof row !== 'object') continue;
+        const r = row as Record<string, unknown>;
+        let text = '';
+        if (typeof r.text === 'string') {
+          text = r.text.trim();
+        } else if (Array.isArray(r.text)) {
+          text = r.text
+            .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text || '') : ''))
+            .join('')
+            .trim();
+        } else if (typeof r.words === 'string') {
+          text = r.words.trim();
+        }
+        if (!text) continue;
+        const ms =
+          typeof r.timestamp === 'number'
+            ? r.timestamp
+            : typeof r.startTimeMs === 'number'
+              ? r.startTimeMs
+              : typeof r.begin === 'number'
+                ? r.begin
+                : null;
+        if (ms !== null) {
+          syncedLines.push(`${formatLrcTimestamp(ms)}${text}`);
+        }
+        plainLines.push(text);
+      }
+      if (syncedLines.length > 0 || plainLines.length > 0) {
+        return {
+          synced: syncedLines.length > 0 ? syncedLines.join('\n') : null,
+          plain: plainLines.join('\n') || null,
+        };
+      }
+    }
+
+    const ttml = typeof obj.ttml === 'string' ? obj.ttml : typeof obj.lyrics === 'string' ? obj.lyrics : '';
+    if (ttml && ttml.includes('<p')) {
+      const pRe = /<p\b[^>]*begin="([^"]+)"[^>]*>([\s\S]*?)<\/p>/gi;
+      const syncedLines: string[] = [];
+      const plainLines: string[] = [];
+      let match: RegExpExecArray | null;
+      while ((match = pRe.exec(ttml)) !== null) {
+        const beginStr = match[1];
+        const inner = match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+        if (!inner) continue;
+        let ms = 0;
+        if (/^\d+(?:\.\d+)?s?$/i.test(beginStr)) {
+          ms = Math.round(parseFloat(beginStr) * 1000);
+        } else {
+          const parts = beginStr.split(':').map(Number);
+          if (parts.length === 2 && parts.every((n) => !Number.isNaN(n))) {
+            ms = Math.round((parts[0] * 60 + parts[1]) * 1000);
+          } else if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
+            ms = Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
+          }
+        }
+        syncedLines.push(`${formatLrcTimestamp(ms)}${inner}`);
+        plainLines.push(inner);
+      }
+      if (syncedLines.length > 0) {
+        return { synced: syncedLines.join('\n'), plain: plainLines.join('\n') };
+      }
+    }
+
+    return { synced: null, plain: null };
+  }
+
+  app.get('/api/lyrics', async (req, res) => {
+    const rawTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
+    const rawArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+    const rawAlbum = typeof req.query.album === 'string' ? req.query.album.trim() : '';
+    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
+    const providerParam = typeof req.query.provider === 'string' ? req.query.provider.toLowerCase() : 'lrclib';
+    const durationNum = Number(req.query.duration || 0);
+
+    if (!rawTitle || rawTitle.length > 200) {
+      return res.status(400).json({ error: 'Track title must be between 1 and 200 characters.' });
+    }
+
+    const cleanTitle =
+      rawTitle
+        .replace(
+          /\s*[\(\[]\s*(official\s*(music\s*)?video|official\s*audio|lyric\s*video|lyrics|audio|hd|4k|visualizer|remastered[^)\]]*)\s*[\)\]]/gi,
+          ''
+        )
+        .replace(/\s+(feat\.|ft\.|featuring)\s+[^-–—]+$/i, '')
+        .trim() || rawTitle;
+
+    const cleanArtist = /^(unknown artist|youtube music|artist|various artists)$/i.test(rawArtist)
+      ? ''
+      : rawArtist.split(/[,&]/)[0].trim();
+
+    interface LyricCandidateOut {
+      id: number;
+      trackName: string;
+      artistName: string;
+      albumName?: string;
+      duration?: number;
+      syncedLyrics: string | null;
+      plainLyrics: string | null;
+    }
+
+    const PROVIDER_LABELS: Record<string, string> = {
+      lrclib: 'LRCLIB',
+      kugou: 'KuGou',
+      musixmatch: 'Musixmatch',
+      simpmusic: 'SimpMusic',
+      paxsenicx: 'Paxsenicx',
+    };
+    const providerLabel = PROVIDER_LABELS[providerParam] || 'LRCLIB';
+
+    try {
+      const candidates: LyricCandidateOut[] = [];
+      let nextId = 1;
+
+      const pushOut = (item: Omit<LyricCandidateOut, 'id'> & { id?: number }) => {
+        if (!item.syncedLyrics && !item.plainLyrics) return;
+        candidates.push({
+          id: typeof item.id === 'number' ? item.id : nextId++,
+          trackName: item.trackName || cleanTitle,
+          artistName: item.artistName || rawArtist,
+          albumName: item.albumName,
+          duration: item.duration,
+          syncedLyrics: item.syncedLyrics || null,
+          plainLyrics: item.plainLyrics || null,
+        });
+      };
+
+      if (providerParam === 'kugou') {
+        const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
+        const durMs = durationNum > 0 ? Math.round(durationNum * 1000) : 0;
+        const searchUrl = `https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(q)}${
+          durMs > 0 ? `&duration=${durMs}` : ''
+        }`;
+        const sResp = await fetch(searchUrl, {
+          headers: { 'User-Agent': 'LunaMusic/1.0' },
+          signal: AbortSignal.timeout(6000),
+        }).catch(() => null);
+
+        if (sResp?.ok) {
+          const sJson = (await sResp.json()) as {
+            candidates?: Array<{ id?: string; accesskey?: string; duration?: number; soundname?: string; singer?: string }>;
+          };
+          for (const cand of (sJson.candidates || []).slice(0, 3)) {
+            if (!cand.id || !cand.accesskey) continue;
+            const dlResp = await fetch(
+              `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=krc&charset=utf8`,
+              { headers: { 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(5000) }
+            ).catch(() => null);
+            if (!dlResp?.ok) continue;
+            const dlJson = (await dlResp.json()) as { content?: string };
+            if (!dlJson.content) continue;
+            try {
+              const parsed = decodeKrcToLrc(dlJson.content);
+              if (parsed.synced || parsed.plain) {
+                pushOut({
+                  trackName: cand.soundname || cleanTitle,
+                  artistName: cand.singer || cleanArtist || rawArtist,
+                  duration: cand.duration ? Math.round(cand.duration / 1000) : durationNum || undefined,
+                  syncedLyrics: parsed.synced,
+                  plainLyrics: parsed.plain,
+                });
+              }
+            } catch {
+              // ignore malformed krc candidate
+            }
+          }
+        }
+      } else if (providerParam === 'simpmusic') {
+        const endpoints: string[] = [];
+        if (VIDEO_ID_RE.test(videoId)) {
+          endpoints.push(`https://api-lyrics.simpmusic.org/v1/${encodeURIComponent(videoId)}`);
+        }
+        const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
+        endpoints.push(`https://api-lyrics.simpmusic.org/v1/search?q=${encodeURIComponent(q)}`);
+
+        for (const ep of endpoints) {
+          if (candidates.length > 0) break;
+          const resp = await fetch(ep, {
+            headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' },
+            signal: AbortSignal.timeout(6000),
+          }).catch(() => null);
+          if (!resp?.ok) continue;
+          const json = (await resp.json()) as {
+            data?: Array<{
+              syncedLyrics?: string;
+              plainLyric?: string;
+              plainLyrics?: string;
+              songTitle?: string;
+              artistName?: string;
+              duration?: number;
+            }> | {
+              syncedLyrics?: string;
+              plainLyric?: string;
+              plainLyrics?: string;
+              songTitle?: string;
+              artistName?: string;
+              duration?: number;
+            };
+          };
+          const items = Array.isArray(json.data) ? json.data : json.data ? [json.data] : [];
+          for (const item of items) {
+            const synced = item.syncedLyrics || null;
+            const plain = item.plainLyrics || item.plainLyric || null;
+            if (synced || plain) {
+              pushOut({
+                trackName: item.songTitle || cleanTitle,
+                artistName: item.artistName || cleanArtist || rawArtist,
+                duration: item.duration,
+                syncedLyrics: synced,
+                plainLyrics: plain,
+              });
+            }
+          }
+        }
+      } else if (providerParam === 'paxsenicx') {
+        const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
+        let appleId = '';
+        const paxSearch = await fetch(
+          `https://lyrics.paxsenix.org/apple-music/search?q=${encodeURIComponent(q)}`,
+          { headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(5500) }
+        ).catch(() => null);
+        if (paxSearch?.ok) {
+          const arr = (await paxSearch.json()) as Array<{ id?: string | number }>;
+          if (Array.isArray(arr) && arr[0]?.id) {
+            appleId = String(arr[0].id);
+          }
+        }
+        if (!appleId) {
+          const itunesResp = await fetch(
+            `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=3`,
+            { signal: AbortSignal.timeout(5000) }
+          ).catch(() => null);
+          if (itunesResp?.ok) {
+            const itJson = (await itunesResp.json()) as { results?: Array<{ trackId?: number }> };
+            if (itJson.results?.[0]?.trackId) {
+              appleId = String(itJson.results[0].trackId);
+            }
+          }
+        }
+        if (appleId) {
+          const paxLyrics = await fetch(
+            `https://lyrics.paxsenix.org/apple-music/lyrics?id=${encodeURIComponent(appleId)}`,
+            { headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(6500) }
+          ).catch(() => null);
+          if (paxLyrics?.ok) {
+            const lJson = await paxLyrics.json().catch(() => null);
+            const parsed = parseTtmlOrPaxsenixToLrc(lJson);
+            if (parsed.synced || parsed.plain) {
+              pushOut({
+                trackName: cleanTitle,
+                artistName: cleanArtist || rawArtist,
+                syncedLyrics: parsed.synced,
+                plainLyrics: parsed.plain,
+              });
+            }
+          }
+        }
+      } else if (providerParam === 'musixmatch') {
+        const token = await getMusixmatchToken();
+        if (token) {
+          const mxParams = new URLSearchParams({
+            format: 'json',
+            namespace: 'lyrics_richsynched',
+            subtitle_format: 'lrc',
+            app_id: 'web-desktop-app-v1.0',
+            usertoken: token,
+            q_track: cleanTitle,
+          });
+          if (cleanArtist) mxParams.set('q_artist', cleanArtist);
+          if (durationNum > 0) mxParams.set('q_duration', String(Math.round(durationNum)));
+
+          const mxResp = await fetch(
+            `https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get?${mxParams.toString()}`,
+            {
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                Cookie: `x-mxm-token-cookie=${token}; mxm-encrypted-token=`,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(6500),
+            }
+          ).catch(() => null);
+
+          if (mxResp?.ok) {
+            const mxJson = (await mxResp.json()) as {
+              message?: {
+                body?: {
+                  macro_calls?: {
+                    'track.subtitles.get'?: {
+                      message?: {
+                        body?: {
+                          subtitle_list?: Array<{ subtitle?: { subtitle_body?: string } }>;
+                        };
+                      };
+                    };
+                    'track.lyrics.get'?: {
+                      message?: {
+                        body?: {
+                          lyrics?: { lyrics_body?: string };
+                        };
+                      };
+                    };
+                    'matcher.track.get'?: {
+                      message?: {
+                        body?: {
+                          track?: { track_name?: string; artist_name?: string; track_length?: number };
+                        };
+                      };
+                    };
+                  };
+                };
+              };
+            };
+            const calls = mxJson?.message?.body?.macro_calls;
+            const synced =
+              calls?.['track.subtitles.get']?.message?.body?.subtitle_list?.[0]?.subtitle
+                ?.subtitle_body || null;
+            const plain = calls?.['track.lyrics.get']?.message?.body?.lyrics?.lyrics_body || null;
+            const meta = calls?.['matcher.track.get']?.message?.body?.track;
+            if (synced || plain) {
+              pushOut({
+                trackName: meta?.track_name || cleanTitle,
+                artistName: meta?.artist_name || cleanArtist || rawArtist,
+                duration: meta?.track_length || durationNum || undefined,
+                syncedLyrics: synced,
+                plainLyrics: plain,
+              });
+            }
+          }
+        }
+      } else {
+        // Default: LRCLIB
+        const seenIds = new Set<number>();
+        const pushLrc = (item: {
+          id?: number;
+          trackName?: string;
+          artistName?: string;
+          albumName?: string;
+          duration?: number;
+          syncedLyrics?: string | null;
+          plainLyrics?: string | null;
+        }) => {
+          if (!item || typeof item.id !== 'number' || seenIds.has(item.id)) return;
+          if (!item.syncedLyrics && !item.plainLyrics) return;
+          seenIds.add(item.id);
+          pushOut({
+            id: item.id,
+            trackName: item.trackName || cleanTitle,
+            artistName: item.artistName || rawArtist,
+            albumName: item.albumName,
+            duration: item.duration,
+            syncedLyrics: item.syncedLyrics || null,
+            plainLyrics: item.plainLyrics || null,
+          });
+        };
+
+        if (cleanArtist && durationNum > 5) {
+          const getParams = new URLSearchParams({
+            track_name: cleanTitle,
+            artist_name: cleanArtist,
+            duration: String(Math.round(durationNum)),
+          });
+          if (rawAlbum) getParams.set('album_name', rawAlbum);
+
+          const getResp = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
+            headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => null);
+
+          if (getResp?.ok) {
+            pushLrc((await getResp.json()) as LyricCandidateOut);
+          }
+        }
+
+        const searchParams = new URLSearchParams({ track_name: cleanTitle });
+        if (cleanArtist) searchParams.set('artist_name', cleanArtist);
+
+        const searchResp = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, {
+          headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
+          signal: AbortSignal.timeout(6000),
+        }).catch(() => null);
+
+        if (searchResp?.ok) {
+          const list = (await searchResp.json()) as LyricCandidateOut[];
+          if (Array.isArray(list)) {
+            for (const item of list.slice(0, 8)) pushLrc(item);
+          }
+        }
+
+        if (candidates.length === 0) {
+          const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
+          const broadResp = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
+            headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
+            signal: AbortSignal.timeout(6000),
+          }).catch(() => null);
+          if (broadResp?.ok) {
+            const list = (await broadResp.json()) as LyricCandidateOut[];
+            if (Array.isArray(list)) {
+              for (const item of list.slice(0, 8)) pushLrc(item);
+            }
+          }
+        }
+      }
+
+      candidates.sort((a, b) => {
+        const aSynced = a.syncedLyrics ? 1 : 0;
+        const bSynced = b.syncedLyrics ? 1 : 0;
+        if (aSynced !== bSynced) return bSynced - aSynced;
+        if (durationNum > 0 && a.duration && b.duration) {
+          return Math.abs(a.duration - durationNum) - Math.abs(b.duration - durationNum);
+        }
+        return 0;
+      });
+
+      const best = candidates[0] || null;
+
+      res.json({
+        provider: providerLabel,
+        trackName: best?.trackName || cleanTitle,
+        artistName: best?.artistName || rawArtist,
+        syncedLyrics: best?.syncedLyrics || null,
+        plainLyrics: best?.plainLyrics || null,
+        candidates,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to reach lyrics provider',
+      });
+    }
+  });
+
+  const artistAvatarCache = new Map<string, string>();
+
+  function cleanArtistAvatarUrl(rawUrl: string): string {
+    const unwrapped = unwrapImageProxyUrl(rawUrl);
+    if (!unwrapped) return '';
+    if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
+      const clean = unwrapped.replace(/=[^/?#]+$/, '');
+      return `${clean}=s800-c-k-c0x00ffffff-no-rj`;
+    }
+    return unwrapped;
+  }
+
+  app.get('/api/artist-image', async (req, res) => {
+    const rawArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
+    if (!rawArtist || /^(unknown artist|various artists|artist)$/i.test(rawArtist)) {
+      return res.json({ url: '' });
+    }
+
+    const cleanArtist = rawArtist
+      .split(/[,&]/)[0]
+      .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+      .trim() || rawArtist;
+
+    const cacheKey = cleanArtist.toLowerCase();
+    if (artistAvatarCache.has(cacheKey)) {
+      return res.json({ url: artistAvatarCache.get(cacheKey), cached: true, source: 'cache' });
+    }
+
+    // 0. Deezer Artist Search API (crisp official artist portraits)
+    try {
+      const dzResp = await fetch(
+        `https://api.deezer.com/search/artist?q=${encodeURIComponent(cleanArtist)}&limit=5`,
+        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
+      );
+      if (dzResp.ok) {
+        const dzJson = (await dzResp.json()) as {
+          data?: Array<{
+            name?: string;
+            picture_xl?: string;
+            picture_big?: string;
+            picture_medium?: string;
+            picture?: string;
+          }>;
+        };
+        const items = dzJson.data || [];
+        const best =
+          items.find((it) => it.name?.trim().toLowerCase() === cleanArtist.toLowerCase()) || items[0];
+        const pic = best?.picture_xl || best?.picture_big || best?.picture_medium || best?.picture;
+        if (pic && pic.startsWith('https://') && !pic.includes('/artist//')) {
+          artistAvatarCache.set(cacheKey, pic);
+          return res.json({ url: pic, source: 'deezer' });
+        }
+      }
+    } catch {
+      // continue to NewPipe / YTMusic
+    }
+
+    const configuredBase = getConfiguredNewpipeBase();
+    const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+    const newpipeHeaders = buildNewpipeHeaders();
+
+    const newpipeNodes = [
+      ...(configuredBase ? [{ url: configuredBase, withKey: true }] : []),
+      { url: 'https://api.piped.private.coffee', withKey: true },
+      { url: 'https://pipedapi.adminforge.de', withKey: true },
+      { url: 'https://pipedapi.kavin.rocks', withKey: true },
+    ];
+
+    // 1. Try NewPipe / Piped channels search with API Key
+    for (const node of newpipeNodes) {
+      try {
+        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+        const searchUrl = `${node.url}/search?q=${encodeURIComponent(cleanArtist)}&filter=channels${keyQuery}`;
+        const resp = await fetch(searchUrl, {
+          headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            items?: Array<{
+              type?: string;
+              name?: string;
+              thumbnail?: string;
+              avatarUrl?: string;
+              verified?: boolean;
+            }>;
+          };
+          const items = json.items || [];
+          const best =
+            items.find((it) => it.name?.toLowerCase() === cleanArtist.toLowerCase()) ||
+            items.find((it) => it.verified) ||
+            items[0];
+
+          const rawUrl = best?.avatarUrl || best?.thumbnail;
+          if (rawUrl && typeof rawUrl === 'string' && rawUrl.startsWith('http')) {
+            const finalUrl = cleanArtistAvatarUrl(rawUrl);
+            artistAvatarCache.set(cacheKey, finalUrl);
+            return res.json({ url: finalUrl, source: 'newpipe', provider: node.url });
+          }
+        }
+      } catch {
+        // try next node
+      }
+    }
+
+    // 2. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key
+    for (const node of newpipeNodes) {
+      try {
+        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+        const searchUrl = `${node.url}/search?q=${encodeURIComponent(cleanArtist)}&filter=music_songs${keyQuery}`;
+        const resp = await fetch(searchUrl, {
+          headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            items?: Array<{
+              uploaderAvatar?: string;
+              uploaderName?: string;
+            }>;
+          };
+          const match = (json.items || []).find(
+            (it) => it.uploaderAvatar && typeof it.uploaderAvatar === 'string' && it.uploaderAvatar.startsWith('http')
+          );
+          if (match?.uploaderAvatar) {
+            const finalUrl = cleanArtistAvatarUrl(match.uploaderAvatar);
+            artistAvatarCache.set(cacheKey, finalUrl);
+            return res.json({ url: finalUrl, source: 'newpipe_song_avatar', provider: node.url });
+          }
+        }
+      } catch {
+        // try next node
+      }
+    }
+
+    // 3. Fallback: YouTube Music Innertube search for artist channel thumbnail
+    try {
+      const resp = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'WEB_REMIX',
+              clientVersion: '1.20241120.01.00',
+              hl: 'en',
+              gl: 'US',
+            },
+          },
+          query: cleanArtist,
+          params: 'EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D',
+        }),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as Record<string, unknown>;
+        const raw = JSON.stringify(data);
+        const thumbs = raw.match(/"url":"(https:\/\/[^"]+ggpht\.com\/[^"]+|https:\/\/[^"]+googleusercontent\.com\/[^"]+)"/g);
+        if (thumbs && thumbs.length > 0) {
+          const matchedUrl = thumbs[0].replace(/^"url":"|"$/g, '');
+          const finalUrl = cleanArtistAvatarUrl(matchedUrl);
+          artistAvatarCache.set(cacheKey, finalUrl);
+          return res.json({ url: finalUrl, source: 'ytmusic_artist' });
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    res.json({ url: '' });
+  });
+
+  app.get('/api/newpipe/artist', async (req, res) => {
+    const rawId = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const rawName = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+    const preset = typeof req.query.preset === 'string' ? req.query.preset.trim() : 'auto';
+
+    if (!rawId && !rawName) {
+      return res.status(400).json({ error: 'Artist id or name is required.' });
+    }
+
+    const cleanName =
+      rawName
+        .split(',')[0]
+        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+        .trim() || rawName;
+
+    const configuredBase = getConfiguredNewpipeBase();
+    const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+    const newpipeHeaders = buildNewpipeHeaders();
+    const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+    const keyAmp = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
+
+    const orderedNodes = [
+      ...(configuredBase ? [{ name: 'configured_newpipe', url: configuredBase, withKey: true }] : []),
+      ...(preset && PIPED_ALLOWLIST[preset]
+        ? [{ name: preset, url: PIPED_ALLOWLIST[preset], withKey: true }]
+        : []),
+      { name: 'piped_private', url: PIPED_ALLOWLIST.piped_private, withKey: true },
+      { name: 'piped_adminforge', url: PIPED_ALLOWLIST.piped_adminforge, withKey: true },
+      { name: 'piped_kavin', url: PIPED_ALLOWLIST.piped_kavin, withKey: true },
+    ].filter((n, idx, arr) => Boolean(n.url) && arr.findIndex((x) => x.url === n.url) === idx);
+
+    try {
+      let channelId = /^UC[a-zA-Z0-9_-]{10,}$/.test(rawId) ? rawId : '';
+      let resolvedName = cleanName || rawId;
+      let thumbnail = '';
+      let bannerUrl = '';
+      let description = '';
+      let subscriberText = '';
+      let sourceLabel = 'ytmusic';
+
+      // 1. If no channelId provided, resolve via NewPipe channels search + YouTube Music artists search
+      if (!channelId && cleanName) {
+        const [ytmArtistSearch, newpipeChannelLookup] = await Promise.allSettled([
+          executeYtMusicSearch(cleanName, 'artists'),
+          (async () => {
+            for (const node of orderedNodes.slice(0, 3)) {
+              try {
+                const resp = await fetch(
+                  `${node.url}/search?q=${encodeURIComponent(cleanName)}&filter=channels${keyAmp}`,
+                  {
+                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                    signal: AbortSignal.timeout(4500),
+                  }
+                );
+                if (!resp.ok) continue;
+                const json = (await resp.json()) as {
+                  items?: Array<{
+                    url?: string;
+                    name?: string;
+                    thumbnail?: string;
+                    avatarUrl?: string;
+                    subscribers?: number;
+                    description?: string;
+                    verified?: boolean;
+                  }>;
+                };
+                const items = json.items || [];
+                const exact =
+                  items.find((it) => it.name?.trim().toLowerCase() === cleanName.toLowerCase()) ||
+                  items.find((it) => it.verified) ||
+                  items[0];
+                const match = exact?.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
+                if (match?.[1]) {
+                  return {
+                    id: match[1],
+                    name: exact?.name?.trim() || cleanName,
+                    thumbnail: exact?.avatarUrl || exact?.thumbnail || '',
+                    subscribers: exact?.subscribers,
+                    description: exact?.description || '',
+                    source: node.name,
+                  };
+                }
+              } catch {
+                // try next node
+              }
+            }
+            return null;
+          })(),
+        ]);
+
+        const ytmArtists = ytmArtistSearch.status === 'fulfilled' ? ytmArtistSearch.value.artists : [];
+        const ytmBest =
+          ytmArtists.find((a) => a.name.trim().toLowerCase() === cleanName.toLowerCase()) || ytmArtists[0];
+        const npBest = newpipeChannelLookup.status === 'fulfilled' ? newpipeChannelLookup.value : null;
+
+        if (ytmBest) {
+          channelId = ytmBest.id;
+          resolvedName = ytmBest.name || resolvedName;
+          thumbnail = ytmBest.thumbnail || thumbnail;
+          subscriberText = ytmBest.subscriberText || subscriberText;
+        }
+        if (npBest) {
+          if (!channelId) channelId = npBest.id;
+          if (!resolvedName || resolvedName === cleanName) resolvedName = npBest.name || resolvedName;
+          if (!thumbnail && npBest.thumbnail) thumbnail = cleanArtistAvatarUrl(npBest.thumbnail);
+          if (!description && npBest.description) description = npBest.description;
+          if (!subscriberText && typeof npBest.subscribers === 'number' && npBest.subscribers > 0) {
+            subscriberText = `${new Intl.NumberFormat('en', { notation: 'compact' }).format(npBest.subscribers)} subscribers`;
+          }
+          if (npBest.source === 'configured_newpipe') sourceLabel = 'newpipe';
+        }
+      }
+
+      const topTracks: NormalizedTrack[] = [];
+      const trackById = new Map<string, NormalizedTrack>();
+      const albums: PlaylistSummaryList = [];
+      const playlists: PlaylistSummaryList = [];
+      const seenPlaylistIds = new Set<string>();
+      const relatedArtists: NormalizedArtist[] = [];
+      const seenRelatedIds = new Set<string>();
+
+      type PlaylistSummaryList = NormalizedPlaylist[];
+
+      const pushTrack = (t: NormalizedTrack | null) => {
+        if (!t || !VIDEO_ID_RE.test(t.id)) return;
+        const existing = trackById.get(t.id);
+        if (existing) {
+          if ((!existing.durationSeconds || existing.durationSeconds <= 0) && t.durationSeconds > 0) {
+            existing.durationSeconds = t.durationSeconds;
+            existing.durationLabel = t.durationLabel || formatSeconds(t.durationSeconds);
+          }
+          if (!existing.album && t.album) {
+            existing.album = t.album;
+          }
+          return;
+        }
+        trackById.set(t.id, t);
+        topTracks.push(t);
+      };
+
+      // 2. Fetch NewPipe /channel/:id AND YouTube Music browse/:id in parallel
+      const [npChannelData, ytmBrowseData] = await Promise.allSettled([
+        channelId
+          ? (async () => {
+              for (const node of orderedNodes.slice(0, 3)) {
+                try {
+                  const resp = await fetch(`${node.url}/channel/${encodeURIComponent(channelId)}${keyQuery}`, {
+                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                    signal: AbortSignal.timeout(5500),
+                  });
+                  if (!resp.ok) continue;
+                  const json = (await resp.json()) as {
+                    id?: string;
+                    name?: string;
+                    avatarUrl?: string;
+                    bannerUrl?: string;
+                    description?: string;
+                    subscriberCount?: number;
+                    relatedStreams?: Array<{
+                      url?: string;
+                      title?: string;
+                      uploaderName?: string;
+                      duration?: number;
+                      thumbnail?: string;
+                      type?: string;
+                    }>;
+                  };
+                  if (json && (json.name || (json.relatedStreams && json.relatedStreams.length > 0))) {
+                    return { data: json, source: node.name };
+                  }
+                } catch {
+                  // try next node
+                }
+              }
+              return null;
+            })()
+          : Promise.resolve(null),
+        channelId ? fetchYtMusicBrowse(channelId).catch(() => null) : Promise.resolve(null),
+      ]);
+
+      // Extract from YouTube Music artist browse payload
+      const ytmPage = ytmBrowseData.status === 'fulfilled' ? ytmBrowseData.value : null;
+      if (ytmPage) {
+        const immersiveHeaders = [
+          ...collectNodesByKey(ytmPage, 'musicImmersiveHeaderRenderer'),
+          ...collectNodesByKey(ytmPage, 'musicVisualHeaderRenderer'),
+          ...collectNodesByKey(ytmPage, 'c4TabbedHeaderRenderer'),
+        ];
+        for (const h of immersiveHeaders) {
+          const rawTitle = extractText(h.title).trim().replace(/\s*-\s*Topic$/i, '').trim();
+          if (rawTitle && (!resolvedName || resolvedName === cleanName || !resolvedName.toLowerCase().includes('topic'))) {
+            resolvedName = rawTitle;
+          }
+          const desc = extractText(h.description).trim();
+          if (desc && !description) description = desc;
+          const banner = pickLargestThumbnail(h.thumbnail || h.foregroundThumbnail || h.banner || h.avatar);
+          if (banner) {
+            bannerUrl = bannerUrl || banner;
+            thumbnail = thumbnail || cleanArtistAvatarUrl(banner);
+          }
+          const subBtn = (h.subscriptionButton as Record<string, unknown> | undefined)
+            ?.subscribeButtonRenderer as Record<string, unknown> | undefined;
+          const subTxt =
+            extractText(subBtn?.longSubscriberCountText).trim() ||
+            extractText(subBtn?.subscriberCountText).trim() ||
+            extractText(h.subscriberCountText).trim();
+          if (subTxt) subscriberText = subTxt;
+        }
+
+        // Top Songs shelves
+        const shelves = collectNodesByKey(ytmPage, 'musicShelfRenderer');
+        let songsBrowseId = '';
+        for (const shelf of shelves) {
+          const shelfTitle = extractText(shelf.title).trim().toLowerCase();
+          const contents = (shelf.contents as Array<Record<string, unknown>> | undefined) || [];
+          for (const item of contents) {
+            const listRenderer = item.musicResponsiveListItemRenderer as Record<string, unknown> | undefined;
+            if (listRenderer) {
+              const parsed = parseResponsiveTrack(listRenderer);
+              if (parsed) {
+                if (parsed.artist === 'Unknown Artist' && resolvedName) {
+                  parsed.artist = resolvedName;
+                }
+                if (parsed.isAudio === undefined) parsed.isAudio = true;
+                pushTrack(parsed);
+              }
+            }
+          }
+          if (!songsBrowseId && (shelfTitle.includes('song') || shelfTitle === 'top songs' || !shelfTitle)) {
+            const ep = (shelf.bottomEndpoint as Record<string, unknown> | undefined)
+              ?.browseEndpoint as Record<string, unknown> | undefined;
+            if (typeof ep?.browseId === 'string') {
+              songsBrowseId = ep.browseId;
+            }
+          }
+        }
+
+        // Expand full Top Songs shelf if artist has a "See all" songs browse endpoint
+        // or if top overview songs omitted track durations
+        const hasMissingDurations = topTracks.some((t) => !t.durationSeconds || t.durationSeconds <= 0);
+        if (songsBrowseId && (topTracks.length < 20 || hasMissingDurations)) {
+          const songsPage = await fetchYtMusicBrowse(songsBrowseId).catch(() => null);
+          if (songsPage) {
+            for (const lr of collectNodesByKey(songsPage, 'musicResponsiveListItemRenderer')) {
+              const parsed = parseResponsiveTrack(lr);
+              if (parsed) {
+                if (parsed.artist === 'Unknown Artist' && resolvedName) {
+                  parsed.artist = resolvedName;
+                }
+                if (parsed.isAudio === undefined) parsed.isAudio = true;
+                pushTrack(parsed);
+              }
+            }
+          }
+        }
+
+        // Carousel shelves: Albums, Singles, Playlists, Related Artists
+        const carousels = collectNodesByKey(ytmPage, 'musicCarouselShelfRenderer');
+        for (const shelf of carousels) {
+          const header = (shelf.header as Record<string, unknown> | undefined)
+            ?.musicCarouselShelfBasicHeaderRenderer as Record<string, unknown> | undefined;
+          const shelfTitle = extractText(header?.title).trim().toLowerCase();
+          const contents = (shelf.contents as Array<Record<string, unknown>> | undefined) || [];
+
+          for (const c of contents) {
+            const twoRow = c.musicTwoRowItemRenderer as Record<string, unknown> | undefined;
+            if (!twoRow) continue;
+            const nav = twoRow.navigationEndpoint as Record<string, unknown> | undefined;
+            const browseEp = nav?.browseEndpoint as Record<string, unknown> | undefined;
+            const browseId = typeof browseEp?.browseId === 'string' ? browseEp.browseId : '';
+
+            if (browseId.startsWith('UC') && /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId)) {
+              if (browseId !== channelId && !seenRelatedIds.has(browseId)) {
+                const name = extractText(twoRow.title).trim();
+                const thumb = cleanArtistAvatarUrl(pickLargestThumbnail(twoRow.thumbnailRenderer));
+                const sub = extractText(twoRow.subtitle).trim();
+                if (name) {
+                  seenRelatedIds.add(browseId);
+                  relatedArtists.push({
+                    id: browseId,
+                    name,
+                    thumbnail: thumb,
+                    ...(sub ? { subscriberText: sub } : {}),
+                  });
+                }
+              }
+              continue;
+            }
+
+            const pl = parseTwoRowPlaylist(twoRow);
+            if (pl && !seenPlaylistIds.has(pl.id)) {
+              seenPlaylistIds.add(pl.id);
+              const isAlbum =
+                pl.id.startsWith('MPREb_') ||
+                pl.id.startsWith('OLAK5uy_') ||
+                shelfTitle.includes('album') ||
+                shelfTitle.includes('single');
+              if (isAlbum) {
+                albums.push(pl);
+              } else {
+                playlists.push(pl);
+              }
+            }
+          }
+        }
+      }
+
+      // Extract & merge NewPipe /channel/:id profile + streams
+      const npCh = npChannelData.status === 'fulfilled' ? npChannelData.value : null;
+      if (npCh?.data) {
+        if (npCh.source === 'configured_newpipe') sourceLabel = 'newpipe';
+        if (npCh.data.name && (!resolvedName || resolvedName === cleanName)) {
+          resolvedName = npCh.data.name.replace(/\s*-\s*Topic$/i, '').trim() || npCh.data.name;
+        }
+        if (npCh.data.avatarUrl) {
+          const cleanAv = cleanArtistAvatarUrl(npCh.data.avatarUrl);
+          if (!thumbnail) thumbnail = cleanAv;
+        }
+        if (npCh.data.bannerUrl && !bannerUrl) {
+          bannerUrl = upgradeThumbnailUrl(npCh.data.bannerUrl);
+        }
+        if (npCh.data.description && !description) {
+          description = npCh.data.description;
+        }
+        if (!subscriberText && typeof npCh.data.subscriberCount === 'number' && npCh.data.subscriberCount > 0) {
+          subscriberText = `${new Intl.NumberFormat('en', { notation: 'compact' }).format(npCh.data.subscriberCount)} subscribers`;
+        }
+        for (const s of npCh.data.relatedStreams || []) {
+          if (s.type && s.type !== 'stream') continue;
+          const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+          const id = m?.[1];
+          if (!id || !VIDEO_ID_RE.test(id)) continue;
+          const dur = Number(s.duration || 0);
+          pushTrack({
+            id,
+            title: s.title?.trim() || 'Untitled Track',
+            artist: s.uploaderName?.trim() || resolvedName || 'Artist',
+            durationSeconds: dur,
+            durationLabel: formatSeconds(dur),
+            thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
+            source: 'newpipe',
+          });
+        }
+      }
+
+      // 3. Fallback search for artist tracks if still sparse (e.g. only artist name passed and channel unavailable)
+      if (topTracks.length < 10 && resolvedName) {
+        try {
+          const songSearch = await fetchYtMusicSearch(resolvedName, 'songs');
+          for (const t of songSearch.tracks) {
+            pushTrack(t);
+          }
+          if (albums.length === 0 && playlists.length === 0 && songSearch.playlists.length > 0) {
+            for (const pl of songSearch.playlists) {
+              if (!seenPlaylistIds.has(pl.id)) {
+                seenPlaylistIds.add(pl.id);
+                playlists.push(pl);
+              }
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // 3b. Hydrate any remaining tracks that still lack durationSeconds via YouTube Music /next & NewPipe /streams
+      const tracksMissingDuration = topTracks.filter((t) => !t.durationSeconds || t.durationSeconds <= 0);
+      if (tracksMissingDuration.length > 0) {
+        await Promise.allSettled(
+          tracksMissingDuration.slice(0, 12).map(async (track) => {
+            try {
+              const nextResp = await fetch('https://music.youtube.com/youtubei/v1/next?prettyPrint=false', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                },
+                body: JSON.stringify({
+                  context: {
+                    client: {
+                      clientName: 'WEB_REMIX',
+                      clientVersion: '1.20241120.01.00',
+                      hl: 'en',
+                      gl: 'US',
+                    },
+                  },
+                  videoId: track.id,
+                }),
+                signal: AbortSignal.timeout(3500),
+              });
+              if (nextResp.ok) {
+                const nextJson = (await nextResp.json()) as Record<string, unknown>;
+                const panels = collectNodesByKey(nextJson, 'playlistPanelVideoRenderer');
+                const matched = panels.find((p) => p.videoId === track.id) || panels[0];
+                if (matched) {
+                  const durText = extractText(matched.lengthText).trim();
+                  const sec = parseDurationToSeconds(durText);
+                  if (sec > 0) {
+                    track.durationSeconds = sec;
+                    track.durationLabel = durText || formatSeconds(sec);
+                    return;
+                  }
+                }
+              }
+            } catch {
+              // fallback to NewPipe stream metadata
+            }
+
+            for (const node of orderedNodes.slice(0, 2)) {
+              try {
+                const stResp = await fetch(
+                  `${node.url}/streams/${encodeURIComponent(track.id)}${keyQuery}`,
+                  {
+                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                    signal: AbortSignal.timeout(3000),
+                  }
+                );
+                if (!stResp.ok) continue;
+                const stJson = (await stResp.json()) as { duration?: number };
+                const dur = Number(stJson.duration || 0);
+                if (dur > 0) {
+                  track.durationSeconds = dur;
+                  track.durationLabel = formatSeconds(dur);
+                  return;
+                }
+              } catch {
+                // try next node
+              }
+            }
+          })
+        );
+      }
+
+      const finalArtistName =
+        (resolvedName || cleanName || 'Artist').replace(/\s*-\s*Topic$/i, '').trim() ||
+        cleanName ||
+        'Artist';
+
+      // 4. Synchronize portrait thumbnail with /api/artist-image (cached / Deezer first, YTMusic/NewPipe fallback)
+      const portraitKey = finalArtistName
+        .split(/[,&]/)[0]
+        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+        .trim()
+        .toLowerCase();
+
+      if (portraitKey && artistAvatarCache.has(portraitKey)) {
+        thumbnail = artistAvatarCache.get(portraitKey) || thumbnail;
+      } else if (finalArtistName) {
+        try {
+          const dzQuery =
+            finalArtistName
+              .split(/[,&]/)[0]
+              .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+              .trim() || finalArtistName;
+          const dzResp = await fetch(
+            `https://api.deezer.com/search/artist?q=${encodeURIComponent(dzQuery)}&limit=5`,
+            { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
+          );
+          if (dzResp.ok) {
+            const dzJson = (await dzResp.json()) as {
+              data?: Array<{
+                name?: string;
+                picture_xl?: string;
+                picture_big?: string;
+                picture_medium?: string;
+                picture?: string;
+              }>;
+            };
+            const items = dzJson.data || [];
+            const best =
+              items.find((it) => it.name?.trim().toLowerCase() === dzQuery.toLowerCase()) || items[0];
+            const pic = best?.picture_xl || best?.picture_big || best?.picture_medium || best?.picture;
+            if (pic && pic.startsWith('https://') && !pic.includes('/artist//')) {
+              thumbnail = pic;
+              if (portraitKey) {
+                artistAvatarCache.set(portraitKey, pic);
+              }
+            }
+          }
+        } catch {
+          // keep YTMusic / NewPipe portrait fallback
+        }
+      }
+
+      if (!thumbnail && topTracks[0]?.thumbnail) {
+        thumbnail = topTracks[0].thumbnail;
+      }
+      if (thumbnail && portraitKey && !artistAvatarCache.has(portraitKey)) {
+        artistAvatarCache.set(portraitKey, thumbnail);
+      }
+
+      res.json({
+        id: channelId || cleanName,
+        name: finalArtistName,
+        thumbnail,
+        bannerUrl: bannerUrl || thumbnail,
+        description,
+        subscriberText,
+        topTracks: prioritizeAudioTracks(topTracks).slice(0, 30),
+        albums: albums.slice(0, 20),
+        playlists: playlists.slice(0, 20),
+        relatedArtists: relatedArtists.slice(0, 12),
+        source: sourceLabel,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to fetch artist details',
+      });
+    }
+  });
+
+  app.get('/api/newpipe/streams/:videoId', async (req, res) => {
+    const videoId = req.params.videoId?.trim() || '';
+    const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    if (!VIDEO_ID_RE.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
+    const info = await resolveNewpipeStream(videoId, preset);
+    res.json({
+      videoId: info.videoId,
+      title: info.title,
+      uploader: info.uploader,
+      durationSeconds: info.durationSeconds,
+      thumbnail: info.thumbnail,
+      mimeType: info.mimeType,
+      bitrate: info.bitrate,
+      playbackMode: info.playbackMode,
+      provider: info.provider,
+      streamProxyUrl: info.audioUrl ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}` : null,
+    });
+  });
+
+  app.get('/api/newpipe/stream-audio/:videoId', async (req, res) => {
+    const videoId = req.params.videoId?.trim() || '';
+    const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    if (!VIDEO_ID_RE.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
+
+    const info = await resolveNewpipeStream(videoId, preset);
+    if (!info.audioUrl) {
+      return res.status(424).json({
+        code: 'STREAM_REQUIRES_NEWPIPE_INSTANCE',
+        message: 'Direct raw audio extraction was blocked by upstream YouTube from this server IP. Configure NEWPIPE_API_URL in server environment or run via Tauri on Windows desktop.',
+      });
+    }
+
+    try {
+      const upstreamHeaders: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      };
+      if (typeof req.headers.range === 'string') {
+        upstreamHeaders['Range'] = req.headers.range;
+      }
+
+      const upstream = await fetch(info.audioUrl, {
+        headers: upstreamHeaders,
+        signal: AbortSignal.timeout(20000),
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        return res.status(502).json({ error: `Upstream audio returned HTTP ${upstream.status}` });
+      }
+
+      res.status(upstream.status);
+      const passHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+      for (const h of passHeaders) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (!upstream.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
+
+      if (!upstream.body) {
+        return res.end();
+      }
+      const reader = upstream.body.getReader();
+      req.on('close', () => {
+        reader.cancel().catch(() => {});
+      });
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        res.write(Buffer.from(value));
+      }
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Audio stream proxy failed' });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found');
+      }
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`Luna Music server listening on http://0.0.0.0:${port}`);
+  });
+}
+
+createApp();

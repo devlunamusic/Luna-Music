@@ -1,0 +1,629 @@
+import type { User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  increment,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import type { LikedTrackEntry, StreamHistoryStat, Track, UserPlaylist } from '../types/music';
+import { db, handleFirestoreError, isFirestoreOfflineError, OperationType } from './firebase';
+
+export class FirestoreOfflineError extends Error {
+  constructor() {
+    super('Firestore client is offline');
+    this.name = 'FirestoreOfflineError';
+  }
+}
+
+const MAX_ID_LEN = 128;
+const ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+const MAX_EMAIL_LEN = 320;
+const MAX_DISPLAY_NAME_LEN = 120;
+const MAX_URL_LEN = 1000;
+const MAX_TITLE_LEN = 200;
+const MAX_ARTIST_LEN = 200;
+const MAX_ALBUM_LEN = 200;
+const MAX_DURATION_LABEL_LEN = 20;
+const MAX_PLAYLIST_NAME_LEN = 120;
+const MAX_PLAYLIST_DESC_LEN = 300;
+const MAX_QUERY_LEN = 200;
+
+function sanitizeId(raw: string): string {
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, MAX_ID_LEN);
+  if (!cleaned || !ID_PATTERN.test(cleaned)) {
+    throw new Error(`Invalid Firestore identifier: ${raw}`);
+  }
+  return cleaned;
+}
+
+function clampString(val: string | undefined | null, maxLen: number, fallback = ''): string {
+  const s = (val ?? fallback).trim();
+  return s.slice(0, maxLen);
+}
+
+function normalizeSource(source: string | undefined): 'newpipe' | 'ytmusic' {
+  return source === 'newpipe' ? 'newpipe' : 'ytmusic';
+}
+
+function normalizeDurationSeconds(sec: number | undefined): number {
+  if (typeof sec !== 'number' || !Number.isFinite(sec)) return 0;
+  return Math.max(0, Math.min(86400, Math.round(sec)));
+}
+
+function sanitizeTrackFields(track: Track) {
+  const trackId = sanitizeId(track.id);
+  const title = clampString(track.title, MAX_TITLE_LEN, 'Untitled Track') || 'Untitled Track';
+  const artist = clampString(track.artist, MAX_ARTIST_LEN, 'Unknown Artist') || 'Unknown Artist';
+  const durationSeconds = normalizeDurationSeconds(track.durationSeconds);
+  const durationLabel = clampString(track.durationLabel, MAX_DURATION_LABEL_LEN, '0:00') || '0:00';
+  const thumbnail = clampString(track.thumbnail, MAX_URL_LEN, '');
+  const source = normalizeSource(track.source);
+  const album = clampString(track.album, MAX_ALBUM_LEN);
+
+  return {
+    trackId,
+    title,
+    artist,
+    ...(album ? { album } : {}),
+    durationSeconds,
+    durationLabel,
+    thumbnail,
+    source,
+  };
+}
+
+export async function ensureUserProfile(
+  user: User,
+  provider: 'google' | 'password',
+  overrideDisplayName?: string
+): Promise<void> {
+  if (!user.emailVerified) return;
+  const uid = sanitizeId(user.uid);
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+
+  const email = clampString(user.email, MAX_EMAIL_LEN, `${uid}@users.lunamusic.local`);
+  const fallbackName = email.split('@')[0] || 'Luna Listener';
+  const displayName =
+    clampString(overrideDisplayName || user.displayName, MAX_DISPLAY_NAME_LEN, fallbackName) ||
+    fallbackName;
+  const photoURL = clampString(user.photoURL, MAX_URL_LEN);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        email,
+        displayName,
+        ...(photoURL ? { photoURL } : {}),
+        authProvider: provider,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existing = snap.data();
+      const changed =
+        existing.displayName !== displayName ||
+        (photoURL || '') !== (existing.photoURL || '') ||
+        existing.authProvider !== provider;
+      if (changed) {
+        await updateDoc(ref, {
+          displayName,
+          ...(photoURL ? { photoURL } : {}),
+          authProvider: provider,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      throw new FirestoreOfflineError();
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export interface CloudUserData {
+  likedEntries: LikedTrackEntry[];
+  playlists: UserPlaylist[];
+  recentSearches: Track[];
+  streamHistory: Track[];
+  streamStats: StreamHistoryStat[];
+}
+
+export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData> {
+  const uid = sanitizeId(uidRaw);
+
+  const likedPath = `users/${uid}/likedTracks`;
+  const playlistsPath = `users/${uid}/playlists`;
+  const searchPath = `users/${uid}/searchHistory`;
+  const streamPath = `users/${uid}/streamHistory`;
+
+  let likedSnap;
+  try {
+    likedSnap = await getDocs(
+      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(50))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, likedPath);
+  }
+
+  let playlistsSnap;
+  try {
+    playlistsSnap = await getDocs(
+      query(collection(db, playlistsPath), orderBy('createdAtMs', 'desc'), limit(50))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, playlistsPath);
+  }
+
+  let searchSnap;
+  try {
+    searchSnap = await getDocs(
+      query(collection(db, searchPath), orderBy('searchedAt', 'desc'), limit(30))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, searchPath);
+  }
+
+  let streamSnap;
+  try {
+    streamSnap = await getDocs(
+      query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(200))
+    );
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, streamPath);
+  }
+
+  const likedEntries: LikedTrackEntry[] = likedSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      track: {
+        id: String(data.trackId || d.id),
+        title: String(data.title || 'Untitled Track'),
+        artist: String(data.artist || 'Unknown Artist'),
+        album: typeof data.album === 'string' ? data.album : undefined,
+        durationSeconds: Number(data.durationSeconds || 0),
+        durationLabel: String(data.durationLabel || '0:00'),
+        thumbnail: String(data.thumbnail || ''),
+        source: normalizeSource(data.source),
+      },
+      likedAt: Number(data.likedAt || Date.now()),
+      cacheStatus: 'metadata_encrypted',
+      encryptedBytes: 0,
+    };
+  });
+
+  const playlists: UserPlaylist[] = await Promise.all(
+    playlistsSnap.docs.map(async (plDoc) => {
+      const data = plDoc.data();
+      const playlistId = String(data.playlistId || plDoc.id);
+      const tracksPath = `users/${uid}/playlists/${playlistId}/tracks`;
+      let tracksSnap;
+      try {
+        tracksSnap = await getDocs(
+          query(collection(db, tracksPath), orderBy('addedAt', 'asc'), limit(250))
+        );
+      } catch (error) {
+        if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+        handleFirestoreError(error, OperationType.LIST, tracksPath);
+      }
+      const tracks: Track[] = tracksSnap.docs.map((td) => {
+        const t = td.data();
+        return {
+          id: String(t.trackId || td.id),
+          title: String(t.title || 'Untitled Track'),
+          artist: String(t.artist || 'Unknown Artist'),
+          album: typeof t.album === 'string' ? t.album : undefined,
+          durationSeconds: Number(t.durationSeconds || 0),
+          durationLabel: String(t.durationLabel || '0:00'),
+          thumbnail: String(t.thumbnail || ''),
+          source: normalizeSource(t.source),
+        };
+      });
+
+      const sourceType =
+        data.sourceType === 'youtube_import'
+          ? 'youtube_import'
+          : data.sourceType === 'created'
+            ? 'created'
+            : undefined;
+
+      return {
+        id: playlistId,
+        name: String(data.name || 'Untitled Playlist'),
+        description: String(data.description || ''),
+        coverImage: String(data.coverImage || ''),
+        createdAt: Number(data.createdAtMs || Date.now()),
+        tracks,
+        ...(sourceType ? { sourceType } : {}),
+        ...(typeof data.sourcePlaylistId === 'string' && data.sourcePlaylistId
+          ? { sourcePlaylistId: data.sourcePlaylistId }
+          : {}),
+      };
+    })
+  );
+
+  const recentSearches: Track[] = searchSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      id: String(data.trackId || d.id),
+      title: String(data.title || 'Untitled Track'),
+      artist: String(data.artist || 'Unknown Artist'),
+      album: typeof data.album === 'string' ? data.album : undefined,
+      durationSeconds: Number(data.durationSeconds || 0),
+      durationLabel: String(data.durationLabel || '0:00'),
+      thumbnail: String(data.thumbnail || ''),
+      source: normalizeSource(data.source),
+    };
+  });
+
+  const streamStats: StreamHistoryStat[] = streamSnap.docs.map((d) => {
+    const data = d.data();
+    return {
+      track: {
+        id: String(data.trackId || d.id),
+        title: String(data.title || 'Untitled Track'),
+        artist: String(data.artist || 'Unknown Artist'),
+        album: typeof data.album === 'string' ? data.album : undefined,
+        durationSeconds: Number(data.durationSeconds || 0),
+        durationLabel: String(data.durationLabel || '0:00'),
+        thumbnail: String(data.thumbnail || ''),
+        source: normalizeSource(data.source),
+      },
+      playCount: Math.max(1, Number(data.playCount || 1)),
+      playedAt: Number(data.playedAt || Date.now()),
+    };
+  });
+
+  const streamHistory: Track[] = streamStats.map((s) => s.track);
+
+  return {
+    likedEntries,
+    playlists,
+    recentSearches,
+    streamHistory,
+    streamStats,
+  };
+}
+
+export async function saveLikedTrackToCloud(
+  uidRaw: string,
+  track: Track,
+  likedAt: number
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const fields = sanitizeTrackFields(track);
+  const path = `users/${uid}/likedTracks/${fields.trackId}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'likedTracks', fields.trackId), {
+      uid,
+      ...fields,
+      likedAt: Math.max(0, Math.round(likedAt)),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function removeLikedTrackFromCloud(
+  uidRaw: string,
+  trackIdRaw: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const trackId = sanitizeId(trackIdRaw);
+  const path = `users/${uid}/likedTracks/${trackId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'likedTracks', trackId));
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function createPlaylistInCloud(
+  uidRaw: string,
+  playlist: UserPlaylist
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const playlistId = sanitizeId(playlist.id);
+  const name = clampString(playlist.name, MAX_PLAYLIST_NAME_LEN, 'Untitled Playlist') || 'Untitled Playlist';
+  const description = clampString(playlist.description, MAX_PLAYLIST_DESC_LEN, '');
+  const coverImage = clampString(playlist.coverImage, MAX_URL_LEN, '');
+  const sourceType =
+    playlist.sourceType === 'youtube_import'
+      ? 'youtube_import'
+      : playlist.sourceType === 'created'
+        ? 'created'
+        : undefined;
+  const sourcePlaylistId = clampString(playlist.sourcePlaylistId, MAX_ID_LEN);
+  const path = `users/${uid}/playlists/${playlistId}`;
+
+  const dedupedTracks: ReturnType<typeof sanitizeTrackFields>[] = [];
+  const seenTrackIds = new Set<string>();
+  for (const t of playlist.tracks) {
+    try {
+      const fields = sanitizeTrackFields(t);
+      if (!seenTrackIds.has(fields.trackId)) {
+        seenTrackIds.add(fields.trackId);
+        dedupedTracks.push(fields);
+      }
+    } catch {
+      // skip invalid track identifier
+    }
+  }
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'playlists', playlistId), {
+      uid,
+      playlistId,
+      name,
+      description,
+      coverImage,
+      trackCount: Math.max(0, Math.min(10000, dedupedTracks.length)),
+      createdAtMs: Math.max(0, Math.round(playlist.createdAt)),
+      ...(sourceType ? { sourceType } : {}),
+      ...(sourcePlaylistId ? { sourcePlaylistId } : {}),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const CHUNK = 250;
+    const baseTime = Date.now();
+    for (let offset = 0; offset < dedupedTracks.length; offset += CHUNK) {
+      const slice = dedupedTracks.slice(offset, offset + CHUNK);
+      const batch = writeBatch(db);
+      for (let j = 0; j < slice.length; j++) {
+        const tFields = slice[j];
+        batch.set(
+          doc(db, 'users', uid, 'playlists', playlistId, 'tracks', tFields.trackId),
+          {
+            uid,
+            playlistId,
+            ...tFields,
+            addedAt: baseTime + offset + j,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }
+        );
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deletePlaylistInCloud(
+  uidRaw: string,
+  playlistIdRaw: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const playlistId = sanitizeId(playlistIdRaw);
+  const tracksPath = `users/${uid}/playlists/${playlistId}/tracks`;
+  const playlistPath = `users/${uid}/playlists/${playlistId}`;
+
+  try {
+    const tracksSnap = await getDocs(query(collection(db, tracksPath), limit(400)));
+    if (!tracksSnap.empty) {
+      const batch = writeBatch(db);
+      for (const td of tracksSnap.docs) {
+        batch.delete(td.ref);
+      }
+      await batch.commit();
+    }
+    await deleteDoc(doc(db, 'users', uid, 'playlists', playlistId));
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, playlistPath);
+  }
+}
+
+export async function addTrackToPlaylistInCloud(
+  uidRaw: string,
+  playlistIdRaw: string,
+  track: Track,
+  newTrackCount: number
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const playlistId = sanitizeId(playlistIdRaw);
+  const tFields = sanitizeTrackFields(track);
+  const trackPath = `users/${uid}/playlists/${playlistId}/tracks/${tFields.trackId}`;
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'playlists', playlistId, 'tracks', tFields.trackId), {
+      uid,
+      playlistId,
+      ...tFields,
+      addedAt: Date.now(),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await updateDoc(doc(db, 'users', uid, 'playlists', playlistId), {
+      trackCount: Math.max(0, Math.min(10000, newTrackCount)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.WRITE, trackPath);
+  }
+}
+
+export async function removeTrackFromPlaylistInCloud(
+  uidRaw: string,
+  playlistIdRaw: string,
+  trackIdRaw: string,
+  newTrackCount: number
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const playlistId = sanitizeId(playlistIdRaw);
+  const trackId = sanitizeId(trackIdRaw);
+  const trackPath = `users/${uid}/playlists/${playlistId}/tracks/${trackId}`;
+
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'playlists', playlistId, 'tracks', trackId));
+    await updateDoc(doc(db, 'users', uid, 'playlists', playlistId), {
+      trackCount: Math.max(0, Math.min(10000, newTrackCount)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, trackPath);
+  }
+}
+
+export async function recordSearchHistoryInCloud(
+  uidRaw: string,
+  track: Track,
+  queryText?: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const fields = sanitizeTrackFields(track);
+  const cleanQuery = clampString(queryText, MAX_QUERY_LEN);
+  const path = `users/${uid}/searchHistory/${fields.trackId}`;
+  const ref = doc(db, 'users', uid, 'searchHistory', fields.trackId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...fields,
+        ...(cleanQuery ? { queryText: cleanQuery } : {}),
+        searchedAt: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title: fields.title,
+        artist: fields.artist,
+        ...(fields.album ? { album: fields.album } : {}),
+        thumbnail: fields.thumbnail,
+        ...(cleanQuery ? { queryText: cleanQuery } : {}),
+        searchedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function removeStreamHistoryItemInCloud(
+  uidRaw: string,
+  trackIdRaw: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const trackId = sanitizeId(trackIdRaw);
+  const path = `users/${uid}/streamHistory/${trackId}`;
+  const ref = doc(db, 'users', uid, 'streamHistory', trackId);
+
+  try {
+    await deleteDoc(ref);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function clearAllStreamHistoryInCloud(uidRaw: string): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const path = `users/${uid}/streamHistory`;
+
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    for (const d of snap.docs) {
+      await deleteDoc(d.ref);
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+
+export async function removeSearchHistoryItemInCloud(
+  uidRaw: string,
+  trackIdRaw: string
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const trackId = sanitizeId(trackIdRaw);
+  const path = `users/${uid}/searchHistory/${trackId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'searchHistory', trackId));
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function clearSearchHistoryInCloud(uidRaw: string): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const path = `users/${uid}/searchHistory`;
+  try {
+    const snap = await getDocs(query(collection(db, path), limit(100)));
+    for (const d of snap.docs) {
+      await deleteDoc(d.ref);
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function recordStreamHistoryInCloud(
+  uidRaw: string,
+  track: Track
+): Promise<void> {
+  const uid = sanitizeId(uidRaw);
+  const fields = sanitizeTrackFields(track);
+  const path = `users/${uid}/streamHistory/${fields.trackId}`;
+  const ref = doc(db, 'users', uid, 'streamHistory', fields.trackId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...fields,
+        playCount: 1,
+        playedAt: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        title: fields.title,
+        artist: fields.artist,
+        ...(fields.album ? { album: fields.album } : {}),
+        thumbnail: fields.thumbnail,
+        playCount: increment(1),
+        playedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
