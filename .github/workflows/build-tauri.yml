@@ -36,15 +36,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Cache npm Dependencies
         uses: actions/cache@v4
         with:
           path: ~/AppData/Local/npm-cache
-          key: ${{ runner.os }}-npm-${{ hashFiles('package.json', 'package-lock.json', 'bun.lock') }}
+          key: ${{ runner.os }}-node24-npm-${{ hashFiles('package.json', 'package-lock.json', 'bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-npm-
+            ${{ runner.os }}-node24-npm-
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -52,7 +52,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Ensure Cargo Lockfile Exists
-        shell: powershell
+        shell: pwsh
         run: |
           if (-not (Test-Path "src-tauri/Cargo.lock")) {
             cargo generate-lockfile --manifest-path src-tauri/Cargo.toml
@@ -64,24 +64,37 @@ jobs:
           workspaces: './src-tauri -> target'
 
       - name: Install Frontend Dependencies
-        shell: powershell
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
           if (Test-Path "node_modules") {
-            Remove-Item -Recurse -Force node_modules
+            cmd /c "rmdir /s /q node_modules"
           }
+          $installed = $false
           if (Test-Path "package-lock.json") {
-            npm ci --include=optional --no-audit --no-fund
-          } else {
-            npm install --include=optional --no-audit --no-fund
+            npm ci --include=optional --legacy-peer-deps --no-audit --no-fund
+            if ($LASTEXITCODE -eq 0) {
+              $installed = $true
+            } else {
+              Write-Warning "npm ci failed (stale or cross-platform package-lock.json). Falling back to clean npm install..."
+              if (Test-Path "node_modules") {
+                cmd /c "rmdir /s /q node_modules"
+              }
+              Remove-Item -Force -ErrorAction SilentlyContinue package-lock.json
+            }
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not $installed) {
+            npm install --include=optional --legacy-peer-deps --no-audit --no-fund
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Verify Types, Lint, and Frontend Build
-        shell: powershell
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
           npm run lint
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          npx eslint .
+          npx --no-install eslint .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
