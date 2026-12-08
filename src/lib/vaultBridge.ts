@@ -22,13 +22,7 @@ const STORE_VAULT = 'vault';
 const MASTER_KEY_ID = 'aes256_gcm_master';
 const ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
 
-const ALL_LYRICS_PROVIDERS: LyricsProviderId[] = [
-  'lrclib',
-  'simpmusic',
-  'kugou',
-  'musixmatch',
-  'paxsenicx',
-];
+const ALL_LYRICS_PROVIDERS: LyricsProviderId[] = ['lrclib'];
 
 const artworkDataUrlMemory = new Map<string, string>();
 const artworkInFlight = new Map<string, Promise<string | null>>();

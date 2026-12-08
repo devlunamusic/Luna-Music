@@ -866,108 +866,67 @@ export async function getPlaylistDetails(
 }
 
 /**
- * Fetches lyrics with support for LRCLIB, KuGou, Musixmatch, SimpMusic, and Paxsenicx
+ * Fetches lyrics using LRCLIB
  */
 export async function getLyrics(
   params: URLSearchParams,
   customProxyUrl?: string
 ): Promise<LyricsResponse> {
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/lyrics?${params.toString()}`;
+  const queryParams = new URLSearchParams(params);
+  queryParams.set('provider', 'lrclib');
+  const targetUrl = `${base}/api/lyrics?${queryParams.toString()}`;
 
   const result = await safeFetchJson<LyricsResponse>(targetUrl);
-  if (result.ok && result.data) {
-    return result.data;
+  if (result.ok && result.data && (result.data.syncedLyrics || result.data.plainLyrics)) {
+    return {
+      ...result.data,
+      provider: 'LRCLIB',
+    };
   }
 
   const title = params.get('title') || 'Song';
   const artist = params.get('artist') || 'Artist';
-  const videoId = params.get('videoId') || '';
-  const providerKey = (params.get('provider') || 'lrclib').toLowerCase();
-  const labels: Record<string, string> = {
-    lrclib: 'LRCLIB',
-    kugou: 'KuGou',
-    musixmatch: 'Musixmatch',
-    simpmusic: 'SimpMusic',
-    paxsenicx: 'Paxsenicx',
-  };
-  const provider = labels[providerKey] || 'LRCLIB';
+  const provider = 'LRCLIB';
 
-  if (providerKey === 'simpmusic' && videoId) {
-    try {
-      const resp = await fetch(`https://api-lyrics.simpmusic.org/v1/${encodeURIComponent(videoId)}`, {
-        headers: { Accept: 'application/json' },
+  // Direct client-side LRCLIB fetch (CORS supported)
+  try {
+    const lrclibResp = await fetch(
+      `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`,
+      {
+        headers: { 'User-Agent': 'LunaMusic/1.0' },
         signal: AbortSignal.timeout(4500),
-      });
-      if (resp.ok) {
-        const json = (await resp.json()) as {
-          data?: Array<{ syncedLyrics?: string; plainLyric?: string; plainLyrics?: string }>;
+      }
+    );
+    if (lrclibResp.ok) {
+      const list = (await lrclibResp.json()) as Array<{
+        trackName?: string;
+        artistName?: string;
+        syncedLyrics?: string;
+        plainLyrics?: string;
+      }>;
+      const best = list[0];
+      if (best && (best.syncedLyrics || best.plainLyrics)) {
+        return {
+          provider,
+          trackName: best.trackName || title,
+          artistName: best.artistName || artist,
+          syncedLyrics: best.syncedLyrics || null,
+          plainLyrics: best.plainLyrics || null,
+          candidates: [
+            {
+              id: 1,
+              trackName: best.trackName || title,
+              artistName: best.artistName || artist,
+              syncedLyrics: best.syncedLyrics || null,
+              plainLyrics: best.plainLyrics || null,
+            },
+          ],
         };
-        const first = Array.isArray(json.data) ? json.data[0] : json.data;
-        if (first?.syncedLyrics || first?.plainLyrics || first?.plainLyric) {
-          return {
-            provider,
-            trackName: title,
-            artistName: artist,
-            syncedLyrics: first.syncedLyrics || null,
-            plainLyrics: first.plainLyrics || first.plainLyric || null,
-            candidates: [
-              {
-                id: 1,
-                trackName: title,
-                artistName: artist,
-                syncedLyrics: first.syncedLyrics || null,
-                plainLyrics: first.plainLyrics || first.plainLyric || null,
-              },
-            ],
-          };
-        }
       }
-    } catch {
-      // ignore
     }
-  }
-
-  // Direct client-side LRCLIB fetch (CORS supported) when LRCLIB selected
-  if (providerKey === 'lrclib') {
-    try {
-      const lrclibResp = await fetch(
-        `https://lrclib.net/api/search?track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist)}`,
-        {
-          headers: { 'User-Agent': 'LunaMusic/1.0' },
-          signal: AbortSignal.timeout(4500),
-        }
-      );
-      if (lrclibResp.ok) {
-        const list = (await lrclibResp.json()) as Array<{
-          trackName?: string;
-          artistName?: string;
-          syncedLyrics?: string;
-          plainLyrics?: string;
-        }>;
-        const best = list[0];
-        if (best) {
-          return {
-            provider,
-            trackName: best.trackName || title,
-            artistName: best.artistName || artist,
-            syncedLyrics: best.syncedLyrics || null,
-            plainLyrics: best.plainLyrics || null,
-            candidates: [
-              {
-                id: 1,
-                trackName: best.trackName || title,
-                artistName: best.artistName || artist,
-                syncedLyrics: best.syncedLyrics || null,
-                plainLyrics: best.plainLyrics || null,
-              },
-            ],
-          };
-        }
-      }
-    } catch {
-      // ignore
-    }
+  } catch {
+    // ignore
   }
 
   return {
@@ -1125,39 +1084,36 @@ export async function getStreamInfo(
 }
 
 /**
- * Fetches lyrics across providers for background offline caching
+ * Fetches LRCLIB lyrics for background offline caching
  */
 export async function prefetchLyricsForTrack(
   track: Track,
   customProxyUrl?: string
-): Promise<{ provider: 'lrclib' | 'simpmusic' | 'kugou'; candidate: LyricsCandidate } | null> {
-  const providers: Array<'lrclib' | 'simpmusic' | 'kugou'> = ['lrclib', 'simpmusic', 'kugou'];
-  for (const prov of providers) {
-    try {
-      const params = new URLSearchParams({
-        title: track.title,
-        artist: track.artist,
-        videoId: track.id,
-        duration: String(Math.round(track.durationSeconds || 0)),
-        provider: prov,
-      });
-      if (track.album) params.set('album', track.album);
-      const data = await getLyrics(params, customProxyUrl);
-      if (data.syncedLyrics || data.plainLyrics) {
-        return {
-          provider: prov,
-          candidate: {
-            id: 1,
-            trackName: data.trackName || track.title,
-            artistName: data.artistName || track.artist,
-            syncedLyrics: data.syncedLyrics,
-            plainLyrics: data.plainLyrics,
-          },
-        };
-      }
-    } catch {
-      // continue to next provider
+): Promise<{ provider: 'lrclib'; candidate: LyricsCandidate } | null> {
+  try {
+    const params = new URLSearchParams({
+      title: track.title,
+      artist: track.artist,
+      videoId: track.id,
+      duration: String(Math.round(track.durationSeconds || 0)),
+      provider: 'lrclib',
+    });
+    if (track.album) params.set('album', track.album);
+    const data = await getLyrics(params, customProxyUrl);
+    if (data.syncedLyrics || data.plainLyrics) {
+      return {
+        provider: 'lrclib',
+        candidate: {
+          id: 1,
+          trackName: data.trackName || track.title,
+          artistName: data.artistName || track.artist,
+          syncedLyrics: data.syncedLyrics,
+          plainLyrics: data.plainLyrics,
+        },
+      };
     }
+  } catch {
+    // ignore lyrics prefetch failure
   }
   return null;
 }

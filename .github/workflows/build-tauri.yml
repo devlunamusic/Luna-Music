@@ -101,7 +101,7 @@ jobs:
 
       - name: Configure Version & Auto-Updater
         id: meta
-        shell: powershell
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_SIGNING_PUBLIC_KEY }}
@@ -184,55 +184,65 @@ jobs:
           echo "release_repo=$releaseRepo" >> $env:GITHUB_OUTPUT
 
       - name: Install WiX Toolset
-        shell: powershell
+        shell: pwsh
         run: |
-          if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
-            choco install wixtoolset -y
+          $ErrorActionPreference = "Continue"
+          function Test-WixBinDir($dir) {
+            if (-not $dir -or -not (Test-Path $dir)) { return $false }
+            return (Test-Path (Join-Path $dir "candle.exe")) -and
+                   (Test-Path (Join-Path $dir "light.exe")) -and
+                   (Test-Path (Join-Path $dir "WixUIExtension.dll"))
           }
-          # Ensure WiX bin directory is correctly added to GITHUB_PATH and WIX environment variable
+
           $wixPaths = @(
-            "$env:WIX",
-            "C:\Program Files (x86)\WiX Toolset v3.11\bin",
-            "C:\Program Files\WiX Toolset v3.11\bin",
+            $env:WIX,
+            $(if ($env:WIX) { Join-Path $env:WIX "bin" }),
             "C:\Program Files (x86)\WiX Toolset v3.14\bin",
             "C:\Program Files\WiX Toolset v3.14\bin",
-            "$env:USERPROFILE\.dotnet\tools",
-            "C:\ProgramData\chocolatey\bin"
+            "C:\Program Files (x86)\WiX Toolset v3.11\bin",
+            "C:\Program Files\WiX Toolset v3.11\bin"
           )
+
           $foundWix = ""
           foreach ($p in $wixPaths) {
-            if ($p -and (Test-Path (Join-Path $p "candle.exe"))) {
+            if (Test-WixBinDir $p) {
               $foundWix = $p
               break
             }
           }
+
           if (-not $foundWix) {
-            # Search program files recursively for candle.exe
-            $candidate = Get-ChildItem -Path "C:\Program Files*", "C:\ProgramData\chocolatey" -Filter "candle.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($candidate) {
-              $foundWix = $candidate.Directory.FullName
+            choco install wixtoolset --version=3.11.2 -y --no-progress
+            $searchRoots = @("C:\Program Files*", "C:\ProgramData\chocolatey\lib") | Where-Object { Test-Path $_ }
+            if ($searchRoots) {
+              $candidate = Get-ChildItem -Path $searchRoots -Filter "WixUIExtension.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($candidate -and (Test-WixBinDir $candidate.Directory.FullName)) {
+                $foundWix = $candidate.Directory.FullName
+              }
             }
           }
+
           if ($foundWix) {
-            Write-Host "Found WiX Toolset at: $foundWix"
-            echo "$foundWix" >> $env:GITHUB_PATH
-            echo "WIX=$foundWix" >> $env:GITHUB_ENV
+            Write-Host "Found WiX Toolset v3 at: $foundWix"
+            "$foundWix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "WIX=$foundWix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } else {
-            Write-Warning "candle.exe not found in standard locations. Tauri MSI build might fail if WiX is missing."
+            Write-Host "Using Tauri's built-in WiX v3 downloader during MSI bundling."
           }
 
       - name: Build Tauri Desktop App (NSIS & MSI)
-        shell: powershell
+        shell: pwsh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          npx tauri build --verbose --bundles nsis,msi
+          $ErrorActionPreference = "Continue"
+          npx --no-install tauri build --verbose --bundles nsis,msi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Prepare Auto-Updater Release Manifest (latest.json)
         if: steps.meta.outputs.updater_ready == 'true'
-        shell: powershell
+        shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           $tag = "${{ steps.meta.outputs.tag }}"

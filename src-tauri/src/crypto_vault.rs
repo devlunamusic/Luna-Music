@@ -1788,65 +1788,6 @@ pub async fn vault_remove_track_assets(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn vault_remove_track_audio(track_id: String) -> Result<(), String> {
-    let id = validate_id(&track_id)?.to_string();
-    if let Ok(audio_dir) = cache_sub_dir("audio") {
-        let enc_path = audio_dir.join(format!("track_{id}.enc"));
-        if enc_path.exists() {
-            let _ = fs::remove_file(enc_path);
-        }
-        cleanup_other_audio_files(&audio_dir, &id);
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn vault_remove_track_artwork(
-    _track_id: String,
-    art_keys: Vec<String>,
-) -> Result<(), String> {
-    if let Ok(art_dir) = cache_sub_dir("artwork") {
-        for raw_key in art_keys {
-            if let Ok(clean_key) = validate_id(&raw_key) {
-                if let Ok(bin_path) = confined_path(&art_dir, &format!("art_{clean_key}.bin")) {
-                    if bin_path.is_file() {
-                        let _ = fs::remove_file(bin_path);
-                    }
-                }
-                if let Ok(mime_path) = confined_path(&art_dir, &format!("art_{clean_key}.mime")) {
-                    if mime_path.is_file() {
-                        let _ = fs::remove_file(mime_path);
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[tauri::command]
-pub async fn vault_remove_track_lyrics(track_id: String) -> Result<(), String> {
-    let id = validate_id(&track_id)?.to_string();
-    if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
-        if let Ok(lyrics_path) = confined_path(&lyrics_dir, &format!("lyrics_{id}.json")) {
-            if lyrics_path.is_file() {
-                let _ = fs::remove_file(lyrics_path);
-            }
-        }
-    }
-    if let Ok(state_dir) = cache_sub_dir("state") {
-        for prov in ["lrclib", "simpmusic", "kugou", "musixmatch", "paxsenicx"] {
-            if let Ok(slot_path) = confined_path(&state_dir, &format!("state_lyrics_v4_{prov}_{id}.enc")) {
-                if slot_path.is_file() {
-                    let _ = fs::remove_file(slot_path);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn download_and_save_artwork(
     client: &reqwest::Client,
     url: &str,

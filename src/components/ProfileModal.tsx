@@ -13,7 +13,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import type { StreamHistoryStat, Track, UserPlaylist } from '../types/music';
-import { formatListeningTime, formatRelativeTime, formatTime } from '../utils/format';
+import { formatListeningTime, formatTime } from '../utils/format';
 import { ArtistAvatar } from './ArtistAvatar';
 import { parseArtistSegments } from './ArtistLinks';
 import { ArtworkImage } from './ArtworkImage';
@@ -494,10 +494,6 @@ export function ProfileModal({
                             {stat.track.artist}
                           </p>
                         </div>
-
-                        <span className="text-xs text-zinc-500 font-medium tabular-nums shrink-0">
-                          {formatRelativeTime(stat.playedAt)}
-                        </span>
                       </button>
                     );
                   })}

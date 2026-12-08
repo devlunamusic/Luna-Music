@@ -103,9 +103,9 @@ function PlaylistCollectionRow({
   const drag = useDragScroll(hasMore, loadingMore, onFetchMore);
 
   return (
-    <section className="flex flex-col gap-1.5">
+    <section className="flex flex-col gap-2.5">
       <h2
-        className="text-base font-semibold text-white"
+        className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
         style={{ fontFamily: 'var(--font-display)' }}
       >
         {row.title}
@@ -313,7 +313,7 @@ export function HomePage({
   };
 
   return (
-    <div className="w-full px-5 lg:px-7 py-3 flex flex-col gap-2.5">
+    <div className="w-full px-5 lg:px-7 py-4 flex flex-col gap-7">
       {isOffline && (
         <div className="px-3.5 py-2 rounded-xl bg-[#181818] border border-white/[0.06] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0">
@@ -337,11 +337,11 @@ export function HomePage({
       )}
 
       {/* Top Tracks — Compact 3-Column Grid */}
-      <section className="flex flex-col gap-1.5 pt-1">
+      <section className="flex flex-col gap-2.5 pt-1">
         {isOffline || loading ? (
           <>
-            <div className="flex items-center justify-between h-8">
-              <div className="h-5 w-28 bg-[#1C1C1C] rounded animate-pulse" />
+            <div className="flex items-center justify-between h-9">
+              <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
               {!isOffline && (
                 <div className="h-8 w-20 bg-[#1C1C1C] rounded animate-pulse" />
               )}
@@ -359,7 +359,7 @@ export function HomePage({
           <>
             <div className="flex items-center justify-between">
               <h2
-                className="text-base font-semibold text-white"
+                className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 For You
@@ -406,8 +406,8 @@ export function HomePage({
       {/* Personalized For You (visible only when signed in, online, and after 10 played songs) */}
       {isLoggedIn && !isOffline && forYouTracks.length >= 10 && (
         loading ? (
-          <section className="flex flex-col gap-1.5 pb-1">
-            <div className="h-5 w-24 bg-[#1C1C1C] rounded animate-pulse" />
+          <section className="flex flex-col gap-2.5 pb-1">
+            <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
             <div className="flex gap-1.5 overflow-hidden">
               {Array.from({ length: 8 }).map((_, i) => (
                 <div key={i} className="w-[184px] shrink-0 flex flex-col gap-1.5 p-1.5">
@@ -419,10 +419,10 @@ export function HomePage({
             </div>
           </section>
         ) : (
-          <section className="flex flex-col gap-1.5 pb-1">
+          <section className="flex flex-col gap-2.5 pb-1">
             <div className="flex items-center justify-between gap-4">
               <h2
-                className="text-base font-semibold text-white"
+                className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
                 Jump back in
@@ -554,10 +554,10 @@ export function HomePage({
 
       {/* Curated YouTube Music Playlist Collections */}
       {isOffline || loading ? (
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-7">
           {Array.from({ length: 4 }).map((_, rIdx) => (
-            <div key={rIdx} className="flex flex-col gap-1.5">
-              <div className="h-5 w-36 bg-[#1C1C1C] rounded animate-pulse" />
+            <div key={rIdx} className="flex flex-col gap-2.5">
+              <div className="h-7 w-44 bg-[#1C1C1C] rounded animate-pulse" />
               <div className="flex gap-1.5 overflow-hidden">
                 {Array.from({ length: 8 }).map((__, i) => (
                   <div key={i} className="w-[184px] shrink-0 flex flex-col gap-1.5 p-1.5">

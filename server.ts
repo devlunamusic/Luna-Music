@@ -4,7 +4,6 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import zlib from 'zlib';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2174,174 +2173,10 @@ async function createApp() {
     }
   });
 
-  // Cached anonymous desktop token for Musixmatch
-  let cachedMxmToken: { token: string; expiresAt: number } | null = null;
-
-  async function getMusixmatchToken(): Promise<string | null> {
-    const envToken = process.env.MUSIXMATCH_USER_TOKEN?.trim();
-    if (envToken) return envToken;
-    if (cachedMxmToken && cachedMxmToken.expiresAt > Date.now()) {
-      return cachedMxmToken.token;
-    }
-    try {
-      const guid = crypto.randomUUID();
-      const resp = await fetch(
-        `https://apic-desktop.musixmatch.com/ws/1.1/token.get?app_id=web-desktop-app-v1.0&guid=${encodeURIComponent(guid)}`,
-        {
-          headers: {
-            'User-Agent':
-              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            Accept: 'application/json',
-          },
-          signal: AbortSignal.timeout(5500),
-        }
-      );
-      if (!resp.ok) return null;
-      const json = (await resp.json()) as {
-        message?: { header?: { status_code?: number }; body?: { user_token?: string } };
-      };
-      const tok = json?.message?.body?.user_token;
-      if (tok && tok !== 'UpgradeOnlyUpgradeOnlyUpgradeOnlyUpgradeOnly') {
-        cachedMxmToken = { token: tok, expiresAt: Date.now() + 10 * 60 * 1000 };
-        return tok;
-      }
-    } catch {
-      // ignore
-    }
-    return null;
-  }
-
-  function formatLrcTimestamp(ms: number): string {
-    const safeMs = Math.max(0, ms);
-    const totalSec = Math.floor(safeMs / 1000);
-    const mins = Math.floor(totalSec / 60);
-    const secs = totalSec % 60;
-    const centis = Math.floor((safeMs % 1000) / 10);
-    return `[${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}.${String(centis).padStart(2, '0')}]`;
-  }
-
-  function decodeKrcToLrc(base64Content: string): { synced: string | null; plain: string | null } {
-    const rawBuf = Buffer.from(base64Content, 'base64');
-    if (rawBuf.length <= 4) return { synced: null, plain: null };
-
-    // Verify krc1 header or decode XOR payload
-    const key = [0x40, 0x37, 0x70, 0x32, 0x72, 0x41, 0x24, 0x6d, 0x2d, 0x72, 0x40, 0x72, 0x54, 0x26, 0x5f, 0x23];
-    const hasHeader = rawBuf.subarray(0, 4).toString('ascii') === 'krc1';
-    const encoded = hasHeader ? rawBuf.subarray(4) : rawBuf;
-    const xored = Buffer.allocUnsafe(encoded.length);
-    for (let i = 0; i < encoded.length; i++) {
-      xored[i] = encoded[i] ^ key[i % key.length];
-    }
-
-    const decoded = zlib.inflateSync(xored).toString('utf8');
-    const syncedLines: string[] = [];
-    const plainLines: string[] = [];
-
-    for (const line of decoded.split(/\r?\n/)) {
-      const m = line.match(/^\[(\d+),(\d+)\](.*)$/);
-      if (!m) continue;
-      const startMs = Number(m[1]);
-      const cleanLine = m[3].replace(/<[^>]+>/g, '').trim();
-      if (!cleanLine) continue;
-      syncedLines.push(`${formatLrcTimestamp(startMs)}${cleanLine}`);
-      plainLines.push(cleanLine);
-    }
-
-    if (syncedLines.length === 0) return { synced: null, plain: null };
-    return { synced: syncedLines.join('\n'), plain: plainLines.join('\n') };
-  }
-
-  function parseTtmlOrPaxsenixToLrc(payload: unknown): { synced: string | null; plain: string | null } {
-    if (!payload || typeof payload !== 'object') return { synced: null, plain: null };
-    const obj = payload as Record<string, unknown>;
-
-    if (typeof obj.lyrics === 'string' && obj.lyrics.includes('[')) {
-      const plain = obj.lyrics.replace(/\[\d{1,3}:\d{2}(?:\.\d{1,3})?\]/g, '').trim();
-      return { synced: obj.lyrics, plain };
-    }
-
-    const content = Array.isArray(obj.content)
-      ? obj.content
-      : Array.isArray(obj.lyrics)
-        ? obj.lyrics
-        : null;
-    if (content) {
-      const syncedLines: string[] = [];
-      const plainLines: string[] = [];
-      for (const row of content) {
-        if (!row || typeof row !== 'object') continue;
-        const r = row as Record<string, unknown>;
-        let text = '';
-        if (typeof r.text === 'string') {
-          text = r.text.trim();
-        } else if (Array.isArray(r.text)) {
-          text = r.text
-            .map((part) => (part && typeof part === 'object' ? String((part as Record<string, unknown>).text || '') : ''))
-            .join('')
-            .trim();
-        } else if (typeof r.words === 'string') {
-          text = r.words.trim();
-        }
-        if (!text) continue;
-        const ms =
-          typeof r.timestamp === 'number'
-            ? r.timestamp
-            : typeof r.startTimeMs === 'number'
-              ? r.startTimeMs
-              : typeof r.begin === 'number'
-                ? r.begin
-                : null;
-        if (ms !== null) {
-          syncedLines.push(`${formatLrcTimestamp(ms)}${text}`);
-        }
-        plainLines.push(text);
-      }
-      if (syncedLines.length > 0 || plainLines.length > 0) {
-        return {
-          synced: syncedLines.length > 0 ? syncedLines.join('\n') : null,
-          plain: plainLines.join('\n') || null,
-        };
-      }
-    }
-
-    const ttml = typeof obj.ttml === 'string' ? obj.ttml : typeof obj.lyrics === 'string' ? obj.lyrics : '';
-    if (ttml && ttml.includes('<p')) {
-      const pRe = /<p\b[^>]*begin="([^"]+)"[^>]*>([\s\S]*?)<\/p>/gi;
-      const syncedLines: string[] = [];
-      const plainLines: string[] = [];
-      let match: RegExpExecArray | null;
-      while ((match = pRe.exec(ttml)) !== null) {
-        const beginStr = match[1];
-        const inner = match[2].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
-        if (!inner) continue;
-        let ms = 0;
-        if (/^\d+(?:\.\d+)?s?$/i.test(beginStr)) {
-          ms = Math.round(parseFloat(beginStr) * 1000);
-        } else {
-          const parts = beginStr.split(':').map(Number);
-          if (parts.length === 2 && parts.every((n) => !Number.isNaN(n))) {
-            ms = Math.round((parts[0] * 60 + parts[1]) * 1000);
-          } else if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
-            ms = Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000);
-          }
-        }
-        syncedLines.push(`${formatLrcTimestamp(ms)}${inner}`);
-        plainLines.push(inner);
-      }
-      if (syncedLines.length > 0) {
-        return { synced: syncedLines.join('\n'), plain: plainLines.join('\n') };
-      }
-    }
-
-    return { synced: null, plain: null };
-  }
-
   app.get('/api/lyrics', async (req, res) => {
     const rawTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
     const rawArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
     const rawAlbum = typeof req.query.album === 'string' ? req.query.album.trim() : '';
-    const videoId = typeof req.query.videoId === 'string' ? req.query.videoId.trim() : '';
-    const providerParam = typeof req.query.provider === 'string' ? req.query.provider.toLowerCase() : 'lrclib';
     const durationNum = Number(req.query.duration || 0);
 
     if (!rawTitle || rawTitle.length > 200) {
@@ -2371,15 +2206,6 @@ async function createApp() {
       plainLyrics: string | null;
     }
 
-    const PROVIDER_LABELS: Record<string, string> = {
-      lrclib: 'LRCLIB',
-      kugou: 'KuGou',
-      musixmatch: 'Musixmatch',
-      simpmusic: 'SimpMusic',
-      paxsenicx: 'Paxsenicx',
-    };
-    const providerLabel = PROVIDER_LABELS[providerParam] || 'LRCLIB';
-
     try {
       const candidates: LyricCandidateOut[] = [];
       let nextId = 1;
@@ -2397,279 +2223,73 @@ async function createApp() {
         });
       };
 
-      if (providerParam === 'kugou') {
-        const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
-        const durMs = durationNum > 0 ? Math.round(durationNum * 1000) : 0;
-        const searchUrl = `https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${encodeURIComponent(q)}${
-          durMs > 0 ? `&duration=${durMs}` : ''
-        }`;
-        const sResp = await fetch(searchUrl, {
-          headers: { 'User-Agent': 'LunaMusic/1.0' },
-          signal: AbortSignal.timeout(6000),
+      const seenIds = new Set<number>();
+      const pushLrc = (item: {
+        id?: number;
+        trackName?: string;
+        artistName?: string;
+        albumName?: string;
+        duration?: number;
+        syncedLyrics?: string | null;
+        plainLyrics?: string | null;
+      }) => {
+        if (!item || typeof item.id !== 'number' || seenIds.has(item.id)) return;
+        if (!item.syncedLyrics && !item.plainLyrics) return;
+        seenIds.add(item.id);
+        pushOut({
+          id: item.id,
+          trackName: item.trackName || cleanTitle,
+          artistName: item.artistName || rawArtist,
+          albumName: item.albumName,
+          duration: item.duration,
+          syncedLyrics: item.syncedLyrics || null,
+          plainLyrics: item.plainLyrics || null,
+        });
+      };
+
+      if (cleanArtist && durationNum > 5) {
+        const getParams = new URLSearchParams({
+          track_name: cleanTitle,
+          artist_name: cleanArtist,
+          duration: String(Math.round(durationNum)),
+        });
+        if (rawAlbum) getParams.set('album_name', rawAlbum);
+
+        const getResp = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
+          headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
+          signal: AbortSignal.timeout(5000),
         }).catch(() => null);
 
-        if (sResp?.ok) {
-          const sJson = (await sResp.json()) as {
-            candidates?: Array<{ id?: string; accesskey?: string; duration?: number; soundname?: string; singer?: string }>;
-          };
-          for (const cand of (sJson.candidates || []).slice(0, 3)) {
-            if (!cand.id || !cand.accesskey) continue;
-            const dlResp = await fetch(
-              `https://lyrics.kugou.com/download?ver=1&client=pc&id=${encodeURIComponent(cand.id)}&accesskey=${encodeURIComponent(cand.accesskey)}&fmt=krc&charset=utf8`,
-              { headers: { 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(5000) }
-            ).catch(() => null);
-            if (!dlResp?.ok) continue;
-            const dlJson = (await dlResp.json()) as { content?: string };
-            if (!dlJson.content) continue;
-            try {
-              const parsed = decodeKrcToLrc(dlJson.content);
-              if (parsed.synced || parsed.plain) {
-                pushOut({
-                  trackName: cand.soundname || cleanTitle,
-                  artistName: cand.singer || cleanArtist || rawArtist,
-                  duration: cand.duration ? Math.round(cand.duration / 1000) : durationNum || undefined,
-                  syncedLyrics: parsed.synced,
-                  plainLyrics: parsed.plain,
-                });
-              }
-            } catch {
-              // ignore malformed krc candidate
-            }
-          }
+        if (getResp?.ok) {
+          pushLrc((await getResp.json()) as LyricCandidateOut);
         }
-      } else if (providerParam === 'simpmusic') {
-        const endpoints: string[] = [];
-        if (VIDEO_ID_RE.test(videoId)) {
-          endpoints.push(`https://api-lyrics.simpmusic.org/v1/${encodeURIComponent(videoId)}`);
+      }
+
+      const searchParams = new URLSearchParams({ track_name: cleanTitle });
+      if (cleanArtist) searchParams.set('artist_name', cleanArtist);
+
+      const searchResp = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, {
+        headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
+        signal: AbortSignal.timeout(6000),
+      }).catch(() => null);
+
+      if (searchResp?.ok) {
+        const list = (await searchResp.json()) as LyricCandidateOut[];
+        if (Array.isArray(list)) {
+          for (const item of list.slice(0, 8)) pushLrc(item);
         }
+      }
+
+      if (candidates.length === 0) {
         const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
-        endpoints.push(`https://api-lyrics.simpmusic.org/v1/search?q=${encodeURIComponent(q)}`);
-
-        for (const ep of endpoints) {
-          if (candidates.length > 0) break;
-          const resp = await fetch(ep, {
-            headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' },
-            signal: AbortSignal.timeout(6000),
-          }).catch(() => null);
-          if (!resp?.ok) continue;
-          const json = (await resp.json()) as {
-            data?: Array<{
-              syncedLyrics?: string;
-              plainLyric?: string;
-              plainLyrics?: string;
-              songTitle?: string;
-              artistName?: string;
-              duration?: number;
-            }> | {
-              syncedLyrics?: string;
-              plainLyric?: string;
-              plainLyrics?: string;
-              songTitle?: string;
-              artistName?: string;
-              duration?: number;
-            };
-          };
-          const items = Array.isArray(json.data) ? json.data : json.data ? [json.data] : [];
-          for (const item of items) {
-            const synced = item.syncedLyrics || null;
-            const plain = item.plainLyrics || item.plainLyric || null;
-            if (synced || plain) {
-              pushOut({
-                trackName: item.songTitle || cleanTitle,
-                artistName: item.artistName || cleanArtist || rawArtist,
-                duration: item.duration,
-                syncedLyrics: synced,
-                plainLyrics: plain,
-              });
-            }
-          }
-        }
-      } else if (providerParam === 'paxsenicx') {
-        const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
-        let appleId = '';
-        const paxSearch = await fetch(
-          `https://lyrics.paxsenix.org/apple-music/search?q=${encodeURIComponent(q)}`,
-          { headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(5500) }
-        ).catch(() => null);
-        if (paxSearch?.ok) {
-          const arr = (await paxSearch.json()) as Array<{ id?: string | number }>;
-          if (Array.isArray(arr) && arr[0]?.id) {
-            appleId = String(arr[0].id);
-          }
-        }
-        if (!appleId) {
-          const itunesResp = await fetch(
-            `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=3`,
-            { signal: AbortSignal.timeout(5000) }
-          ).catch(() => null);
-          if (itunesResp?.ok) {
-            const itJson = (await itunesResp.json()) as { results?: Array<{ trackId?: number }> };
-            if (itJson.results?.[0]?.trackId) {
-              appleId = String(itJson.results[0].trackId);
-            }
-          }
-        }
-        if (appleId) {
-          const paxLyrics = await fetch(
-            `https://lyrics.paxsenix.org/apple-music/lyrics?id=${encodeURIComponent(appleId)}`,
-            { headers: { Accept: 'application/json', 'User-Agent': 'LunaMusic/1.0' }, signal: AbortSignal.timeout(6500) }
-          ).catch(() => null);
-          if (paxLyrics?.ok) {
-            const lJson = await paxLyrics.json().catch(() => null);
-            const parsed = parseTtmlOrPaxsenixToLrc(lJson);
-            if (parsed.synced || parsed.plain) {
-              pushOut({
-                trackName: cleanTitle,
-                artistName: cleanArtist || rawArtist,
-                syncedLyrics: parsed.synced,
-                plainLyrics: parsed.plain,
-              });
-            }
-          }
-        }
-      } else if (providerParam === 'musixmatch') {
-        const token = await getMusixmatchToken();
-        if (token) {
-          const mxParams = new URLSearchParams({
-            format: 'json',
-            namespace: 'lyrics_richsynched',
-            subtitle_format: 'lrc',
-            app_id: 'web-desktop-app-v1.0',
-            usertoken: token,
-            q_track: cleanTitle,
-          });
-          if (cleanArtist) mxParams.set('q_artist', cleanArtist);
-          if (durationNum > 0) mxParams.set('q_duration', String(Math.round(durationNum)));
-
-          const mxResp = await fetch(
-            `https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get?${mxParams.toString()}`,
-            {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                Cookie: `x-mxm-token-cookie=${token}; mxm-encrypted-token=`,
-                Accept: 'application/json',
-              },
-              signal: AbortSignal.timeout(6500),
-            }
-          ).catch(() => null);
-
-          if (mxResp?.ok) {
-            const mxJson = (await mxResp.json()) as {
-              message?: {
-                body?: {
-                  macro_calls?: {
-                    'track.subtitles.get'?: {
-                      message?: {
-                        body?: {
-                          subtitle_list?: Array<{ subtitle?: { subtitle_body?: string } }>;
-                        };
-                      };
-                    };
-                    'track.lyrics.get'?: {
-                      message?: {
-                        body?: {
-                          lyrics?: { lyrics_body?: string };
-                        };
-                      };
-                    };
-                    'matcher.track.get'?: {
-                      message?: {
-                        body?: {
-                          track?: { track_name?: string; artist_name?: string; track_length?: number };
-                        };
-                      };
-                    };
-                  };
-                };
-              };
-            };
-            const calls = mxJson?.message?.body?.macro_calls;
-            const synced =
-              calls?.['track.subtitles.get']?.message?.body?.subtitle_list?.[0]?.subtitle
-                ?.subtitle_body || null;
-            const plain = calls?.['track.lyrics.get']?.message?.body?.lyrics?.lyrics_body || null;
-            const meta = calls?.['matcher.track.get']?.message?.body?.track;
-            if (synced || plain) {
-              pushOut({
-                trackName: meta?.track_name || cleanTitle,
-                artistName: meta?.artist_name || cleanArtist || rawArtist,
-                duration: meta?.track_length || durationNum || undefined,
-                syncedLyrics: synced,
-                plainLyrics: plain,
-              });
-            }
-          }
-        }
-      } else {
-        // Default: LRCLIB
-        const seenIds = new Set<number>();
-        const pushLrc = (item: {
-          id?: number;
-          trackName?: string;
-          artistName?: string;
-          albumName?: string;
-          duration?: number;
-          syncedLyrics?: string | null;
-          plainLyrics?: string | null;
-        }) => {
-          if (!item || typeof item.id !== 'number' || seenIds.has(item.id)) return;
-          if (!item.syncedLyrics && !item.plainLyrics) return;
-          seenIds.add(item.id);
-          pushOut({
-            id: item.id,
-            trackName: item.trackName || cleanTitle,
-            artistName: item.artistName || rawArtist,
-            albumName: item.albumName,
-            duration: item.duration,
-            syncedLyrics: item.syncedLyrics || null,
-            plainLyrics: item.plainLyrics || null,
-          });
-        };
-
-        if (cleanArtist && durationNum > 5) {
-          const getParams = new URLSearchParams({
-            track_name: cleanTitle,
-            artist_name: cleanArtist,
-            duration: String(Math.round(durationNum)),
-          });
-          if (rawAlbum) getParams.set('album_name', rawAlbum);
-
-          const getResp = await fetch(`https://lrclib.net/api/get?${getParams.toString()}`, {
-            headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
-            signal: AbortSignal.timeout(5000),
-          }).catch(() => null);
-
-          if (getResp?.ok) {
-            pushLrc((await getResp.json()) as LyricCandidateOut);
-          }
-        }
-
-        const searchParams = new URLSearchParams({ track_name: cleanTitle });
-        if (cleanArtist) searchParams.set('artist_name', cleanArtist);
-
-        const searchResp = await fetch(`https://lrclib.net/api/search?${searchParams.toString()}`, {
+        const broadResp = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
           headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
           signal: AbortSignal.timeout(6000),
         }).catch(() => null);
-
-        if (searchResp?.ok) {
-          const list = (await searchResp.json()) as LyricCandidateOut[];
+        if (broadResp?.ok) {
+          const list = (await broadResp.json()) as LyricCandidateOut[];
           if (Array.isArray(list)) {
             for (const item of list.slice(0, 8)) pushLrc(item);
-          }
-        }
-
-        if (candidates.length === 0) {
-          const q = [cleanTitle, cleanArtist].filter(Boolean).join(' ');
-          const broadResp = await fetch(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, {
-            headers: { 'User-Agent': 'LunaMusic/1.0 (https://lrclib.net)' },
-            signal: AbortSignal.timeout(6000),
-          }).catch(() => null);
-          if (broadResp?.ok) {
-            const list = (await broadResp.json()) as LyricCandidateOut[];
-            if (Array.isArray(list)) {
-              for (const item of list.slice(0, 8)) pushLrc(item);
-            }
           }
         }
       }
@@ -2687,7 +2307,7 @@ async function createApp() {
       const best = candidates[0] || null;
 
       res.json({
-        provider: providerLabel,
+        provider: 'LRCLIB',
         trackName: best?.trackName || cleanTitle,
         artistName: best?.artistName || rawArtist,
         syncedLyrics: best?.syncedLyrics || null,

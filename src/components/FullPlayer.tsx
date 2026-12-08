@@ -20,6 +20,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlaybackOrigin } from '../hooks/useAudioPlayer';
 import {
@@ -39,7 +40,6 @@ import {
   isTrackFullyDownloaded,
   type LikedTrackEntry,
   type LyricsCandidate,
-  type LyricsProviderId,
   type Track,
 } from '../types/music';
 import {
@@ -52,18 +52,6 @@ import { ArtworkImage } from './ArtworkImage';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtistLinks, getPrimaryArtistName } from './ArtistLinks';
 import { MarqueeText } from './MarqueeText';
-
-const LYRICS_PROVIDERS: Array<{ id: LyricsProviderId; label: string }> = [
-  { id: 'lrclib', label: 'LRCLIB' },
-  { id: 'kugou', label: 'KuGou' },
-  { id: 'musixmatch', label: 'Musixmatch' },
-  { id: 'simpmusic', label: 'SimpMusic' },
-  { id: 'paxsenicx', label: 'Paxsenicx' },
-];
-
-function getProviderLabel(id: LyricsProviderId): string {
-  return LYRICS_PROVIDERS.find((p) => p.id === id)?.label || 'LRCLIB';
-}
 
 interface ParsedLyricLine {
   id: string;
@@ -177,15 +165,12 @@ export function FullPlayer({
   const [candidates, setCandidates] = useState<LyricsCandidate[]>([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState<number | null>(null);
   const [offsetByTrack, setOffsetByTrack] = useState<Record<string, number>>({});
-  const [autoFollow, setAutoFollow] = useState(true);
-  const [lyricsProvider, setLyricsProvider] = useState<LyricsProviderId>('lrclib');
-  const [providerMenuOpen, setProviderMenuOpen] = useState(false);
   const [ambientCachedSrc, setAmbientCachedSrc] = useState<string>('');
   const [ambientCandidateIdx, setAmbientCandidateIdx] = useState(0);
 
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const programmaticScrollRef = useRef(false);
+  const scrollAnimRafRef = useRef<number | null>(null);
 
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingSeekRef = useRef(false);
@@ -232,19 +217,15 @@ export function FullPlayer({
   }, [currentTime, offsetSeconds, parsedSyncedLines]);
 
   const fetchLyricsForTrack = useCallback(
-    async (track: Track, providerOverride?: LyricsProviderId) => {
-      const activeProvider = providerOverride || lyricsProvider;
+    async (track: Track) => {
       setLyricsLoading(true);
       setLyricsError(null);
 
       try {
-        const cached = await loadCachedTrackLyrics(track.id, activeProvider);
+        const cached = await loadCachedTrackLyrics(track.id, 'lrclib');
         if (cached && (cached.candidate.syncedLyrics || cached.candidate.plainLyrics)) {
           setCandidates([cached.candidate]);
           setSelectedCandidateId(cached.candidate.id);
-          if (cached.provider !== activeProvider) {
-            setLyricsProvider(cached.provider);
-          }
           setLyricsLoading(false);
           if (isOffline) return;
         }
@@ -263,7 +244,7 @@ export function FullPlayer({
           artist: track.artist,
           videoId: track.id,
           duration: String(Math.round(track.durationSeconds || duration || 0)),
-          provider: activeProvider,
+          provider: 'lrclib',
         });
         if (track.album) params.set('album', track.album);
 
@@ -278,7 +259,7 @@ export function FullPlayer({
           };
           setCandidates([candidate]);
           setSelectedCandidateId(1);
-          void saveCachedTrackLyrics(track.id, activeProvider, candidate);
+          void saveCachedTrackLyrics(track.id, 'lrclib', candidate);
         } else {
           setCandidates([]);
           setSelectedCandidateId(null);
@@ -289,7 +270,7 @@ export function FullPlayer({
         setLyricsLoading(false);
       }
     },
-    [duration, isOffline, lyricsProvider]
+    [duration, isOffline]
   );
 
   const ambientCandidates = useMemo(() => {
@@ -349,40 +330,97 @@ export function FullPlayer({
     if (!isOpen || !currentTrack) return;
     setCandidates([]);
     setSelectedCandidateId(null);
-    setAutoFollow(true);
-    setProviderMenuOpen(false);
     void fetchLyricsForTrack(currentTrack);
   }, [currentTrack?.id, isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const scrollToLine = useCallback((lineId: string, smooth = true) => {
+    const container = lyricsScrollRef.current;
+    const el = lineRefs.current[lineId];
+    if (!container || !el) return;
+
+    if (scrollAnimRafRef.current != null) {
+      cancelAnimationFrame(scrollAnimRafRef.current);
+      scrollAnimRafRef.current = null;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    const elRect = el.getBoundingClientRect();
+    const startScrollTop = container.scrollTop;
+    const elOffsetTop = elRect.top - containerRect.top + startScrollTop;
+    const targetScrollTop = Math.max(
+      0,
+      elOffsetTop - container.clientHeight / 2 + el.clientHeight / 2
+    );
+
+    if (!smooth) {
+      container.scrollTop = targetScrollTop;
+      return;
+    }
+
+    const distance = targetScrollTop - startScrollTop;
+    if (Math.abs(distance) < 1) {
+      container.scrollTop = targetScrollTop;
+      return;
+    }
+
+    const durationMs = 480;
+    const startTime = performance.now();
+    const easeOutQuart = (t: number) => 1 - Math.pow(1 - t, 4);
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const progress = Math.min(1, elapsed / durationMs);
+      container.scrollTop = startScrollTop + distance * easeOutQuart(progress);
+      if (progress < 1) {
+        scrollAnimRafRef.current = requestAnimationFrame(step);
+      } else {
+        scrollAnimRafRef.current = null;
+      }
+    };
+
+    scrollAnimRafRef.current = requestAnimationFrame(step);
+  }, []);
+
   useEffect(() => {
-    if (!isOpen || !autoFollow || activeLineIndex < 0) return;
+    return () => {
+      if (scrollAnimRafRef.current != null) {
+        cancelAnimationFrame(scrollAnimRafRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen || activeLineIndex < 0) return;
     const line = parsedSyncedLines[activeLineIndex];
     if (!line) return;
-    const el = lineRefs.current[line.id];
-    if (el) {
-      programmaticScrollRef.current = true;
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      window.setTimeout(() => {
-        programmaticScrollRef.current = false;
-      }, 350);
+    scrollToLine(line.id, true);
+  }, [activeLineIndex, isOpen, parsedSyncedLines, scrollToLine]);
+
+  useEffect(() => {
+    if (!isOpen || parsedSyncedLines.length === 0) return;
+    const targetIdx = activeLineIndex >= 0 ? activeLineIndex : 0;
+    const line = parsedSyncedLines[targetIdx];
+    if (line) {
+      const timer = window.setTimeout(() => {
+        scrollToLine(line.id, false);
+      }, 100);
+      return () => clearTimeout(timer);
     }
-  }, [activeLineIndex, autoFollow, isOpen, parsedSyncedLines]);
+  }, [parsedSyncedLines, isOpen, scrollToLine]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (providerMenuOpen) setProviderMenuOpen(false);
-        else onClose();
+        onClose();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen, onClose, providerMenuOpen]);
-
-  if (!isOpen || !currentTrack) return null;
+  }, [isOpen, onClose]);
 
   const adjustOffset = (delta: number) => {
+    if (!currentTrack) return;
     setOffsetByTrack((prev) => ({
       ...prev,
       [currentTrack.id]: Math.round(((prev[currentTrack.id] || 0) + delta) * 10) / 10,
@@ -390,6 +428,7 @@ export function FullPlayer({
   };
 
   const resetOffset = () => {
+    if (!currentTrack) return;
     setOffsetByTrack((prev) => ({ ...prev, [currentTrack.id]: 0 }));
   };
 
@@ -411,13 +450,39 @@ export function FullPlayer({
     onVolume(ratio);
   };
 
+  const showPlayer = Boolean(isOpen && currentTrack);
+
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Now Playing ${currentTrack.title}`}
-      className="fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none"
-    >
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence>
+        {showPlayer && (
+          <motion.div
+            key="fullplayer-backdrop"
+            aria-hidden="true"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0, transition: { duration: 0.26, ease: 'easeOut' } }}
+            transition={{ duration: 0.32, ease: 'easeOut' }}
+            className="fixed inset-0 z-[49] bg-black/70 pointer-events-none"
+          />
+        )}
+        {showPlayer && currentTrack && (
+          <motion.div
+            key="fullplayer-overlay"
+            initial={{ y: '100%', opacity: 0.72 }}
+            animate={{ y: '0%', opacity: 1 }}
+            exit={{
+              y: '100%',
+              opacity: 0.55,
+              transition: { duration: 0.3, ease: [0.32, 0.72, 0, 1] },
+            }}
+            transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Now Playing ${currentTrack.title}`}
+            style={{ willChange: 'transform, opacity' }}
+            className="fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none shadow-[0_-24px_64px_rgba(0,0,0,0.85)]"
+          >
       {/* Dynamic Artwork-Derived Ambient Background */}
       <div aria-hidden="true" className="absolute inset-0 pointer-events-none overflow-hidden">
         {activeAmbientSrc && (
@@ -465,29 +530,28 @@ export function FullPlayer({
         {/* Top-Center Lyrics Provider & Offset Bar */}
         <div className="relative">
           <div className="h-9 px-3 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 flex items-center gap-2.5 text-xs text-white/90 shadow-lg">
-            <button
-              type="button"
-              onClick={() => setProviderMenuOpen((o) => !o)}
-              title="Switch Lyrics Provider (LRCLIB, KuGou, Musixmatch, SimpMusic, Paxsenicx)"
-              className="flex items-center gap-2 font-medium text-white hover:text-white/80 cursor-pointer whitespace-nowrap"
+            <span
+              title="Lyrics Provider: LRCLIB"
+              className="flex items-center gap-2 font-medium text-white whitespace-nowrap"
             >
               <LyricsIcon />
-              <span>{getProviderLabel(lyricsProvider)}</span>
-            </button>
+              <span>LRCLIB</span>
+            </span>
 
             <button
               type="button"
               onClick={() => {
-                setAutoFollow(true);
-                if (candidates.length === 0 && currentTrack) {
+                if (currentTrack) {
                   void fetchLyricsForTrack(currentTrack);
                 }
+                const line = parsedSyncedLines[activeLineIndex];
+                if (line) {
+                  scrollToLine(line.id, true);
+                }
               }}
-              title="Re-sync & auto-follow current line"
-              aria-label="Re-sync lyrics"
-              className={`w-6 h-6 rounded flex items-center justify-center cursor-pointer transition-colors ${
-                autoFollow ? 'text-white' : 'text-white/50 hover:text-white'
-              }`}
+              title="Refresh & sync lyrics"
+              aria-label="Refresh lyrics"
+              className="w-6 h-6 rounded flex items-center justify-center cursor-pointer transition-colors text-white/75 hover:text-white"
             >
               <RotateCw className={`w-3.5 h-3.5 ${lyricsLoading ? 'animate-spin' : ''}`} />
             </button>
@@ -526,36 +590,6 @@ export function FullPlayer({
               </button>
             </div>
           </div>
-
-          {/* Provider Selector Menu Popover */}
-          {providerMenuOpen && (
-            <div className="absolute left-1/2 -translate-x-1/2 top-11 w-48 bg-[#1B1B1B]/95 backdrop-blur-xl border border-white/15 rounded-xl shadow-2xl p-1.5 z-40 flex flex-col gap-1">
-              {LYRICS_PROVIDERS.map((prov) => {
-                const selected = lyricsProvider === prov.id;
-                return (
-                  <button
-                    key={prov.id}
-                    type="button"
-                    onClick={() => {
-                      setLyricsProvider(prov.id);
-                      setProviderMenuOpen(false);
-                      setCandidates([]);
-                      setSelectedCandidateId(null);
-                      if (currentTrack) {
-                        void fetchLyricsForTrack(currentTrack, prov.id);
-                      }
-                    }}
-                    className={`w-full text-left px-3 py-2 rounded-lg text-xs font-medium cursor-pointer transition-colors flex items-center justify-between ${
-                      selected ? 'bg-white/20 text-white' : 'text-white/80 hover:bg-white/10 hover:text-white'
-                    }`}
-                  >
-                    <span>{prov.label}</span>
-                    {selected && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
 
         {/* Top-Right Controls */}
@@ -591,7 +625,18 @@ export function FullPlayer({
       </header>
 
       {/* Main Split Two-Column Fullplayer Canvas */}
-      <div className="relative z-10 flex-1 min-h-0 max-w-6xl w-full mx-auto px-6 sm:px-10 lg:px-16 pb-8 grid grid-cols-1 md:grid-cols-2 gap-12 lg:gap-20 items-center">
+      <motion.div
+        initial={{ opacity: 0, y: 18, scale: 0.985 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        exit={{
+          opacity: 0,
+          y: 12,
+          scale: 0.99,
+          transition: { duration: 0.24, ease: [0.32, 0.72, 0, 1] },
+        }}
+        transition={{ duration: 0.38, ease: [0.22, 1, 0.36, 1] }}
+        className="relative z-10 flex-1 min-h-0 max-w-6xl w-full mx-auto px-6 sm:px-10 lg:px-16 pb-8 grid grid-cols-1 md:grid-cols-2 gap-12 lg:gap-20 items-center"
+      >
         {/* Left Column: Large Artwork, Track Details, Seek Bar, Transport & Volume (Centered in Left Side) */}
         <div className="flex flex-col items-center justify-center w-full">
           <div className="flex flex-col items-center w-full max-w-[360px] mx-auto">
@@ -874,15 +919,9 @@ export function FullPlayer({
         </div>
 
         {/* Right Column: Live Synced Lyrics (Centered in Right Side) */}
-        <div className="flex items-center justify-center w-full h-full min-h-0">
+        <div className="flex items-center justify-center w-full h-full min-h-0 relative">
           <div
             ref={lyricsScrollRef}
-            onWheel={() => {
-              if (!programmaticScrollRef.current) setAutoFollow(false);
-            }}
-            onTouchMove={() => {
-              if (!programmaticScrollRef.current) setAutoFollow(false);
-            }}
             style={{
               WebkitMaskImage:
                 'linear-gradient(to bottom, transparent 0%, black 12%, black 88%, transparent 100%)',
@@ -905,6 +944,7 @@ export function FullPlayer({
               <div className="w-full flex flex-col items-center gap-6 my-auto py-16">
                 {parsedSyncedLines.map((line, idx) => {
                   const isActive = idx === activeLineIndex;
+                  const isJustPassed = activeLineIndex > 0 && idx === activeLineIndex - 1;
                   const isPast = activeLineIndex >= 0 && idx < activeLineIndex;
                   const displayText = line.text || '♪';
 
@@ -916,15 +956,16 @@ export function FullPlayer({
                       }}
                       type="button"
                       onClick={() => {
-                        setAutoFollow(true);
                         onSeek(Math.max(0, line.time - offsetSeconds));
                       }}
-                      className={`w-full text-center text-2xl lg:text-[28px] font-bold leading-[1.3] tracking-tight transition-all duration-200 cursor-pointer ${
+                      className={`w-full text-center text-2xl lg:text-[28px] font-bold leading-[1.3] tracking-tight transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer ${
                         isActive
-                          ? 'text-white opacity-100 scale-[1.02]'
-                          : isPast
-                            ? 'text-white/40 hover:text-white/75'
-                            : 'text-white/45 hover:text-white/80'
+                          ? 'text-white lyric-line-drag-active'
+                          : isJustPassed
+                            ? 'text-white/40 hover:text-white/75 lyric-line-drag-passed'
+                            : isPast
+                              ? 'text-white/40 opacity-38 scale-[0.98] hover:text-white/75'
+                              : 'text-white/45 opacity-45 scale-[0.98] hover:text-white/80'
                       }`}
                       style={{ fontFamily: 'var(--font-display)' }}
                     >
@@ -962,17 +1003,20 @@ export function FullPlayer({
                 {!isOffline && (
                   <button
                     type="button"
-                    onClick={() => setProviderMenuOpen(true)}
+                    onClick={() => void fetchLyricsForTrack(currentTrack)}
                     className="h-9 px-4 rounded-lg bg-white/15 hover:bg-white/25 text-xs font-medium text-white cursor-pointer"
                   >
-                    Switch Provider / Retry
+                    Retry Lyrics
                   </button>
                 )}
               </div>
             )}
           </div>
         </div>
-      </div>
-    </div>
+      </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </MotionConfig>
   );
 }

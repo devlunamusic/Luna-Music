@@ -53,7 +53,7 @@ export interface ArtistDetails {
   source?: string;
 }
 
-export type LyricsProviderId = 'lrclib' | 'kugou' | 'musixmatch' | 'simpmusic' | 'paxsenicx';
+export type LyricsProviderId = 'lrclib';
 
 export interface LyricsCandidate {
   id: number;
