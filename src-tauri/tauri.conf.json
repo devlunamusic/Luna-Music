@@ -38,6 +38,7 @@
       "icons/icon.ico"
     ],
     "windows": {
+      "publisher": "dev-lunamusic-silent",
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
       },

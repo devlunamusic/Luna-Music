@@ -4,9 +4,11 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   increment,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
@@ -15,7 +17,9 @@ import {
   writeBatch,
   type DocumentData,
   type Query,
+  type QueryDocumentSnapshot,
   type QuerySnapshot,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import type {
   LikedTrackEntry,
@@ -83,7 +87,7 @@ function sanitizeTrackFields(track: Track) {
   const artist = clampString(track.artist, MAX_ARTIST_LEN, 'Unknown Artist') || 'Unknown Artist';
   const durationSeconds = normalizeDurationSeconds(track.durationSeconds);
   const durationLabel = clampString(track.durationLabel, MAX_DURATION_LABEL_LEN, '0:00') || '0:00';
-  const thumbnail = clampString(track.thumbnail, MAX_URL_LEN, '');
+  const thumbnail = sanitizeImageUrl(track.thumbnail);
   const source = normalizeSource(track.source);
   const album = clampString(track.album, MAX_ALBUM_LEN);
 
@@ -99,6 +103,25 @@ function sanitizeTrackFields(track: Track) {
   };
 }
 
+function parseLikedTrackDoc(d: QueryDocumentSnapshot<DocumentData>): LikedTrackEntry {
+  const data = d.data();
+  return {
+    track: {
+      id: String(data.trackId || d.id),
+      title: String(data.title || 'Untitled Track'),
+      artist: String(data.artist || 'Unknown Artist'),
+      album: typeof data.album === 'string' ? data.album : undefined,
+      durationSeconds: Number(data.durationSeconds || 0),
+      durationLabel: String(data.durationLabel || '0:00'),
+      thumbnail: String(data.thumbnail || ''),
+      source: normalizeSource(data.source),
+    },
+    likedAt: Number(data.likedAt || Date.now()),
+    cacheStatus: 'none',
+    encryptedBytes: 0,
+  };
+}
+
 export async function ensureUserProfile(
   user: User,
   provider: 'google' | 'password',
@@ -108,12 +131,12 @@ export async function ensureUserProfile(
   const path = `users/${uid}`;
   const ref = doc(db, 'users', uid);
 
-  const email = clampString(user.email, MAX_EMAIL_LEN, `${uid}@users.lunamusic.local`);
+  const email = clampString(user.email, MAX_EMAIL_LEN) || `${uid}@users.lunamusic.local`;
   const fallbackName = email.split('@')[0] || 'Luna Listener';
   const displayName =
     clampString(overrideDisplayName || user.displayName, MAX_DISPLAY_NAME_LEN, fallbackName) ||
     fallbackName;
-  const photoURL = clampString(user.photoURL, MAX_URL_LEN);
+  const photoURL = sanitizeImageUrl(user.photoURL);
 
   try {
     const snap = await getDoc(ref);
@@ -188,24 +211,7 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
     runListQuery(artistsPath, query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))),
   ]);
 
-  const likedEntries: LikedTrackEntry[] = likedSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      track: {
-        id: String(data.trackId || d.id),
-        title: String(data.title || 'Untitled Track'),
-        artist: String(data.artist || 'Unknown Artist'),
-        album: typeof data.album === 'string' ? data.album : undefined,
-        durationSeconds: Number(data.durationSeconds || 0),
-        durationLabel: String(data.durationLabel || '0:00'),
-        thumbnail: String(data.thumbnail || ''),
-        source: normalizeSource(data.source),
-      },
-      likedAt: Number(data.likedAt || Date.now()),
-      cacheStatus: 'metadata_encrypted',
-      encryptedBytes: 0,
-    };
-  });
+  const likedEntries: LikedTrackEntry[] = likedSnap.docs.map(parseLikedTrackDoc);
 
   const playlists: UserPlaylist[] = await Promise.all(
     playlistsSnap.docs.map(async (plDoc) => {
@@ -440,6 +446,46 @@ export async function loadProfileStatsFromCloud(uidRaw: string): Promise<{
   };
 }
 
+export async function loadLikedTracksFromCloud(
+  uidRaw: string
+): Promise<LikedTrackEntry[]> {
+  const uid = sanitizeId(uidRaw);
+  const likedPath = `users/${uid}/likedTracks`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))
+    );
+    return snap.docs.map(parseLikedTrackDoc);
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.LIST, likedPath);
+  }
+}
+
+export function subscribeLikedTracksFromCloud(
+  uidRaw: string,
+  onData: (entries: LikedTrackEntry[]) => void,
+  onError?: (error: unknown) => void
+): Unsubscribe {
+  const uid = sanitizeId(uidRaw);
+  const likedPath = `users/${uid}/likedTracks`;
+  const q = query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onData(snap.docs.map(parseLikedTrackDoc));
+    },
+    (error) => {
+      if (isFirestoreOfflineError(error)) return;
+      try {
+        handleFirestoreError(error, OperationType.LIST, likedPath);
+      } catch (wrapped) {
+        onError?.(wrapped);
+      }
+    }
+  );
+}
+
 export async function saveLikedTrackToCloud(
   uidRaw: string,
   track: Track,
@@ -447,33 +493,76 @@ export async function saveLikedTrackToCloud(
 ): Promise<void> {
   const uid = sanitizeId(uidRaw);
   const fields = sanitizeTrackFields(track);
+  const safeLikedAt =
+    typeof likedAt === 'number' && Number.isFinite(likedAt)
+      ? Math.max(0, Math.round(likedAt))
+      : Date.now();
   const path = `users/${uid}/likedTracks/${fields.trackId}`;
   const ref = doc(db, 'users', uid, 'likedTracks', fields.trackId);
+
+  const createPayload = {
+    uid,
+    ...fields,
+    likedAt: safeLikedAt,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  const updatePayload = {
+    title: fields.title,
+    artist: fields.artist,
+    ...(fields.album ? { album: fields.album } : {}),
+    durationSeconds: fields.durationSeconds,
+    durationLabel: fields.durationLabel,
+    thumbnail: fields.thumbnail,
+    source: fields.source,
+    likedAt: safeLikedAt,
+    updatedAt: serverTimestamp(),
+  };
+
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid,
-        ...fields,
-        likedAt: Math.max(0, Math.round(likedAt)),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    let exists = false;
+    try {
+      const snap = await getDoc(ref);
+      exists = snap.exists();
+    } catch (readErr) {
+      if (isFirestoreOfflineError(readErr)) throw new FirestoreOfflineError();
+      const serverSnap = await getDocFromServer(ref);
+      exists = serverSnap.exists();
+    }
+
+    if (!exists) {
+      try {
+        await setDoc(ref, createPayload);
+      } catch (setErr) {
+        if (isFirestoreOfflineError(setErr)) throw new FirestoreOfflineError();
+        // Recover if doc exists on server despite cache miss
+        const serverSnap = await getDocFromServer(ref).catch(() => null);
+        if (serverSnap?.exists()) {
+          await updateDoc(ref, updatePayload);
+        } else {
+          throw setErr;
+        }
+      }
     } else {
-      await updateDoc(ref, {
-        title: fields.title,
-        artist: fields.artist,
-        ...(fields.album ? { album: fields.album } : {}),
-        durationSeconds: fields.durationSeconds,
-        durationLabel: fields.durationLabel,
-        thumbnail: fields.thumbnail,
-        source: fields.source,
-        likedAt: Math.max(0, Math.round(likedAt)),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(ref, updatePayload);
+      } catch (updErr) {
+        if (isFirestoreOfflineError(updErr)) throw new FirestoreOfflineError();
+        const code =
+          typeof updErr === 'object' && updErr && 'code' in updErr
+            ? String((updErr as { code?: unknown }).code)
+            : '';
+        if (code === 'not-found') {
+          await setDoc(ref, createPayload);
+        } else {
+          throw updErr;
+        }
+      }
     }
   } catch (error) {
-    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    if (error instanceof FirestoreOfflineError || isFirestoreOfflineError(error)) {
+      throw new FirestoreOfflineError();
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -900,6 +989,7 @@ export async function syncLocalUserDataToCloud(
   uidRaw: string,
   local: {
     likedEntries: LikedTrackEntry[];
+    pendingUnlikeTrackIds?: string[];
     playlists: UserPlaylist[];
     streamStats: StreamHistoryStat[];
     recentSearches: Track[];
@@ -910,10 +1000,51 @@ export async function syncLocalUserDataToCloud(
   const uid = sanitizeId(uidRaw);
 
   const cloudLikedMap = new Map(cloud.likedEntries.map((e) => [e.track.id, e]));
+  const pendingUnlikeSet = new Set<string>();
+  for (const rawId of local.pendingUnlikeTrackIds || []) {
+    if (!rawId) continue;
+    pendingUnlikeSet.add(rawId);
+    try {
+      pendingUnlikeSet.add(sanitizeId(rawId));
+    } catch {
+      // ignore invalid id
+    }
+  }
+
+  for (const unlikeId of local.pendingUnlikeTrackIds || []) {
+    if (!unlikeId) continue;
+    let safeUnlikeId = unlikeId;
+    try {
+      safeUnlikeId = sanitizeId(unlikeId);
+    } catch {
+      continue;
+    }
+    if (cloudLikedMap.has(unlikeId) || cloudLikedMap.has(safeUnlikeId)) {
+      await removeLikedTrackFromCloud(uid, safeUnlikeId);
+      cloudLikedMap.delete(unlikeId);
+      cloudLikedMap.delete(safeUnlikeId);
+    }
+  }
+
   for (const entry of local.likedEntries) {
-    if (!cloudLikedMap.has(entry.track.id)) {
-      await saveLikedTrackToCloud(uid, entry.track, entry.likedAt || Date.now());
-      cloudLikedMap.set(entry.track.id, entry);
+    if (!entry?.track?.id) continue;
+    let safeTrackId = entry.track.id;
+    try {
+      safeTrackId = sanitizeId(entry.track.id);
+    } catch {
+      continue;
+    }
+    if (pendingUnlikeSet.has(entry.track.id) || pendingUnlikeSet.has(safeTrackId)) {
+      continue;
+    }
+    if (!cloudLikedMap.has(entry.track.id) && !cloudLikedMap.has(safeTrackId)) {
+      const safeLikedAt = entry.likedAt || Date.now();
+      await saveLikedTrackToCloud(uid, entry.track, safeLikedAt);
+      cloudLikedMap.set(safeTrackId, {
+        ...entry,
+        track: { ...entry.track, id: safeTrackId },
+        likedAt: safeLikedAt,
+      });
     }
   }
 

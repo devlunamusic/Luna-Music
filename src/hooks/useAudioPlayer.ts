@@ -932,6 +932,36 @@ export function useAudioPlayer(
     [ensureEqGraph]
   );
 
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    if (!currentTrack) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+      return;
+    }
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: currentTrack.title,
+        artist: currentTrack.artist,
+        album: currentTrack.album || 'Luna Music',
+        artwork: currentTrack.thumbnail
+          ? [{ src: currentTrack.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
+          : [],
+      });
+    } catch {
+      // ignore unsupported MediaMetadata environments
+    }
+  }, [currentTrack]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = isPlaying
+      ? 'playing'
+      : currentTrack
+        ? 'paused'
+        : 'none';
+  }, [currentTrack, isPlaying]);
+
   return {
     queue,
     currentTrack,

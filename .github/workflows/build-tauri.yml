@@ -189,17 +189,36 @@ jobs:
           if (-not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
             choco install wixtoolset -y
           }
+          # Ensure WiX bin directory is correctly added to GITHUB_PATH and WIX environment variable
           $wixPaths = @(
+            "$env:WIX",
             "C:\Program Files (x86)\WiX Toolset v3.11\bin",
             "C:\Program Files\WiX Toolset v3.11\bin",
             "C:\Program Files (x86)\WiX Toolset v3.14\bin",
-            "C:\Program Files\WiX Toolset v3.14\bin"
+            "C:\Program Files\WiX Toolset v3.14\bin",
+            "$env:USERPROFILE\.dotnet\tools",
+            "C:\ProgramData\chocolatey\bin"
           )
+          $foundWix = ""
           foreach ($p in $wixPaths) {
-            if (Test-Path $p) {
-              echo "$p" >> $env:GITHUB_PATH
-              echo "WIX=$p" >> $env:GITHUB_ENV
+            if ($p -and (Test-Path (Join-Path $p "candle.exe"))) {
+              $foundWix = $p
+              break
             }
+          }
+          if (-not $foundWix) {
+            # Search program files recursively for candle.exe
+            $candidate = Get-ChildItem -Path "C:\Program Files*", "C:\ProgramData\chocolatey" -Filter "candle.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($candidate) {
+              $foundWix = $candidate.Directory.FullName
+            }
+          }
+          if ($foundWix) {
+            Write-Host "Found WiX Toolset at: $foundWix"
+            echo "$foundWix" >> $env:GITHUB_PATH
+            echo "WIX=$foundWix" >> $env:GITHUB_ENV
+          } else {
+            Write-Warning "candle.exe not found in standard locations. Tauri MSI build might fail if WiX is missing."
           }
 
       - name: Build Tauri Desktop App (NSIS & MSI)

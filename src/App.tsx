@@ -48,6 +48,7 @@ import {
   saveLikedTrackToCloud,
   saveSubscribedArtistToCloud,
   removeSubscribedArtistFromCloud,
+  subscribeLikedTracksFromCloud,
   syncLocalUserDataToCloud,
 } from './lib/userDataService';
 import {
@@ -152,6 +153,185 @@ function getVaultScope(uid?: string | null): string {
 
 const PREV_TOP_TRACK_IDS_KEY = 'luna_prev_top_track_ids_v1';
 const LAST_ACTIVE_SCOPE_KEY = 'luna_last_active_scope';
+
+interface PendingLikeRecord {
+  track: Track;
+  likedAt: number;
+}
+
+function trySanitizeTrackId(id: string): string {
+  try {
+    return sanitizeFirestoreId(id);
+  } catch {
+    return id;
+  }
+}
+
+function normalizeLikedEntry(entry: LikedTrackEntry): LikedTrackEntry {
+  return {
+    ...entry,
+    cacheStatus: 'none',
+    encryptedBytes: 0,
+    hasAudio: false,
+    hasArtwork: false,
+    hasLyrics: false,
+    cachingAudio: false,
+    cachingArtwork: false,
+    cachingLyrics: false,
+  };
+}
+
+function readPendingLikes(scope: string): Record<string, PendingLikeRecord> {
+  try {
+    const raw = localStorage.getItem(`luna_pending_likes_${scope}`);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PendingLikeRecord>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePendingLikes(scope: string, map: Record<string, PendingLikeRecord>): void {
+  try {
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      localStorage.removeItem(`luna_pending_likes_${scope}`);
+    } else {
+      localStorage.setItem(`luna_pending_likes_${scope}`, JSON.stringify(map));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readPendingUnlikes(scope: string): string[] {
+  try {
+    const raw = localStorage.getItem(`luna_pending_unlikes_${scope}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string' && Boolean(id)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writePendingUnlikes(scope: string, ids: string[]): void {
+  try {
+    if (ids.length === 0) {
+      localStorage.removeItem(`luna_pending_unlikes_${scope}`);
+    } else {
+      localStorage.setItem(`luna_pending_unlikes_${scope}`, JSON.stringify(Array.from(new Set(ids))));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function recordPendingLike(scope: string, track: Track, likedAt: number): void {
+  const likes = readPendingLikes(scope);
+  likes[track.id] = { track, likedAt };
+  writePendingLikes(scope, likes);
+
+  const safeId = trySanitizeTrackId(track.id);
+  const unlikes = readPendingUnlikes(scope).filter((id) => id !== track.id && id !== safeId);
+  writePendingUnlikes(scope, unlikes);
+}
+
+function clearPendingLike(scope: string, trackId: string): void {
+  const likes = readPendingLikes(scope);
+  const safeId = trySanitizeTrackId(trackId);
+  if (!(trackId in likes) && !(safeId in likes)) return;
+  delete likes[trackId];
+  delete likes[safeId];
+  writePendingLikes(scope, likes);
+}
+
+function recordPendingUnlike(scope: string, trackId: string): void {
+  clearPendingLike(scope, trackId);
+  const unlikes = readPendingUnlikes(scope);
+  if (!unlikes.includes(trackId)) {
+    unlikes.push(trackId);
+    writePendingUnlikes(scope, unlikes);
+  }
+}
+
+function clearPendingUnlike(scope: string, trackId: string): void {
+  const safeId = trySanitizeTrackId(trackId);
+  const next = readPendingUnlikes(scope).filter((id) => id !== trackId && id !== safeId);
+  writePendingUnlikes(scope, next);
+}
+
+function readKnownCloudLikedIds(scope: string): Set<string> | null {
+  try {
+    const raw = localStorage.getItem(`luna_cloud_known_liked_${scope}`);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+    return new Set(parsed.filter((id): id is string => typeof id === 'string'));
+  } catch {
+    return null;
+  }
+}
+
+function writeKnownCloudLikedIds(scope: string, ids: Iterable<string>): void {
+  try {
+    localStorage.setItem(
+      `luna_cloud_known_liked_${scope}`,
+      JSON.stringify(Array.from(new Set(ids)))
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function addKnownCloudLikedId(scope: string, trackId: string): void {
+  const existing = readKnownCloudLikedIds(scope) ?? new Set<string>();
+  existing.add(trySanitizeTrackId(trackId));
+  writeKnownCloudLikedIds(scope, existing);
+}
+
+function removeKnownCloudLikedId(scope: string, trackId: string): void {
+  const existing = readKnownCloudLikedIds(scope);
+  if (!existing) return;
+  existing.delete(trackId);
+  existing.delete(trySanitizeTrackId(trackId));
+  writeKnownCloudLikedIds(scope, existing);
+}
+
+function reconcileLikedWithPending(cloudLiked: LikedTrackEntry[], scope: string): LikedTrackEntry[] {
+  const pendingLikes = readPendingLikes(scope);
+  const pendingUnlikesList = readPendingUnlikes(scope);
+  const pendingUnlikeSet = new Set<string>();
+  for (const id of pendingUnlikesList) {
+    pendingUnlikeSet.add(id);
+    pendingUnlikeSet.add(trySanitizeTrackId(id));
+  }
+
+  const merged = new Map<string, LikedTrackEntry>();
+  for (const entry of cloudLiked) {
+    if (!entry?.track?.id) continue;
+    const safeId = trySanitizeTrackId(entry.track.id);
+    if (pendingUnlikeSet.has(entry.track.id) || pendingUnlikeSet.has(safeId)) continue;
+    merged.set(safeId, normalizeLikedEntry(entry));
+  }
+
+  for (const pending of Object.values(pendingLikes)) {
+    if (!pending?.track?.id) continue;
+    const safeId = trySanitizeTrackId(pending.track.id);
+    if (pendingUnlikeSet.has(pending.track.id) || pendingUnlikeSet.has(safeId)) continue;
+    if (!merged.has(safeId)) {
+      merged.set(safeId, normalizeLikedEntry({
+        track: pending.track,
+        likedAt: pending.likedAt,
+        cacheStatus: 'none',
+        encryptedBytes: 0,
+      }));
+    }
+  }
+
+  return Array.from(merged.values()).sort((a, b) => b.likedAt - a.likedAt);
+}
 
 interface LastPlaybackSnapshot {
   trackId: string;
@@ -881,22 +1061,58 @@ export default function App() {
             : 'password';
           try {
             await enableNetwork(db).catch(() => {});
-            await ensureUserProfile(currentUser, provider);
+            try {
+              await ensureUserProfile(currentUser, provider);
+            } catch (profileErr) {
+              reportCloudError(profileErr);
+            }
+            if (!active) return;
+
             let cloud = await loadUserAccountData(currentUser.uid);
             if (!active) return;
+
+            const pendingLikesAtStart = readPendingLikes(storageScope);
+            const pendingUnlikesAtStart = readPendingUnlikes(storageScope);
+            const knownCloudIds = readKnownCloudLikedIds(storageScope);
+            const cloudLikedIds = new Set(cloud.likedEntries.map((e) => trySanitizeTrackId(e.track.id)));
+
+            // Include any pending likes or unsynced local liked entries
+            const localLikedToMergeMap = new Map<string, LikedTrackEntry>();
+            for (const entry of localLiked) {
+              const safeId = trySanitizeTrackId(entry.track.id);
+              const isUnsyncedLocal =
+                knownCloudIds === null ||
+                (!knownCloudIds.has(entry.track.id) && !knownCloudIds.has(safeId));
+              if (!cloudLikedIds.has(safeId) && isUnsyncedLocal) {
+                localLikedToMergeMap.set(safeId, entry);
+              }
+            }
+            for (const pending of Object.values(pendingLikesAtStart)) {
+              const safeId = trySanitizeTrackId(pending.track.id);
+              localLikedToMergeMap.set(safeId, {
+                track: pending.track,
+                likedAt: pending.likedAt,
+                cacheStatus: 'none',
+                encryptedBytes: 0,
+              });
+            }
+            const candidateLocalLiked = Array.from(localLikedToMergeMap.values());
 
             let shouldMergeLocal = false;
             try {
               shouldMergeLocal =
                 localStorage.getItem(`pending_cloud_sync_${storageScope}`) === '1' ||
-                localStorage.getItem(`cloud_synced_once_${storageScope}`) !== '1';
+                localStorage.getItem(`cloud_synced_once_${storageScope}`) !== '1' ||
+                candidateLocalLiked.length > 0 ||
+                pendingUnlikesAtStart.length > 0;
             } catch {
-              shouldMergeLocal = false;
+              shouldMergeLocal = candidateLocalLiked.length > 0 || pendingUnlikesAtStart.length > 0;
             }
 
             if (
               shouldMergeLocal &&
-              (localLiked.length > 0 ||
+              (candidateLocalLiked.length > 0 ||
+                pendingUnlikesAtStart.length > 0 ||
                 localPlaylists.length > 0 ||
                 localArtists.length > 0 ||
                 localStats.length > 0 ||
@@ -905,7 +1121,8 @@ export default function App() {
               cloud = await syncLocalUserDataToCloud(
                 currentUser.uid,
                 {
-                  likedEntries: localLiked,
+                  likedEntries: candidateLocalLiked,
+                  pendingUnlikeTrackIds: pendingUnlikesAtStart,
                   playlists: localPlaylists,
                   subscribedArtists: localArtists,
                   streamStats: localStats,
@@ -914,7 +1131,18 @@ export default function App() {
                 cloud
               );
               if (!active) return;
+              for (const syncedEntry of candidateLocalLiked) {
+                clearPendingLike(storageScope, syncedEntry.track.id);
+              }
+              for (const unlikedId of pendingUnlikesAtStart) {
+                clearPendingUnlike(storageScope, unlikedId);
+              }
             }
+
+            writeKnownCloudLikedIds(
+              storageScope,
+              cloud.likedEntries.map((e) => trySanitizeTrackId(e.track.id))
+            );
 
             try {
               localStorage.setItem(`cloud_synced_once_${storageScope}`, '1');
@@ -923,18 +1151,8 @@ export default function App() {
               // ignore storage errors
             }
 
-            const cleanCloudLiked: LikedTrackEntry[] = cloud.likedEntries.map((entry) => ({
-              ...entry,
-              cacheStatus: 'none' as const,
-              encryptedBytes: 0,
-              hasAudio: false,
-              hasArtwork: false,
-              hasLyrics: false,
-              cachingAudio: false,
-              cachingArtwork: false,
-              cachingLyrics: false,
-            }));
-            const enrichedLiked = cleanCloudLiked;
+            // Reconcile against any heart toggles made while network sync was in-flight
+            const enrichedLiked = reconcileLikedWithPending(cloud.likedEntries, storageScope);
             setLikedEntries(enrichedLiked);
             setUserPlaylists(cloud.playlists);
             setSubscribedArtists(cloud.subscribedArtists || []);
@@ -1398,6 +1616,80 @@ export default function App() {
     };
   }, [activePage, cloudUid, effectiveOffline, loadedScope, reportCloudError, storageScope]);
 
+  const flushPendingLikedSync = useCallback(
+    async (uid: string, scope: string) => {
+      const pendingUnlikes = readPendingUnlikes(scope);
+      const pendingLikes = Object.values(readPendingLikes(scope));
+      if (pendingUnlikes.length === 0 && pendingLikes.length === 0) return;
+
+      for (const unlikeId of pendingUnlikes) {
+        try {
+          await removeLikedTrackFromCloud(uid, unlikeId);
+          clearPendingUnlike(scope, unlikeId);
+          removeKnownCloudLikedId(scope, unlikeId);
+        } catch (err) {
+          if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+            markPendingCloudSync(scope);
+            return;
+          }
+          reportCloudError(err);
+        }
+      }
+
+      for (const item of pendingLikes) {
+        try {
+          await saveLikedTrackToCloud(uid, item.track, item.likedAt);
+          clearPendingLike(scope, item.track.id);
+          addKnownCloudLikedId(scope, item.track.id);
+        } catch (err) {
+          if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+            markPendingCloudSync(scope);
+            return;
+          }
+          reportCloudError(err);
+        }
+      }
+    },
+    [markPendingCloudSync, reportCloudError]
+  );
+
+  useEffect(() => {
+    if (!cloudUid || effectiveOffline || loadedScope !== storageScope) return;
+    let active = true;
+
+    void flushPendingLikedSync(cloudUid, storageScope);
+
+    const unsubscribe = subscribeLikedTracksFromCloud(
+      cloudUid,
+      (cloudLiked) => {
+        if (!active) return;
+        writeKnownCloudLikedIds(
+          storageScope,
+          cloudLiked.map((e) => trySanitizeTrackId(e.track.id))
+        );
+        const nextLiked = reconcileLikedWithPending(cloudLiked, storageScope);
+        likedEntriesRef.current = nextLiked;
+        setLikedEntries(nextLiked);
+      },
+      (err) => {
+        if (!active) return;
+        reportCloudError(err);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [cloudUid, effectiveOffline, flushPendingLikedSync, loadedScope, reportCloudError, storageScope]);
+
+  useEffect(() => {
+    if (activePage !== 'liked' || !cloudUid || effectiveOffline || loadedScope !== storageScope) {
+      return;
+    }
+    void flushPendingLikedSync(cloudUid, storageScope);
+  }, [activePage, cloudUid, effectiveOffline, flushPendingLikedSync, loadedScope, storageScope]);
+
   const likedMap = useMemo(() => {
     const map = new Map<string, LikedTrackEntry>();
     if (!currentUser) return map;
@@ -1736,11 +2028,27 @@ export default function App() {
   const handleToggleLike = useCallback(
     (track: Track) => {
       if (!requireLogin('like songs')) return;
+      const activeScope = storageScopeRef.current;
       const exists = likedMap.has(track.id);
       if (exists) {
-        setLikedEntries((prev) => prev.filter((e) => e.track.id !== track.id));
+        setLikedEntries((prev) => {
+          const next = prev.filter((e) => e.track.id !== track.id);
+          likedEntriesRef.current = next;
+          return next;
+        });
+        recordPendingUnlike(activeScope, track.id);
         if (cloudUid) {
-          void removeLikedTrackFromCloud(cloudUid, track.id).catch(reportCloudError);
+          void removeLikedTrackFromCloud(cloudUid, track.id)
+            .then(() => {
+              clearPendingUnlike(activeScope, track.id);
+              removeKnownCloudLikedId(activeScope, track.id);
+            })
+            .catch((err) => {
+              markPendingCloudSync(activeScope);
+              reportCloudError(err);
+            });
+        } else if (currentUser) {
+          markPendingCloudSync(activeScope);
         }
         return;
       }
@@ -1755,12 +2063,25 @@ export default function App() {
         hasArtwork: false,
         hasLyrics: false,
       };
-      setLikedEntries((prev) => [newEntry, ...prev]);
+      setLikedEntries((prev) => {
+        const next = [newEntry, ...prev.filter((e) => e.track.id !== track.id)];
+        likedEntriesRef.current = next;
+        return next;
+      });
+      recordPendingLike(activeScope, track, likedAt);
 
       if (cloudUid) {
-        void saveLikedTrackToCloud(cloudUid, track, likedAt).catch(reportCloudError);
+        void saveLikedTrackToCloud(cloudUid, track, likedAt)
+          .then(() => {
+            clearPendingLike(activeScope, track.id);
+            addKnownCloudLikedId(activeScope, track.id);
+          })
+          .catch((err) => {
+            markPendingCloudSync(activeScope);
+            reportCloudError(err);
+          });
       } else if (currentUser) {
-        markPendingCloudSync(storageScope);
+        markPendingCloudSync(activeScope);
       }
     },
     [
@@ -1770,7 +2091,6 @@ export default function App() {
       markPendingCloudSync,
       reportCloudError,
       requireLogin,
-      storageScope,
     ]
   );
 
