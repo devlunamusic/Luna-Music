@@ -155,7 +155,7 @@ export function SettingsPage({
   settings,
   onUpdateSettings,
   vaultStats,
-  apiStatus,
+  apiStatus: _apiStatus,
   onRefreshStats,
   onVerifyVault,
   onPurgeCache,
@@ -453,17 +453,17 @@ export function SettingsPage({
                   </div>
 
                   {accountNotice && (
-                    <div className="px-4 py-2.5 rounded-xl bg-[#1A1A1A] border border-white/10 text-xs text-zinc-200 flex items-center gap-2">
+                    <div className="px-1 py-2 text-xs text-zinc-200 flex items-center gap-2 border-b border-white/[0.06]">
                       <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
                       <span>{accountNotice}</span>
                     </div>
                   )}
 
                   {/* Sign-in Details */}
-                  <section className="flex flex-col gap-2">
+                  <section className="flex flex-col gap-1">
                     <h3 className="text-xs font-medium text-zinc-300 px-1">Sign-in</h3>
-                    <div className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div className="divide-y divide-white/[0.06]">
+                      <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                             <Mail className="w-4 h-4" />
@@ -484,7 +484,7 @@ export function SettingsPage({
                         </button>
                       </div>
 
-                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                      <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                             <ShieldCheck className="w-4 h-4" />
@@ -510,7 +510,7 @@ export function SettingsPage({
                         )}
                       </div>
 
-                      <div className="px-5 py-4 flex items-center justify-between gap-4">
+                      <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                             <Database className="w-4 h-4" />
@@ -540,7 +540,7 @@ export function SettingsPage({
                   </div>
                 </>
               ) : (
-                <div className="rounded-xl bg-[#181818] border border-white/[0.06] p-8 flex flex-col items-center text-center gap-4">
+                <div className="py-8 flex flex-col items-center text-center gap-4">
                   <div className="w-12 h-12 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300">
                     <UserIcon className="w-6 h-6" />
                   </div>
@@ -564,9 +564,9 @@ export function SettingsPage({
 
           {/* PLAYBACK SECTION */}
           {effectiveSection === 'playback' && (
-            <section className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
+            <section className="divide-y divide-white/[0.06]">
               {/* Preferred Audio Quality */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Preferred Audio Quality</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
@@ -592,7 +592,7 @@ export function SettingsPage({
               </div>
 
               {/* Preferred Download Quality */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Prefered Download Quality</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
@@ -618,11 +618,11 @@ export function SettingsPage({
               </div>
 
               {/* Skip Silence */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Skip Silence</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Skip silence before the song starts
+                    Skip silent intros and trailing silence to play the next song instantly
                   </p>
                 </div>
                 <ToggleSwitch
@@ -635,11 +635,11 @@ export function SettingsPage({
               </div>
 
               {/* Auto Mix */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Auto Mix</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Will change into next song in smooth random transitions
+                    Crossfade smoothly into the next song in random transitions
                   </p>
                 </div>
                 <ToggleSwitch
@@ -652,7 +652,7 @@ export function SettingsPage({
               </div>
 
               {/* Fade Out */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Fade Out</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
@@ -669,7 +669,7 @@ export function SettingsPage({
               </div>
 
               {/* Audio Normalization */}
-              <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Audio Normalization</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
@@ -693,10 +693,10 @@ export function SettingsPage({
           {effectiveSection === 'appearance' && (
             <div className="flex flex-col gap-6">
               {/* Theme Sub-Settings */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Theme</h3>
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">Color Theme</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -724,10 +724,10 @@ export function SettingsPage({
               </section>
 
               {/* Liquid Glass Style Sub-Settings */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Liquid Glass Style</h3>
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">Translucent Glass Effect</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -746,10 +746,10 @@ export function SettingsPage({
               </section>
 
               {/* Miniplayer Sub-Settings */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Miniplayer</h3>
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">Floating Miniplayer</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -768,10 +768,10 @@ export function SettingsPage({
               </section>
 
               {/* Fullplayer Sub-Settings */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Fullplayer</h3>
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">Immersive Fullplayer View</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -838,7 +838,7 @@ export function SettingsPage({
               </div>
 
               {/* Downloads Group */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <div className="flex items-center justify-between px-1">
                   <h3 className="text-sm font-semibold text-white">Downloads</h3>
                   <button
@@ -854,8 +854,8 @@ export function SettingsPage({
                   </button>
                 </div>
 
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                         <Download className="w-4 h-4" />
@@ -879,7 +879,7 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white">Space for downloads</p>
                       <p className="text-xs text-zinc-400 mt-0.5">{downloadLimitHint}</p>
@@ -912,7 +912,7 @@ export function SettingsPage({
                     </div>
                   </div>
 
-                  <div className="px-5 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white">Remove downloads</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -953,7 +953,7 @@ export function SettingsPage({
               </section>
 
               {/* Cache Group */}
-              <section className="flex flex-col gap-2.5">
+              <section className="flex flex-col gap-1">
                 <div className="flex items-center justify-between px-1">
                   <h3 className="text-sm font-semibold text-white">Cache</h3>
                   <button
@@ -969,8 +969,8 @@ export function SettingsPage({
                   </button>
                 </div>
 
-                <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white">Songs, lyrics and artwork</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -982,7 +982,7 @@ export function SettingsPage({
                     </span>
                   </div>
 
-                  <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white">Show cached songs in library</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
@@ -1002,10 +1002,10 @@ export function SettingsPage({
 
               {/* Expandable Encrypted Vault Details & Maintenance */}
               {vaultPanelOpen && (
-                <section className="flex flex-col gap-2.5">
+                <section className="flex flex-col gap-1">
                   <h3 className="text-sm font-semibold text-white px-1">Encrypted Vault</h3>
-                  <div className="rounded-2xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                    <div className="px-5 py-4 flex items-center justify-between gap-4">
+                  <div className="divide-y divide-white/[0.06]">
+                    <div className="px-1 py-4 flex items-center justify-between gap-4">
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-white">PC Cache Folder Path</p>
                         <p className="text-xs text-zinc-400 font-mono break-all mt-0.5">
@@ -1033,7 +1033,7 @@ export function SettingsPage({
                       )}
                     </div>
 
-                    <div className="px-5 py-4 flex items-center justify-between gap-4">
+                    <div className="px-1 py-4 flex items-center justify-between gap-4">
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-white">Encryption &amp; Key Storage</p>
                         <p className="text-xs text-zinc-400 mt-0.5 truncate">
@@ -1047,7 +1047,7 @@ export function SettingsPage({
                       </span>
                     </div>
 
-                    <div className="px-5 py-4 flex items-center justify-between gap-3 flex-wrap">
+                    <div className="px-1 py-4 flex items-center justify-between gap-3 flex-wrap">
                       <button
                         type="button"
                         onClick={() => void handleVerify()}
@@ -1092,7 +1092,7 @@ export function SettingsPage({
               )}
 
               {verifyResult && (
-                <div className="px-4 py-3 rounded-xl bg-[#181818] border border-white/10 text-xs text-zinc-200 flex items-center gap-2">
+                <div className="px-1 py-3 border-t border-white/[0.06] text-xs text-zinc-200 flex items-center gap-2">
                   <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
                   <span>{verifyResult}</span>
                 </div>
@@ -1103,7 +1103,7 @@ export function SettingsPage({
           {/* ABOUT SECTION */}
           {effectiveSection === 'about' && (
             <div className="flex flex-col gap-6">
-              <div className="rounded-xl bg-[#181818] border border-white/[0.06] p-5 flex items-start gap-4">
+              <div className="px-1 py-2 flex items-start gap-4">
                 <div className="w-12 h-12 rounded-xl bg-[#242424] border border-white/[0.06] flex items-center justify-center shrink-0">
                   <img src="/luna-icon.ico" alt="Luna Music" className="w-7 h-7 object-contain" />
                 </div>
@@ -1127,13 +1127,13 @@ export function SettingsPage({
                 </div>
               </div>
 
-              <section className="rounded-xl bg-[#181818] border border-white/[0.06] divide-y divide-white/[0.05]">
-                <div className="px-5 py-4 flex items-center justify-between gap-4">
+              <section className="divide-y divide-white/[0.06]">
+                <div className="px-1 py-4 flex items-center justify-between gap-4">
                   <p className="text-sm font-medium text-white">Version</p>
                   <p className="text-xs font-mono tabular-nums text-zinc-300">{appVersion}</p>
                 </div>
 
-                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="px-1 py-4 flex items-center justify-between gap-4">
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-white">App Updates</p>
                     <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
@@ -1180,23 +1180,14 @@ export function SettingsPage({
                   </div>
                 </div>
 
-                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="px-1 py-4 flex items-center justify-between gap-4">
                   <p className="text-sm font-medium text-white">Runtime Engine</p>
-                  <p className="text-xs text-zinc-300">{vaultStats?.runtime || 'Detecting...'}</p>
+                  <p className="text-xs text-zinc-300">Luna Music</p>
                 </div>
 
-                <div className="px-5 py-4 flex items-center justify-between gap-4">
-                  <p className="text-sm font-medium text-white">Vault Cipher</p>
-                  <p className="text-xs font-mono text-zinc-300">
-                    {vaultStats?.cipher || 'AES-256-GCM'}
-                  </p>
-                </div>
-
-                <div className="px-5 py-4 flex items-center justify-between gap-4">
+                <div className="px-1 py-4 flex items-center justify-between gap-4">
                   <p className="text-sm font-medium text-white">Streaming Backend</p>
-                  <p className="text-xs text-zinc-300">
-                    {apiStatus?.newpipeConfigured ? 'NewPipe API' : 'YouTube Music & Public Piped'}
-                  </p>
+                  <p className="text-xs text-zinc-300">Youtube Music</p>
                 </div>
               </section>
             </div>

@@ -95,9 +95,15 @@ export function ArtworkImage({
 
   const activeRemoteSrc = candidates[candidateIndex] || '';
   const displaySrc = cachedSrc || activeRemoteSrc;
+  const [letterboxZoom, setLetterboxZoom] = useState(false);
+
+  useEffect(() => {
+    setLetterboxZoom(false);
+  }, [resolvedKey, displaySrc]);
 
   const advanceFallback = () => {
     if (cachedSrc) return;
+    setLetterboxZoom(false);
     setCandidateIndex((prev) => prev + 1);
   };
 
@@ -113,24 +119,40 @@ export function ArtworkImage({
   }
 
   return (
-    <img
-      src={displaySrc}
-      alt={alt}
-      referrerPolicy="no-referrer"
-      onError={advanceFallback}
-      onLoad={(e) => {
-        if (
-          !cachedSrc &&
-          activeRemoteSrc.includes('ytimg.com/vi/') &&
-          e.currentTarget.naturalWidth === 120 &&
-          e.currentTarget.naturalHeight === 90
-        ) {
-          advanceFallback();
-        }
-      }}
-      className={`${className} object-cover bg-zinc-900 shrink-0 ${
-        monochrome ? 'grayscale contrast-125' : ''
-      }`}
-    />
+    <div className={`${className} relative overflow-hidden bg-zinc-900 shrink-0`}>
+      <img
+        src={displaySrc}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        onError={advanceFallback}
+        onLoad={(e) => {
+          const { naturalWidth, naturalHeight } = e.currentTarget;
+          if (
+            !cachedSrc &&
+            activeRemoteSrc.includes('ytimg.com/vi/') &&
+            naturalWidth === 120 &&
+            naturalHeight === 90
+          ) {
+            advanceFallback();
+            return;
+          }
+          const isYtThumb =
+            activeRemoteSrc.includes('ytimg.com/vi/') || resolvedKey.startsWith('yt_');
+          if (
+            isYtThumb &&
+            naturalWidth > naturalHeight &&
+            naturalHeight > 0 &&
+            Math.abs(naturalWidth / naturalHeight - 4 / 3) < 0.06
+          ) {
+            setLetterboxZoom(true);
+          } else {
+            setLetterboxZoom(false);
+          }
+        }}
+        className={`w-full h-full object-cover block transition-transform duration-150 ${
+          letterboxZoom ? 'scale-[1.36]' : ''
+        } ${monochrome ? 'grayscale contrast-125' : ''}`}
+      />
+    </div>
   );
 }

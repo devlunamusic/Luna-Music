@@ -1130,12 +1130,16 @@ export async function getStreamAudioBlob(
   if (!isTauriRuntime() || Boolean(base)) {
     const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
     try {
-      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(18000) });
+      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(45000) });
       const contentType = resp.headers.get('content-type') || '';
+      const expectedLen = Number(resp.headers.get('content-length') || 0);
       if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
         const buffer = await resp.arrayBuffer();
         const u8 = new Uint8Array(buffer);
-        if (isValidAudioPayload(u8)) {
+        if (
+          isValidAudioPayload(u8) &&
+          (expectedLen <= 0 || u8.byteLength === expectedLen)
+        ) {
           const detectedMime = sniffAudioMime(u8, contentType.split(';')[0] || 'audio/mp4');
           return { ok: true, buffer, mimeType: detectedMime };
         }
@@ -1172,7 +1176,7 @@ export async function getStreamAudioBlob(
         });
         for (const candidate of audioStreams.slice(0, 3)) {
           if (!candidate.url) continue;
-          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(18000) });
+          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(45000) });
           if (!audioResp.ok) continue;
           const ct = (audioResp.headers.get('content-type') || candidate.mimeType || 'audio/mp4').toLowerCase();
           if (
@@ -1183,9 +1187,13 @@ export async function getStreamAudioBlob(
           ) {
             continue;
           }
+          const expectedLen = Number(audioResp.headers.get('content-length') || 0);
           const buffer = await audioResp.arrayBuffer();
           const u8 = new Uint8Array(buffer);
-          if (isValidAudioPayload(u8)) {
+          if (
+            isValidAudioPayload(u8) &&
+            (expectedLen <= 0 || u8.byteLength === expectedLen)
+          ) {
             const detectedMime = sniffAudioMime(u8, ct.split(';')[0].trim() || candidate.mimeType || 'audio/mp4');
             return { ok: true as const, buffer, mimeType: detectedMime };
           }

@@ -5,7 +5,6 @@ import {
   Download,
   Heart,
   Library,
-  ListMusic,
   ListPlus,
   Lock,
   MoreVertical,
@@ -14,7 +13,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Shuffle,
   Trash2,
   User as UserIcon,
 } from 'lucide-react';
@@ -199,28 +197,8 @@ export function LibraryPage({
   }, [filterText, subscribedArtists]);
 
   const playableTracks = filteredRecentTracks.length > 0 ? filteredRecentTracks : combinedLibraryTracks;
-  const isLibraryPlaying = isPlaying && playableTracks.some((t) => t.id === currentTrackId);
   const isLikedPlaying = isPlaying && likedTracks.some((t) => t.id === currentTrackId);
   const isDownloadsPlaying = isPlaying && downloadedTracks.some((t) => t.id === currentTrackId);
-
-  const handlePlayAll = () => {
-    if (playableTracks.length === 0) return;
-    if (isLibraryPlaying) {
-      onTogglePlay();
-    } else {
-      onPlayTrack(playableTracks[0], playableTracks);
-    }
-  };
-
-  const handleShufflePlay = () => {
-    if (playableTracks.length === 0) return;
-    const shuffled = [...playableTracks];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    onPlayTrack(shuffled[0], shuffled);
-  };
 
   const cycleSort = () => {
     setSortMode((prev) =>
@@ -286,62 +264,10 @@ export function LibraryPage({
             </div>
           </section>
 
-          {/* Action Toolbar matching LikedPage */}
+          {/* Action Toolbar */}
           <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <button
-                type="button"
-                disabled={playableTracks.length === 0}
-                onClick={handlePlayAll}
-                className="h-9 px-4 rounded-lg bg-[#E4F0CC] hover:bg-[#d7e8b6] text-black text-xs font-semibold disabled:opacity-40 flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                {isLibraryPlaying ? (
-                  <Pause className="w-3.5 h-3.5" fill="currentColor" />
-                ) : (
-                  <Play className="w-3.5 h-3.5" fill="currentColor" />
-                )}
-                <span>{isLibraryPlaying ? 'Pause' : 'Play all'}</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={playableTracks.length === 0}
-                onClick={handleShufflePlay}
-                title="Shuffle play library"
-                aria-label="Shuffle play library"
-                className="w-10 h-9 rounded-lg bg-white/10 hover:bg-white/15 text-white disabled:opacity-40 flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <Shuffle className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigate('liked')}
-                className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Heart className="w-3.5 h-3.5" />
-                <span>Liked songs</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigate('downloads')}
-                className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Downloads</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => onNavigate('playlists')}
-                className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <ListMusic className="w-3.5 h-3.5" />
-                <span>Playlists</span>
-              </button>
-
-              {subscribedArtists.length > 0 && (
+            {subscribedArtists.length > 0 && (
+              <div className="flex items-center gap-2.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => {
@@ -353,8 +279,8 @@ export function LibraryPage({
                   <UserIcon className="w-3.5 h-3.5" />
                   <span>Artists ({subscribedArtists.length})</span>
                 </button>
-              )}
-            </div>
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <div className="relative w-48 sm:w-60">

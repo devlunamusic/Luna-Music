@@ -613,6 +613,147 @@ export function getArtworkFromMemory(cacheKey: string): string | null {
   return artworkDataUrlMemory.get(cacheKey) || null;
 }
 
+async function cropSourceToSquareDataUrl(
+  input: Blob | string,
+  onlyIfNonSquare = false
+): Promise<string | null> {
+  if (typeof document === 'undefined') return null;
+  let objectUrl: string | null = null;
+  try {
+    const srcUrl =
+      typeof input === 'string'
+        ? input
+        : ((objectUrl = URL.createObjectURL(input)), objectUrl);
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode error'));
+      el.src = srcUrl;
+    });
+
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    if (w < 16 || h < 16) return null;
+    if (onlyIfNonSquare && w === h) return null;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, w, h);
+
+    const imgData = ctx.getImageData(0, 0, w, h).data;
+    const isDarkRow = (y: number): boolean => {
+      const samples = Math.min(24, w);
+      let nonBlack = 0;
+      for (let i = 0; i < samples; i++) {
+        const x = samples === 1 ? 0 : Math.floor((i * (w - 1)) / (samples - 1));
+        const idx = (y * w + x) * 4;
+        const maxCh = Math.max(imgData[idx], imgData[idx + 1], imgData[idx + 2]);
+        if (maxCh > 24) {
+          nonBlack += 1;
+          if (nonBlack > 1) return false;
+        }
+      }
+      return true;
+    };
+
+    const isDarkCol = (x: number, top: number, bottomExcl: number): boolean => {
+      const ch = bottomExcl - top;
+      if (ch <= 0) return false;
+      const samples = Math.min(24, ch);
+      let nonBlack = 0;
+      for (let i = 0; i < samples; i++) {
+        const y = samples === 1 ? top : top + Math.floor((i * (ch - 1)) / (samples - 1));
+        const idx = (y * w + x) * 4;
+        const maxCh = Math.max(imgData[idx], imgData[idx + 1], imgData[idx + 2]);
+        if (maxCh > 24) {
+          nonBlack += 1;
+          if (nonBlack > 1) return false;
+        }
+      }
+      return true;
+    };
+
+    let top = 0;
+    let bottom = h;
+    let left = 0;
+    let right = w;
+
+    const maxVTrim = Math.floor(h / 3);
+    let scanTop = 0;
+    while (scanTop < maxVTrim && isDarkRow(scanTop)) scanTop++;
+    let scanBottom = h;
+    while (
+      scanBottom > h - maxVTrim &&
+      scanBottom > scanTop + Math.floor(h / 3) &&
+      isDarkRow(scanBottom - 1)
+    ) {
+      scanBottom--;
+    }
+
+    if (w !== h) {
+      if (scanTop >= 4 || h - scanBottom >= 4) {
+        top = scanTop;
+        bottom = scanBottom;
+      }
+      const maxHTrim = Math.floor(w / 3);
+      let scanLeft = 0;
+      while (scanLeft < maxHTrim && isDarkCol(scanLeft, top, bottom)) scanLeft++;
+      let scanRight = w;
+      while (
+        scanRight > w - maxHTrim &&
+        scanRight > scanLeft + Math.floor(w / 3) &&
+        isDarkCol(scanRight - 1, top, bottom)
+      ) {
+        scanRight--;
+      }
+      if (scanLeft >= 4 || w - scanRight >= 4) {
+        left = scanLeft;
+        right = scanRight;
+      }
+    } else {
+      const bottomBar = h - scanBottom;
+      const minBar = Math.max(8, Math.floor(h / 14));
+      if (
+        scanTop >= minBar &&
+        bottomBar >= minBar &&
+        Math.abs(scanTop - bottomBar) <= Math.floor(h / 10)
+      ) {
+        top = scanTop;
+        bottom = scanBottom;
+      }
+    }
+
+    const cw = right - left;
+    const ch = bottom - top;
+    if (cw < 16 || ch < 16) return null;
+    if (cw === ch && left === 0 && top === 0 && cw === w && ch === h) {
+      return null;
+    }
+
+    const side = Math.min(cw, ch);
+    const cropX = left + Math.floor((cw - side) / 2);
+    const cropY = top + Math.floor((ch - side) / 2);
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = side;
+    outCanvas.height = side;
+    const outCtx = outCanvas.getContext('2d');
+    if (!outCtx) return null;
+    outCtx.drawImage(canvas, cropX, cropY, side, side, 0, 0, side, side);
+    return outCanvas.toDataURL('image/jpeg', 0.92);
+  } catch {
+    return null;
+  } finally {
+    if (objectUrl) {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
 export async function cacheArtworkUrl(
   cacheKeyRaw: string,
   url: string,
@@ -652,8 +793,15 @@ export async function cacheArtworkUrl(
       if (!mimeType.startsWith('image/')) return null;
       const buf = new Uint8Array(await resp.arrayBuffer());
       if (buf.byteLength === 0) return null;
-      const b64 = bytesToBase64(buf);
-      const dataUrl = `data:${mimeType};base64,${b64}`;
+
+      let dataUrl: string | null = null;
+      if (!isArtist) {
+        dataUrl = await cropSourceToSquareDataUrl(new Blob([buf], { type: mimeType }));
+      }
+      if (!dataUrl) {
+        const b64 = bytesToBase64(buf);
+        dataUrl = `data:${mimeType};base64,${b64}`;
+      }
       artworkDataUrlMemory.set(cacheKey, dataUrl);
 
       const db = await openVaultDb();
@@ -704,8 +852,19 @@ export async function readCachedArtworkUrl(cacheKeyRaw: string): Promise<string 
       rec = await idbGet<{ dataUrl?: string }>(db, STORE_VAULT, `art_${cacheKey}`);
     }
     if (rec?.dataUrl) {
-      artworkDataUrlMemory.set(cacheKey, rec.dataUrl);
-      return rec.dataUrl;
+      let finalUrl = rec.dataUrl;
+      if (!isArtist) {
+        const healed = await cropSourceToSquareDataUrl(rec.dataUrl, true);
+        if (healed) {
+          finalUrl = healed;
+          await idbPut(db, STORE_VAULT, `${storePrefix}${cacheKey}`, {
+            dataUrl: healed,
+            updatedAt: Date.now(),
+          });
+        }
+      }
+      artworkDataUrlMemory.set(cacheKey, finalUrl);
+      return finalUrl;
     }
     return null;
   } catch {
@@ -1368,23 +1527,39 @@ export async function cacheTrackArtwork(track: Track): Promise<boolean> {
   }
 
   const urlsToTry: string[] = [];
+  const ytThumbMatch = primaryUrl.match(/ytimg\.com\/vi\/([a-zA-Z0-9_-]{11})\//);
+  const ytId = ytThumbMatch?.[1] || (/^[a-zA-Z0-9_-]{11}$/.test(track.id) ? track.id : '');
+
+  // If primaryUrl is a non-ytimg HD square (e.g. googleusercontent w1080-h1080), keep it first
   if (
     primaryUrl &&
+    !ytThumbMatch &&
     !primaryUrl.startsWith('data:') &&
     !primaryUrl.startsWith('blob:') &&
     !primaryUrl.startsWith('/src/')
   ) {
     urlsToTry.push(primaryUrl);
   }
-  if (/^[a-zA-Z0-9_-]{11}$/.test(track.id)) {
+  if (ytId) {
     for (const ytUrl of [
-      `https://i.ytimg.com/vi/${track.id}/hqdefault.jpg`,
-      `https://i.ytimg.com/vi/${track.id}/mqdefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`,
     ]) {
       if (!urlsToTry.includes(ytUrl)) {
         urlsToTry.push(ytUrl);
       }
     }
+  }
+  if (
+    primaryUrl &&
+    !primaryUrl.startsWith('data:') &&
+    !primaryUrl.startsWith('blob:') &&
+    !primaryUrl.startsWith('/src/') &&
+    !urlsToTry.includes(primaryUrl)
+  ) {
+    urlsToTry.push(primaryUrl);
   }
 
   for (const url of urlsToTry) {

@@ -814,43 +814,44 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
     },
   ];
 
-  for (const ic of innertubeClients) {
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'User-Agent': ic.ua,
-        Origin: 'https://www.youtube.com',
-        Referer: 'https://www.youtube.com/',
-        'X-YouTube-Client-Name': ic.id,
-        'X-YouTube-Client-Version': ic.version,
-      };
-      if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
-
-      const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          context: { client: { ...ic.client, hl: 'en', gl: 'US', ...(visitorData ? { visitorData } : {}) } },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        }),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!resp.ok) continue;
-      const pj = (await resp.json()) as {
-        playabilityStatus?: { status?: string };
-        videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
-        streamingData?: {
-          adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+  try {
+    const resolved = await Promise.any(
+      innertubeClients.map(async (ic) => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'User-Agent': ic.ua,
+          Origin: 'https://www.youtube.com',
+          Referer: 'https://www.youtube.com/',
+          'X-YouTube-Client-Name': ic.id,
+          'X-YouTube-Client-Version': ic.version,
         };
-      };
-      const audio = (pj.streamingData?.adaptiveFormats || [])
-        .filter((f) => f.mimeType?.startsWith('audio/') && typeof f.url === 'string' && isAllowedUpstreamAudioUrl(f.url, configuredBase))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
 
-      const best = audio.find((f) => f.mimeType?.includes('mp4')) || audio[0];
-      if (best?.url) {
+        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            context: { client: { ...ic.client, hl: 'en', gl: 'US', ...(visitorData ? { visitorData } : {}) } },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const pj = (await resp.json()) as {
+          playabilityStatus?: { status?: string };
+          videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+          streamingData?: {
+            adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+          };
+        };
+        const audio = (pj.streamingData?.adaptiveFormats || [])
+          .filter((f) => f.mimeType?.startsWith('audio/') && typeof f.url === 'string' && isAllowedUpstreamAudioUrl(f.url, configuredBase))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+        const best = audio.find((f) => f.mimeType?.includes('mp4')) || audio[0];
+        if (!best?.url) throw new Error('No direct audio URL');
         return {
           videoId,
           title: pj.videoDetails?.title || 'Unknown Track',
@@ -860,13 +861,14 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
           audioUrl: best.url,
           mimeType: best.mimeType || 'audio/mp4',
           bitrate: best.bitrate || 128000,
-          playbackMode: 'direct',
+          playbackMode: 'direct' as const,
           provider: ic.name,
         };
-      }
-    } catch {
-      // fallback to embed
-    }
+      })
+    );
+    return resolved;
+  } catch {
+    // fallback to embed
   }
 
   // Fallback: fetch track metadata from oEmbed so UI never stores or invents fake track data
@@ -3094,6 +3096,8 @@ async function createApp() {
       }
 
       res.status(upstream.status);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
       const passHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
       for (const h of passHeaders) {
         const val = upstream.headers.get(h);

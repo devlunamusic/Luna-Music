@@ -7,14 +7,15 @@ use keyring::Entry;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
+    io::Cursor,
     net::IpAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -455,6 +456,210 @@ fn sniff_image_mime(bytes: &[u8], header_mime: Option<&str>) -> String {
     "image/jpeg".to_string()
 }
 
+fn is_complete_audio_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 16384 || bytes.len() > MAX_AUDIO_BYTES || looks_like_html_or_json(bytes) {
+        return false;
+    }
+
+    // Validate ISO BMFF (MP4/M4A): walk top-level boxes cleanly to catch truncated mdat/moof/moov
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let mut pos = 0usize;
+        let mut seen_moov = false;
+        let mut seen_mdat = false;
+
+        while pos + 8 <= bytes.len() {
+            let size32 = u32::from_be_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]) as u64;
+            let box_type = &bytes[pos + 4..pos + 8];
+            let box_len: usize = if size32 == 1 {
+                if pos + 16 > bytes.len() {
+                    return false;
+                }
+                let size64 = u64::from_be_bytes([
+                    bytes[pos + 8],
+                    bytes[pos + 9],
+                    bytes[pos + 10],
+                    bytes[pos + 11],
+                    bytes[pos + 12],
+                    bytes[pos + 13],
+                    bytes[pos + 14],
+                    bytes[pos + 15],
+                ]);
+                if size64 < 16 || size64 > (bytes.len() - pos) as u64 {
+                    return false;
+                }
+                size64 as usize
+            } else if size32 == 0 {
+                bytes.len() - pos
+            } else {
+                if size32 < 8 {
+                    return false;
+                }
+                size32 as usize
+            };
+
+            if pos.saturating_add(box_len) > bytes.len() {
+                return false;
+            }
+            if box_type == b"moov" {
+                seen_moov = true;
+            } else if box_type == b"mdat" {
+                seen_mdat = true;
+            }
+            if size32 == 0 {
+                break;
+            }
+            pos += box_len;
+        }
+
+        if pos != bytes.len() {
+            return false;
+        }
+        return seen_moov && seen_mdat;
+    }
+
+    true
+}
+
+fn is_dark_letterbox_row(rgb: &image::RgbImage, y: u32, w: u32) -> bool {
+    let samples = 24u32.min(w.max(1));
+    let mut non_black = 0u32;
+    for i in 0..samples {
+        let x = if samples == 1 {
+            0
+        } else {
+            (i * (w - 1)) / (samples - 1)
+        };
+        let p = rgb.get_pixel(x, y);
+        let max_ch = p[0].max(p[1]).max(p[2]);
+        if max_ch > 24 {
+            non_black += 1;
+            if non_black > 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_dark_pillarbox_col(rgb: &image::RgbImage, x: u32, top: u32, bottom_excl: u32) -> bool {
+    let h = bottom_excl.saturating_sub(top);
+    if h == 0 {
+        return false;
+    }
+    let samples = 24u32.min(h);
+    let mut non_black = 0u32;
+    for i in 0..samples {
+        let y = if samples == 1 {
+            top
+        } else {
+            top + (i * (h - 1)) / (samples - 1)
+        };
+        let p = rgb.get_pixel(x, y);
+        let max_ch = p[0].max(p[1]).max(p[2]);
+        if max_ch > 24 {
+            non_black += 1;
+            if non_black > 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn crop_artwork_to_square(bytes: &[u8]) -> Option<(Vec<u8>, String)> {
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+    if w < 16 || h < 16 {
+        return None;
+    }
+
+    let rgb = dyn_img.to_rgb8();
+    let mut top = 0u32;
+    let mut bottom = h;
+    let mut left = 0u32;
+    let mut right = w;
+
+    let max_v_trim = h / 3;
+    let mut scan_top = 0u32;
+    while scan_top < max_v_trim && is_dark_letterbox_row(&rgb, scan_top, w) {
+        scan_top += 1;
+    }
+    let mut scan_bottom = h;
+    while scan_bottom > h.saturating_sub(max_v_trim)
+        && scan_bottom > scan_top.saturating_add(h / 3)
+        && is_dark_letterbox_row(&rgb, scan_bottom - 1, w)
+    {
+        scan_bottom -= 1;
+    }
+
+    if w != h {
+        if scan_top >= 4 || (h - scan_bottom) >= 4 {
+            top = scan_top;
+            bottom = scan_bottom;
+        }
+        let max_h_trim = w / 3;
+        let mut scan_left = 0u32;
+        while scan_left < max_h_trim && is_dark_pillarbox_col(&rgb, scan_left, top, bottom) {
+            scan_left += 1;
+        }
+        let mut scan_right = w;
+        while scan_right > w.saturating_sub(max_h_trim)
+            && scan_right > scan_left.saturating_add(w / 3)
+            && is_dark_pillarbox_col(&rgb, scan_right - 1, top, bottom)
+        {
+            scan_right -= 1;
+        }
+        if scan_left >= 4 || (w - scan_right) >= 4 {
+            left = scan_left;
+            right = scan_right;
+        }
+    } else {
+        // For square inputs, only strip symmetrical baked-in letterbox bars (e.g. padded 16:9 art)
+        let bottom_bar = h - scan_bottom;
+        let min_bar = (h / 14).max(8);
+        if scan_top >= min_bar
+            && bottom_bar >= min_bar
+            && (scan_top as i32 - bottom_bar as i32).abs() <= (h / 10) as i32
+        {
+            top = scan_top;
+            bottom = scan_bottom;
+        }
+    }
+
+    let cw = right.saturating_sub(left);
+    let ch = bottom.saturating_sub(top);
+    if cw < 16 || ch < 16 {
+        return None;
+    }
+
+    if cw == ch && left == 0 && top == 0 && cw == w && ch == h {
+        return None;
+    }
+
+    let side = cw.min(ch);
+    let crop_x = left + (cw - side) / 2;
+    let crop_y = top + (ch - side) / 2;
+
+    let cropped = image::imageops::crop_imm(&rgb, crop_x, crop_y, side, side).to_image();
+    let out_dyn = image::DynamicImage::ImageRgb8(cropped);
+    let mut cursor = Cursor::new(Vec::new());
+    out_dyn
+        .write_to(&mut cursor, image::ImageFormat::Jpeg)
+        .ok()?;
+    let encoded = cursor.into_inner();
+    if encoded.is_empty() {
+        None
+    } else {
+        Some((encoded, "image/jpeg".to_string()))
+    }
+}
+
 const AUDIO_EXTS: &[&str] = &["m4a", "opus", "webm", "mp4", "mp3", "ogg", "aac", "flac", "wav"];
 
 fn cleanup_other_audio_files(audio_dir: &Path, id: &str) {
@@ -487,16 +692,23 @@ fn save_encrypted_audio_files(
     raw_audio: &[u8],
     _mime_type: &str,
 ) -> Result<u64, String> {
+    if !is_complete_audio_container(raw_audio) {
+        return Err("Refusing to save incomplete or truncated audio file".into());
+    }
     let audio_dir = cache_sub_dir("audio")?;
     let master_key = load_or_create_master_key()?;
     let encrypted = encrypt_bytes(&master_key, id.as_bytes(), raw_audio)?;
 
-    // Store strictly ONE encrypted file per track: track_{id}.enc
+    // Atomic temp-write -> rename so interrupted writes never leave partial track_{id}.enc files
     let enc_path = audio_dir.join(format!("track_{id}.enc"));
-    fs::write(&enc_path, &encrypted)
-        .map_err(|e| format!("Failed writing encrypted audio cache: {e}"))?;
+    let tmp_path = audio_dir.join(format!("track_{id}.enc.tmp"));
+    fs::write(&tmp_path, &encrypted)
+        .map_err(|e| format!("Failed writing temp encrypted audio cache: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_path, &enc_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed finalizing encrypted audio cache: {e}"));
+    }
 
-    // Remove any legacy raw audio, metadata JSON, or duplicate-named files for this track
     cleanup_other_audio_files(&audio_dir, id);
 
     Ok(encrypted.len() as u64)
@@ -539,6 +751,22 @@ fn consolidate_audio_cache(audio_dir: &Path) {
             continue;
         }
 
+        // Verify canonical track_{id}.enc wasn't saved partially by earlier versions
+        if let Some(id) = filename.strip_prefix("track_").and_then(|s| s.strip_suffix(".enc")) {
+            if validate_id(id).is_ok() {
+                if let Ok(blob) = fs::read(&path) {
+                    if let Ok(master_key) = load_or_create_master_key() {
+                        if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
+                            if !is_complete_audio_container(&plaintext) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         // Consolidate any leftover unencrypted audio files into single track_{id}.enc and delete raw file
         let is_audio = AUDIO_EXTS.iter().any(|ext| filename.ends_with(&format!(".{ext}")));
         if !is_audio {
@@ -554,7 +782,7 @@ fn consolidate_audio_cache(audio_dir: &Path) {
         let canonical = audio_dir.join(format!("track_{id}.enc"));
         if !canonical.is_file() {
             if let Ok(raw_audio) = fs::read(&path) {
-                if raw_audio.len() > 4096 {
+                if is_complete_audio_container(&raw_audio) {
                     if let Ok(master_key) = load_or_create_master_key() {
                         if let Ok(encrypted) = encrypt_bytes(&master_key, id.as_bytes(), &raw_audio) {
                             let _ = fs::write(&canonical, &encrypted);
@@ -573,6 +801,20 @@ fn consolidate_audio_cache(audio_dir: &Path) {
     }
 }
 
+fn parse_content_range_total(header_val: Option<&str>) -> Option<(u64, u64, u64)> {
+    let raw = header_val?.trim();
+    let rest = raw.strip_prefix("bytes ")?.trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    if total_part.trim() == "*" {
+        return None;
+    }
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_s, end_s) = range_part.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    Some((start, end, total))
+}
+
 async fn download_audio_url(
     client: &reqwest::Client,
     url_str: &str,
@@ -586,24 +828,28 @@ async fn download_audio_url(
         .map(|h| h.to_ascii_lowercase().ends_with("googlevideo.com"))
         .unwrap_or(false);
 
-    let mut req = client.get(parsed.clone()).header("Accept", "*/*");
+    const PROBE_END: usize = 524_287; // 512 KB initial probe + fast failure detection
+    let mut probe_req = client
+        .get(parsed.clone())
+        .header("Accept", "*/*")
+        .header("Range", format!("bytes=0-{PROBE_END}"));
     if let Some(ua) = ua_override {
-        req = req.header("User-Agent", ua);
+        probe_req = probe_req.header("User-Agent", ua);
     }
     if is_googlevideo {
-        req = req
+        probe_req = probe_req
             .header("Origin", "https://www.youtube.com")
-            .header("Referer", "https://www.youtube.com/")
-            .header("Range", "bytes=0-");
+            .header("Referer", "https://www.youtube.com/");
     }
 
-    let resp = req
-        .send()
+    let resp = tokio::time::timeout(Duration::from_secs(12), probe_req.send())
         .await
+        .map_err(|_| "Stream probe timed out".to_string())?
         .map_err(|e| format!("Stream request failed: {e}"))?;
 
-    if !resp.status().is_success() {
-        return Err(format!("Upstream returned HTTP {}", resp.status()));
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Upstream returned HTTP {status}"));
     }
 
     let header_mime = resp
@@ -619,29 +865,196 @@ async fn download_audio_url(
         }
     }
 
-    if let Some(cl) = resp.content_length() {
+    let content_range_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let content_length = resp.content_length();
+
+    if let Some(cl) = content_length {
         if cl > MAX_AUDIO_BYTES as u64 {
             return Err("Audio stream exceeds maximum size cap".into());
         }
     }
 
-    let bytes = resp
-        .bytes()
+    // Read probe response body (either whole file if 200 OK, or first <=512KB chunk if 206)
+    let first_chunk = tokio::time::timeout(Duration::from_secs(45), resp.bytes())
         .await
+        .map_err(|_| "Stream read timed out".to_string())?
         .map_err(|e| format!("Failed reading stream bytes: {e}"))?;
 
-    if bytes.len() < 4096 {
-        return Err("Downloaded audio payload is too small".into());
-    }
-    if bytes.len() > MAX_AUDIO_BYTES {
-        return Err("Audio payload exceeds size limit".into());
-    }
-    if looks_like_html_or_json(&bytes) {
-        return Err("Upstream returned HTML or JSON instead of audio".into());
+    let full_bytes: Vec<u8> = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if let Some((start, end, total_len)) = parse_content_range_total(content_range_hdr.as_deref()) {
+            if start != 0 || end < start || total_len > MAX_AUDIO_BYTES as u64 || total_len < 16384 {
+                return Err("Invalid ranged audio metadata".into());
+            }
+            let expected_first = (end - start + 1) as usize;
+            if first_chunk.len() != expected_first {
+                return Err("Truncated initial audio range chunk".into());
+            }
+
+            if end + 1 >= total_len {
+                first_chunk.to_vec()
+            } else {
+                let total_usize = total_len as usize;
+                let mut assembled = vec![0u8; total_usize];
+                assembled[..first_chunk.len()].copy_from_slice(&first_chunk);
+
+                let remaining_start = first_chunk.len();
+                let remaining_bytes = total_usize - remaining_start;
+                let chunk_size = ((remaining_bytes + 3) / 4).clamp(262_144, 1_048_576);
+                let mut ranges = VecDeque::new();
+                let mut offset = remaining_start;
+                while offset < total_usize {
+                    let chunk_end = (offset + chunk_size).min(total_usize) - 1;
+                    ranges.push_back((offset, chunk_end));
+                    offset = chunk_end + 1;
+                }
+
+                let queue = Arc::new(tokio::sync::Mutex::new(ranges));
+                let ua_owned = ua_override.map(|s| s.to_string());
+                let worker_count = 4usize;
+                let mut handles = Vec::with_capacity(worker_count);
+
+                for _ in 0..worker_count {
+                    let c = client.clone();
+                    let u = parsed.clone();
+                    let q = queue.clone();
+                    let ua_w = ua_owned.clone();
+                    handles.push(tokio::spawn(async move {
+                        let mut parts: Vec<(usize, Vec<u8>)> = Vec::new();
+                        loop {
+                            let next_range = {
+                                let mut guard = q.lock().await;
+                                guard.pop_front()
+                            };
+                            let Some((s, e_incl)) = next_range else {
+                                break;
+                            };
+                            let expected_len = e_incl - s + 1;
+                            let mut fetched: Option<Vec<u8>> = None;
+                            let mut last_err = String::new();
+
+                            for attempt in 0..3 {
+                                let mut req = c
+                                    .get(u.clone())
+                                    .header("Accept", "*/*")
+                                    .header("Range", format!("bytes={s}-{e_incl}"));
+                                if let Some(ref ua) = ua_w {
+                                    req = req.header("User-Agent", ua);
+                                }
+                                if is_googlevideo {
+                                    req = req
+                                        .header("Origin", "https://www.youtube.com")
+                                        .header("Referer", "https://www.youtube.com/");
+                                }
+
+                                let res = tokio::time::timeout(Duration::from_secs(18), async {
+                                    let r = req.send().await.map_err(|e| (false, e.to_string()))?;
+                                    let st = r.status();
+                                    if st == reqwest::StatusCode::FORBIDDEN
+                                        || st == reqwest::StatusCode::NOT_FOUND
+                                        || st == reqwest::StatusCode::GONE
+                                    {
+                                        return Err((true, format!("Upstream returned HTTP {st}")));
+                                    }
+                                    if !st.is_success() {
+                                        return Err((false, format!("Upstream returned HTTP {st}")));
+                                    }
+                                    let b = r.bytes().await.map_err(|e| (false, e.to_string()))?;
+                                    if b.len() != expected_len {
+                                        return Err((
+                                            false,
+                                            format!(
+                                                "Incomplete chunk ({} != {expected_len})",
+                                                b.len()
+                                            ),
+                                        ));
+                                    }
+                                    Ok(b.to_vec())
+                                })
+                                .await;
+
+                                match res {
+                                    Ok(Ok(bytes)) => {
+                                        fetched = Some(bytes);
+                                        break;
+                                    }
+                                    Ok(Err((fatal, msg))) => {
+                                        last_err = msg;
+                                        if fatal {
+                                            return Err(last_err);
+                                        }
+                                    }
+                                    Err(_) => {
+                                        last_err = "Audio chunk timed out".to_string();
+                                    }
+                                }
+                                if attempt < 2 {
+                                    tokio::time::sleep(Duration::from_millis(180)).await;
+                                }
+                            }
+
+                            match fetched {
+                                Some(b) => parts.push((s, b)),
+                                None => return Err(last_err),
+                            }
+                        }
+                        Ok::<Vec<(usize, Vec<u8>)>, String>(parts)
+                    }));
+                }
+
+                let mut written = remaining_start;
+                for h in handles {
+                    let parts = h
+                        .await
+                        .map_err(|_| "Audio download worker panicked".to_string())??;
+                    for (start_off, data) in parts {
+                        let end_off = start_off + data.len();
+                        if end_off > total_usize {
+                            return Err("Audio chunk offset out of bounds".into());
+                        }
+                        assembled[start_off..end_off].copy_from_slice(&data);
+                        written += data.len();
+                    }
+                }
+
+                if written != total_usize {
+                    return Err(format!(
+                        "Incomplete parallel audio download ({written} != {total_usize})"
+                    ));
+                }
+                assembled
+            }
+        } else {
+            // 206 without known total size — validate against Content-Length if present
+            if let Some(cl) = content_length {
+                if first_chunk.len() as u64 != cl {
+                    return Err("Truncated 206 audio stream".into());
+                }
+            }
+            first_chunk.to_vec()
+        }
+    } else {
+        // 200 OK full stream
+        if let Some(cl) = content_length {
+            if first_chunk.len() as u64 != cl {
+                return Err(format!(
+                    "Truncated audio stream ({} != {cl})",
+                    first_chunk.len()
+                ));
+            }
+        }
+        first_chunk.to_vec()
+    };
+
+    if !is_complete_audio_container(&full_bytes) {
+        return Err("Downloaded audio stream was incomplete or corrupted".into());
     }
 
-    let mime = sniff_audio_mime(&bytes, header_mime.as_deref().or(hint_mime));
-    Ok((bytes.to_vec(), mime))
+    let mime = sniff_audio_mime(&full_bytes, header_mime.as_deref().or(hint_mime));
+    Ok((full_bytes, mime))
 }
 
 fn pick_innertube_audio_candidates(
@@ -846,12 +1259,11 @@ async fn fetch_innertube_player_candidates(
     }
 }
 
-async fn try_innertube_download(
+async fn probe_innertube_primary_candidates(
     api_client: &reqwest::Client,
-    dl_client: &reqwest::Client,
     track_id: &str,
     quality: &str,
-) -> Option<(Vec<u8>, String, String)> {
+) -> (Option<String>, Vec<(&'static str, &'static str, Vec<(String, String)>)>) {
     let visitor_data = fetch_youtube_visitor_data(api_client).await;
     let vd_ref = visitor_data.as_deref();
 
@@ -889,49 +1301,14 @@ async fn try_innertube_download(
         android_sdk: Some(34),
     };
 
-    // Probe the 3 primary Innertube audio clients concurrently
     let (r_vr, r_ios, r_music) = tokio::join!(
         fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_vr),
         fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_ios),
         fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_music),
     );
 
-    for res in [r_vr, r_ios, r_music].into_iter().flatten() {
-        let (prof_name, ua, candidates) = res;
-        for (url, mime) in candidates.into_iter().take(2) {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(dl_client, &url, false, Some(&mime), Some(ua)).await
-            {
-                return Some((bytes, resolved_mime, format!("innertube_{prof_name}")));
-            }
-        }
-    }
-
-    // Fallback to standard ANDROID profile only if none of the 3 above succeeded
-    let p_android = InnertubeClientProfile {
-        name: "ANDROID",
-        version: "20.10.38",
-        id: "3",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        device_make: Some("Google"),
-        device_model: Some("Pixel 8"),
-        os_name: Some("Android"),
-        os_version: Some("14"),
-        android_sdk: Some(34),
-    };
-    if let Some((prof_name, ua, candidates)) =
-        fetch_innertube_player_candidates(api_client, track_id, quality, vd_ref, p_android).await
-    {
-        for (url, mime) in candidates.into_iter().take(2) {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(dl_client, &url, false, Some(&mime), Some(ua)).await
-            {
-                return Some((bytes, resolved_mime, format!("innertube_{prof_name}")));
-            }
-        }
-    }
-
-    None
+    let list = [r_vr, r_ios, r_music].into_iter().flatten().collect();
+    (visitor_data, list)
 }
 
 fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
@@ -1076,42 +1453,37 @@ async fn probe_invidious_node(
     }
 }
 
-async fn try_piped_download(
+async fn probe_all_piped_nodes(
     api_client: &reqwest::Client,
-    dl_client: &reqwest::Client,
     track_id: &str,
     preset: &str,
     quality: &str,
-) -> Option<(Vec<u8>, String, String)> {
+) -> Vec<(&'static str, Vec<(String, String)>)> {
     let nodes = piped_nodes_for_preset(preset);
     let n0 = nodes.first().copied().unwrap_or("https://api.piped.private.coffee");
     let n1 = nodes.get(1).copied().unwrap_or("https://pipedapi.adminforge.de");
     let n2 = nodes.get(2).copied().unwrap_or("https://pipedapi.kavin.rocks");
 
-    // Probe all Piped nodes concurrently with fast 5s timeout
     let (p0, p1, p2) = tokio::join!(
         probe_piped_node(api_client, n0, track_id, quality),
         probe_piped_node(api_client, n1, track_id, quality),
         probe_piped_node(api_client, n2, track_id, quality),
     );
-    for (node, candidates) in [p0, p1, p2].into_iter().flatten() {
-        for (url, mime) in candidates.into_iter().take(2) {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(dl_client, &url, false, Some(&mime), None).await
-            {
-                return Some((bytes, resolved_mime, node.to_string()));
-            }
-        }
-    }
+    [p0, p1, p2].into_iter().flatten().collect()
+}
 
-    // Probe Invidious nodes concurrently if Piped failed
+async fn try_invidious_fallback_download(
+    api_client: &reqwest::Client,
+    dl_client: &reqwest::Client,
+    track_id: &str,
+) -> Option<(Vec<u8>, String, String)> {
     let (i0, i1, i2) = tokio::join!(
         probe_invidious_node(api_client, "https://inv.nadeko.net", track_id),
         probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id),
         probe_invidious_node(api_client, "https://yewtu.be", track_id),
     );
     for (node, candidates) in [i0, i1, i2].into_iter().flatten() {
-        for (url, mime) in candidates.into_iter().take(2) {
+        if let Some((url, mime)) = candidates.into_iter().next() {
             if let Ok((bytes, resolved_mime)) =
                 download_audio_url(dl_client, &url, false, Some(&mime), None).await
             {
@@ -1226,13 +1598,12 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
 }
 
 async fn try_ytdlp_download(
-    client: &reqwest::Client,
+    setup_client: &reqwest::Client,
     track_id: &str,
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let bin_path = ensure_ytdlp_binary(client).await?;
+    let bin_path = ensure_ytdlp_binary(setup_client).await?;
 
-    // Prefer single m4a format with reliable bestaudio/best fallback if m4a is unavailable
     let format_selector = match quality {
         "saver" => "bestaudio[ext=m4a][abr<=96]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
         "balanced" => "bestaudio[ext=m4a][abr<=160]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
@@ -1240,154 +1611,202 @@ async fn try_ytdlp_download(
     };
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
-    // Download into a staging subfolder under cache/tmp so cache/audio stays clean with 1 file per track
     let tmp_dir = cache_sub_dir("tmp")?.join(format!("{track_id}_{}", now_millis()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
     let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().to_string();
 
-    let find_staged_file = |dir: &Path| -> Option<PathBuf> {
+    let clear_staging = |dir: &Path| {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    };
+
+    // Strict complete-file lookup: NEVER accept .part or non-audio files
+    let find_complete_staged_file = |dir: &Path| -> Option<PathBuf> {
         let Ok(entries) = fs::read_dir(dir) else { return None };
-        let mut part_fallback: Option<PathBuf> = None;
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.ends_with(".ytdl") {
-                        continue;
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".temp") {
+                    continue;
+                }
+                if let Ok(meta) = p.metadata() {
+                    if meta.len() >= 16384 {
+                        return Some(p);
                     }
-                    if let Ok(meta) = p.metadata() {
-                        if meta.len() > 4096 {
-                            if name.ends_with(".part") {
-                                if part_fallback.is_none() {
-                                    part_fallback = Some(p);
-                                }
-                            } else {
-                                return Some(p);
+                }
+            }
+        }
+        None
+    };
+
+    let run_ytdlp_attempt = |args: Vec<String>, timeout_secs: u64| {
+        let bin = bin_path.clone();
+        async move {
+            let mut std_cmd = new_silent_std_command(&bin);
+            std_cmd
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut cmd = tokio::process::Command::from(std_cmd);
+            tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
+        }
+    };
+
+    let mut validated_bytes: Option<Vec<u8>> = None;
+
+    // Attempt 1: Fast concurrent fragments (-N 4) with android_vr/ios clients (avoids slow JS challenges)
+    let att1 = run_ytdlp_attempt(
+        vec![
+            "--no-playlist".into(),
+            "--no-warnings".into(),
+            "--quiet".into(),
+            "-N".into(),
+            "4".into(),
+            "--socket-timeout".into(),
+            "12".into(),
+            "--retries".into(),
+            "2".into(),
+            "--fragment-retries".into(),
+            "2".into(),
+            "-f".into(),
+            format_selector.into(),
+            "--extractor-args".into(),
+            "youtube:player_client=android_vr,ios,android,web".into(),
+            "-o".into(),
+            out_str.clone(),
+            watch_url.clone(),
+        ],
+        55,
+    )
+    .await;
+
+    if let Ok(Ok(ref out)) = att1 {
+        if out.status.success() {
+            if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                if let Ok(bytes) = fs::read(&target_file) {
+                    if is_complete_audio_container(&bytes) {
+                        validated_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    let mut last_output = Some(att1);
+
+    // Attempt 2: Default yt-dlp extractor settings with -N 4
+    if validated_bytes.is_none() {
+        clear_staging(&tmp_dir);
+        let att2 = run_ytdlp_attempt(
+            vec![
+                "--no-playlist".into(),
+                "--no-warnings".into(),
+                "--quiet".into(),
+                "-N".into(),
+                "4".into(),
+                "--socket-timeout".into(),
+                "12".into(),
+                "--retries".into(),
+                "2".into(),
+                "--fragment-retries".into(),
+                "2".into(),
+                "-f".into(),
+                format_selector.into(),
+                "-o".into(),
+                out_str.clone(),
+                watch_url.clone(),
+            ],
+            55,
+        )
+        .await;
+
+        if let Ok(Ok(ref out)) = att2 {
+            if out.status.success() {
+                if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                    if let Ok(bytes) = fs::read(&target_file) {
+                        if is_complete_audio_container(&bytes) {
+                            validated_bytes = Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        last_output = Some(att2);
+    }
+
+    // Attempt 3: Browser cookies (Edge, Chrome, Firefox) on Windows
+    #[cfg(target_os = "windows")]
+    if validated_bytes.is_none() {
+        for browser in ["edge", "chrome", "firefox"] {
+            clear_staging(&tmp_dir);
+            let att3 = run_ytdlp_attempt(
+                vec![
+                    "--no-playlist".into(),
+                    "--no-warnings".into(),
+                    "--quiet".into(),
+                    "-N".into(),
+                    "4".into(),
+                    "--socket-timeout".into(),
+                    "12".into(),
+                    "--retries".into(),
+                    "2".into(),
+                    "--fragment-retries".into(),
+                    "2".into(),
+                    "--cookies-from-browser".into(),
+                    browser.into(),
+                    "-f".into(),
+                    format_selector.into(),
+                    "-o".into(),
+                    out_str.clone(),
+                    watch_url.clone(),
+                ],
+                45,
+            )
+            .await;
+
+            if let Ok(Ok(ref out)) = att3 {
+                if out.status.success() {
+                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                        if let Ok(bytes) = fs::read(&target_file) {
+                            if is_complete_audio_container(&bytes) {
+                                validated_bytes = Some(bytes);
+                                break;
                             }
                         }
                     }
                 }
             }
         }
-        part_fallback
-    };
-
-    // Attempt 1: Standard invocation with android,web,mweb player clients
-    let mut std_cmd = new_silent_std_command(&bin_path);
-    std_cmd
-        .args([
-            "--no-playlist",
-            "--no-warnings",
-            "--no-part",
-            "--quiet",
-            "-f",
-            format_selector,
-            "--extractor-args",
-            "youtube:player_client=android,web,mweb",
-            "-o",
-            &out_str,
-            &watch_url,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut cmd = tokio::process::Command::from(std_cmd);
-    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output()).await;
-    let mut downloaded_path = find_staged_file(&tmp_dir);
-
-    // Attempt 2: Default yt-dlp extractor settings (no forced player_client)
-    if downloaded_path.is_none() {
-        let mut default_cmd = new_silent_std_command(&bin_path);
-        default_cmd
-            .args([
-                "--no-playlist",
-                "--no-warnings",
-                "--no-part",
-                "--quiet",
-                "-f",
-                format_selector,
-                "-o",
-                &out_str,
-                &watch_url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut d_cmd = tokio::process::Command::from(default_cmd);
-        let _ = tokio::time::timeout(Duration::from_secs(90), d_cmd.output()).await;
-        downloaded_path = find_staged_file(&tmp_dir);
     }
 
-    // Attempt 3: Browser cookies (Edge, Chrome, Firefox) on Windows
-    #[cfg(target_os = "windows")]
-    if downloaded_path.is_none() {
-        for browser in ["edge", "chrome", "firefox"] {
-            let mut cookie_cmd = new_silent_std_command(&bin_path);
-            cookie_cmd
-                .args([
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--no-part",
-                    "--quiet",
-                    "--cookies-from-browser",
-                    browser,
-                    "-f",
-                    format_selector,
-                    "-o",
-                    &out_str,
-                    &watch_url,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            let mut c_cmd = tokio::process::Command::from(cookie_cmd);
-            let _ = tokio::time::timeout(Duration::from_secs(60), c_cmd.output()).await;
-            downloaded_path = find_staged_file(&tmp_dir);
-            if downloaded_path.is_some() {
-                break;
-            }
-        }
-    }
-
-    let read_res = match downloaded_path {
-        Some(target_file) => fs::read(&target_file)
-            .map_err(|e| format!("Failed reading downloaded audio file: {e}")),
-        None => {
-            let err_msg = match output {
-                Ok(Ok(out)) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let excerpt: String = stderr.trim().chars().take(160).collect();
-                    if excerpt.is_empty() {
-                        format!("yt-dlp exited with {} and no audio file created", out.status)
-                    } else {
-                        format!("yt-dlp failed: {excerpt}")
-                    }
-                }
-                Ok(Err(e)) => format!("Failed spawning yt-dlp: {e}"),
-                Err(_) => "yt-dlp timed out downloading audio".to_string(),
-            };
-            Err(err_msg)
-        }
-    };
-
-    // Always clean up staging dir so no temp audio files remain on disk
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    let bytes = read_res?;
-
-    if bytes.len() < 4096 {
-        return Err("yt-dlp produced an empty audio file".into());
-    }
-    if bytes.len() > MAX_AUDIO_BYTES {
-        return Err("yt-dlp audio output exceeds size cap".into());
-    }
-    if looks_like_html_or_json(&bytes) {
-        return Err("yt-dlp returned non-audio payload".into());
-    }
+    let Some(bytes) = validated_bytes else {
+        let err_msg = match last_output {
+            Some(Ok(Ok(out))) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let excerpt: String = stderr.trim().chars().take(160).collect();
+                if excerpt.is_empty() {
+                    format!("yt-dlp exited with {} without a complete audio file", out.status)
+                } else {
+                    format!("yt-dlp failed: {excerpt}")
+                }
+            }
+            Some(Ok(Err(e))) => format!("Failed spawning yt-dlp: {e}"),
+            Some(Err(_)) | None => "yt-dlp timed out downloading complete audio".to_string(),
+        };
+        return Err(err_msg);
+    };
 
     let mime = sniff_audio_mime(&bytes, None);
     Ok((bytes, mime, "yt_dlp_desktop".to_string()))
@@ -1429,13 +1848,15 @@ pub async fn vault_download_liked_audio(
     let audio_dir = cache_sub_dir("audio")?;
     consolidate_audio_cache(&audio_dir);
 
-    // Return immediately if canonical encrypted file already exists and is valid
+    // Return immediately if canonical encrypted file exists AND contains a complete audio container
     let canonical_path = audio_dir.join(format!("track_{id}.enc"));
     if canonical_path.is_file() {
+        let mut is_valid_existing = false;
         if let Ok(blob) = fs::read(&canonical_path) {
             if let Ok(master_key) = load_or_create_master_key() {
                 if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
-                    if plaintext.len() > 4096 {
+                    if is_complete_audio_container(&plaintext) {
+                        is_valid_existing = true;
                         cleanup_other_audio_files(&audio_dir, id);
                         let mime = sniff_audio_mime(&plaintext, None);
                         return Ok(DownloadAudioResult {
@@ -1447,14 +1868,18 @@ pub async fn vault_download_liked_audio(
                 }
             }
         }
+        // Self-heal any truncated/half-saved .enc cache file from previous runs by removing it
+        if !is_valid_existing {
+            let _ = fs::remove_file(&canonical_path);
+        }
     }
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let api_client = build_http_client(6)?;
-    let dl_client = build_http_client(35)?;
+    let dl_client = build_http_client(120)?;
 
-    // 1. User-configured custom proxy server (if provided)
+    // 1. User-configured custom NewPipe/proxy server (if provided)
     if let Some(proxy_raw) = custom_proxy_url {
         let trimmed = proxy_raw.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -1474,9 +1899,75 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2. Direct YouTube Innertube (concurrent ANDROID_VR / IOS / ANDROID_MUSIC + cached visitorData)
+    // 2. Concurrent stream discovery: probe Direct YouTube Innertube + Piped/NewPipe nodes together
+    let ((visitor_data, innertube_results), piped_results) = tokio::join!(
+        probe_innertube_primary_candidates(&api_client, id, &quality_val),
+        probe_all_piped_nodes(&api_client, id, &preset_val, &quality_val),
+    );
+
+    // 2a. Try best candidate per Innertube profile using 4x parallel range chunks
+    for (prof_name, ua, candidates) in innertube_results {
+        if let Some((url, mime)) = candidates.into_iter().next() {
+            if let Ok((bytes, resolved_mime)) =
+                download_audio_url(&dl_client, &url, false, Some(&mime), Some(ua)).await
+            {
+                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
+                return Ok(DownloadAudioResult {
+                    encrypted_bytes,
+                    mime_type: resolved_mime,
+                    provider: format!("innertube_{prof_name}"),
+                });
+            }
+        }
+    }
+
+    // 2b. Try best candidate per Piped/NewPipe node using 4x parallel range chunks
+    for (node, candidates) in piped_results {
+        if let Some((url, mime)) = candidates.into_iter().next() {
+            if let Ok((bytes, resolved_mime)) =
+                download_audio_url(&dl_client, &url, false, Some(&mime), None).await
+            {
+                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
+                return Ok(DownloadAudioResult {
+                    encrypted_bytes,
+                    mime_type: resolved_mime,
+                    provider: node.to_string(),
+                });
+            }
+        }
+    }
+
+    // 2c. Secondary Innertube ANDROID + Invidious concurrently before invoking yt-dlp
+    let p_android = InnertubeClientProfile {
+        name: "ANDROID",
+        version: "20.10.38",
+        id: "3",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        device_make: Some("Google"),
+        device_model: Some("Pixel 8"),
+        os_name: Some("Android"),
+        os_version: Some("14"),
+        android_sdk: Some(34),
+    };
+    if let Some((prof_name, ua, candidates)) =
+        fetch_innertube_player_candidates(&api_client, id, &quality_val, visitor_data.as_deref(), p_android).await
+    {
+        if let Some((url, mime)) = candidates.into_iter().next() {
+            if let Ok((bytes, resolved_mime)) =
+                download_audio_url(&dl_client, &url, false, Some(&mime), Some(ua)).await
+            {
+                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
+                return Ok(DownloadAudioResult {
+                    encrypted_bytes,
+                    mime_type: resolved_mime,
+                    provider: format!("innertube_{prof_name}"),
+                });
+            }
+        }
+    }
+
     if let Some((bytes, mime, provider)) =
-        try_innertube_download(&api_client, &dl_client, id, &quality_val).await
+        try_invidious_fallback_download(&api_client, &dl_client, id).await
     {
         let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
         return Ok(DownloadAudioResult {
@@ -1486,19 +1977,7 @@ pub async fn vault_download_liked_audio(
         });
     }
 
-    // 3. Public Piped / Invidious extractor nodes fallback (concurrent probes)
-    if let Some((bytes, mime, provider)) =
-        try_piped_download(&api_client, &dl_client, id, &preset_val, &quality_val).await
-    {
-        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-        return Ok(DownloadAudioResult {
-            encrypted_bytes,
-            mime_type: mime,
-            provider,
-        });
-    }
-
-    // 4. Local silent yt-dlp desktop extractor fallback (handles cipher/n-challenge/PoToken)
+    // 3. Fast yt-dlp desktop extractor fallback (-N 4 concurrent fragments + strict complete-file checks)
     match try_ytdlp_download(&dl_client, id, &quality_val).await {
         Ok((bytes, mime, provider)) => {
             let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
@@ -1825,13 +2304,22 @@ async fn download_and_save_artwork(
         return Err("Artwork URL returned HTML or JSON".into());
     }
 
-    let mime = sniff_image_mime(&bytes, header_mime.as_deref());
-    fs::write(bin_path, &bytes).map_err(|e| format!("Failed caching artwork: {e}"))?;
-    let _ = fs::write(mime_path, &mime);
+    let (final_bytes, final_mime) = match crop_artwork_to_square(&bytes) {
+        Some((cropped, cropped_mime)) => (cropped, cropped_mime),
+        None => (bytes.to_vec(), sniff_image_mime(&bytes, header_mime.as_deref())),
+    };
+
+    let tmp_bin = bin_path.with_extension("bin.tmp");
+    fs::write(&tmp_bin, &final_bytes).map_err(|e| format!("Failed caching artwork: {e}"))?;
+    if let Err(e) = fs::rename(&tmp_bin, bin_path) {
+        let _ = fs::remove_file(&tmp_bin);
+        return Err(format!("Failed finalizing cached artwork: {e}"));
+    }
+    let _ = fs::write(mime_path, &final_mime);
 
     Ok(ReadArtworkResult {
-        base64: B64.encode(bytes),
-        mime_type: mime,
+        base64: B64.encode(final_bytes),
+        mime_type: final_mime,
     })
 }
 
@@ -1851,6 +2339,17 @@ pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadA
     if !is_artist && bin_path.exists() {
         if let Ok(existing) = fs::read(&bin_path) {
             if !existing.is_empty() {
+                if let Some((cropped, cropped_mime)) = crop_artwork_to_square(&existing) {
+                    let tmp_bin = bin_path.with_extension("bin.tmp");
+                    if fs::write(&tmp_bin, &cropped).is_ok() {
+                        let _ = fs::rename(&tmp_bin, &bin_path);
+                        let _ = fs::write(&mime_path, &cropped_mime);
+                    }
+                    return Ok(ReadArtworkResult {
+                        base64: B64.encode(cropped),
+                        mime_type: cropped_mime,
+                    });
+                }
                 let stored_mime = fs::read_to_string(&mime_path).ok();
                 let mime = sniff_image_mime(&existing, stored_mime.as_deref());
                 return Ok(ReadArtworkResult {
@@ -2061,6 +2560,19 @@ pub async fn vault_read_artwork(cache_key: String) -> Result<Option<ReadArtworkR
         return Ok(None);
     }
     let mime_path = confined_path(&target_dir, &format!("{file_prefix}{key}.mime"))?;
+    if !is_artist {
+        if let Some((cropped, cropped_mime)) = crop_artwork_to_square(&bytes) {
+            let tmp_bin = bin_path.with_extension("bin.tmp");
+            if fs::write(&tmp_bin, &cropped).is_ok() {
+                let _ = fs::rename(&tmp_bin, &bin_path);
+                let _ = fs::write(&mime_path, &cropped_mime);
+            }
+            return Ok(Some(ReadArtworkResult {
+                base64: B64.encode(cropped),
+                mime_type: cropped_mime,
+            }));
+        }
+    }
     let stored_mime = fs::read_to_string(&mime_path).ok();
     let mime_type = sniff_image_mime(&bytes, stored_mime.as_deref());
     Ok(Some(ReadArtworkResult {
