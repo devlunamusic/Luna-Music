@@ -215,22 +215,97 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+export function sniffAudioMime(bytes: Uint8Array, fallback = 'audio/mp4'): string {
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return 'audio/mp4';
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return 'audio/webm';
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x4f &&
+    bytes[1] === 0x67 &&
+    bytes[2] === 0x67 &&
+    bytes[3] === 0x53
+  ) {
+    return 'audio/ogg';
+  }
+  if (
+    (bytes.byteLength >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||
+    (bytes.byteLength >= 2 && bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0)
+  ) {
+    return 'audio/mpeg';
+  }
+  if (
+    bytes.byteLength >= 4 &&
+    bytes[0] === 0x66 &&
+    bytes[1] === 0x4c &&
+    bytes[2] === 0x61 &&
+    bytes[3] === 0x43
+  ) {
+    return 'audio/flac';
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  ) {
+    return 'audio/wav';
+  }
+  return fallback || 'audio/mp4';
+}
+
+export function isValidAudioPayload(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 16384) return false;
+  const sample = new TextDecoder().decode(bytes.subarray(0, 128)).trim().toLowerCase();
+  if (
+    sample.startsWith('<!doctype') ||
+    sample.startsWith('<html') ||
+    sample.startsWith('<?xml') ||
+    sample.startsWith('{') ||
+    sample.startsWith('{"error')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function storeEncryptedAudio(
   trackId: string,
   audioBytes: Uint8Array,
   mimeType = 'audio/mp4'
 ): Promise<number> {
   const cleanId = assertValidId(trackId);
+  const resolvedMime = sniffAudioMime(audioBytes, mimeType);
   if (isTauriRuntime()) {
     const b64 = bytesToBase64(audioBytes);
     return await invoke<number>('vault_store_audio', {
       trackId: cleanId,
       audioBase64: b64,
-      mimeType,
+      mimeType: resolvedMime,
     });
   }
 
-  const record = await webEncryptBytes(`track:${cleanId}`, audioBytes, mimeType);
+  const record = await webEncryptBytes(`track:${cleanId}`, audioBytes, resolvedMime);
   const db = await openVaultDb();
   try {
     await idbPut(db, STORE_VAULT, `track_${cleanId}`, record);
@@ -281,8 +356,15 @@ export async function downloadAndCacheTrackAudio(
       error: blobRes.error || 'Audio stream unavailable for offline download',
     };
   }
-  const mimeType = blobRes.mimeType || 'audio/mp4';
-  const encryptedBytes = await storeEncryptedAudio(cleanId, new Uint8Array(blobRes.buffer), mimeType);
+  const bytes = new Uint8Array(blobRes.buffer);
+  if (!isValidAudioPayload(bytes)) {
+    return {
+      ok: false,
+      error: 'Audio stream response was corrupted or invalid',
+    };
+  }
+  const mimeType = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, mimeType);
   return { ok: true, encryptedBytes, mimeType, provider: 'web_stream' };
 }
 
@@ -295,10 +377,12 @@ export async function readEncryptedAudio(
       const res = await invoke<{ base64: string; mime_type: string }>('vault_read_audio', {
         trackId: cleanId,
       });
-      return {
-        bytes: base64ToBytes(res.base64),
-        mimeType: res.mime_type || 'audio/mp4',
-      };
+      const bytes = base64ToBytes(res.base64);
+      if (!isValidAudioPayload(bytes)) {
+        return null;
+      }
+      const mimeType = sniffAudioMime(bytes, res.mime_type || 'audio/mp4');
+      return { bytes, mimeType };
     } catch {
       return null;
     }
@@ -309,7 +393,11 @@ export async function readEncryptedAudio(
     const record = await idbGet<EncryptedRecord>(db, STORE_VAULT, `track_${cleanId}`);
     if (!record) return null;
     const bytes = await webDecryptBytes(`track:${cleanId}`, record);
-    return { bytes, mimeType: record.mimeType || 'audio/mp4' };
+    if (!isValidAudioPayload(bytes)) {
+      return null;
+    }
+    const mimeType = sniffAudioMime(bytes, record.mimeType || 'audio/mp4');
+    return { bytes, mimeType };
   } finally {
     db.close();
   }
@@ -419,19 +507,138 @@ export async function removeEncryptedAudio(trackId: string): Promise<void> {
   }
 }
 
+export async function removeTrackCacheAssets(
+  track: Track,
+  skipArtKeys?: Set<string>
+): Promise<void> {
+  const cleanId = assertValidId(track.id);
+  const { keys } = getTrackArtworkCandidates(track);
+  const artKeysToRemove = keys.filter((k) => !skipArtKeys?.has(k));
+
+  for (const key of artKeysToRemove) {
+    artworkDataUrlMemory.delete(key);
+    artworkInFlight.delete(key);
+  }
+
+  if (isTauriRuntime()) {
+    await invoke('vault_remove_track_assets', {
+      trackId: cleanId,
+      artKeys: artKeysToRemove,
+    });
+    return;
+  }
+
+  const db = await openVaultDb();
+  try {
+    await idbDelete(db, STORE_VAULT, `track_${cleanId}`);
+    await idbDelete(db, STORE_VAULT, `meta_${cleanId}`);
+    for (const key of artKeysToRemove) {
+      await idbDelete(db, STORE_VAULT, `art_${key}`);
+    }
+    for (const prov of ALL_LYRICS_PROVIDERS) {
+      await idbDelete(db, STORE_VAULT, `state_lyrics_v4_${prov}_${cleanId}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export async function removeTrackAudioOnly(trackId: string): Promise<void> {
+  const cleanId = assertValidId(trackId);
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_remove_track_audio', { trackId: cleanId });
+    } catch {
+      await invoke('vault_remove_audio', { trackId: cleanId });
+    }
+    return;
+  }
+  const db = await openVaultDb();
+  try {
+    await idbDelete(db, STORE_VAULT, `track_${cleanId}`);
+  } finally {
+    db.close();
+  }
+}
+
+export async function removeTrackArtworkOnly(
+  track: Track,
+  skipArtKeys?: Set<string>
+): Promise<void> {
+  const cleanId = assertValidId(track.id);
+  const { keys } = getTrackArtworkCandidates(track);
+  const artKeysToRemove = keys.filter((k) => !skipArtKeys?.has(k));
+
+  for (const key of artKeysToRemove) {
+    artworkDataUrlMemory.delete(key);
+    artworkInFlight.delete(key);
+  }
+
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_remove_track_artwork', {
+        trackId: cleanId,
+        artKeys: artKeysToRemove,
+      });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  const db = await openVaultDb();
+  try {
+    for (const key of artKeysToRemove) {
+      await idbDelete(db, STORE_VAULT, `art_${key}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export async function removeTrackLyricsOnly(trackId: string): Promise<void> {
+  const cleanId = assertValidId(trackId);
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_remove_track_lyrics', { trackId: cleanId });
+    } catch {
+      // ignore
+    }
+  }
+  const db = await openVaultDb();
+  try {
+    for (const prov of ALL_LYRICS_PROVIDERS) {
+      await idbDelete(db, STORE_VAULT, `state_lyrics_v4_${prov}_${cleanId}`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export function getArtworkFromMemory(cacheKey: string): string | null {
   return artworkDataUrlMemory.get(cacheKey) || null;
 }
 
-export async function cacheArtworkUrl(cacheKeyRaw: string, url: string): Promise<string | null> {
+export async function cacheArtworkUrl(
+  cacheKeyRaw: string,
+  url: string,
+  forceRefresh = false
+): Promise<string | null> {
   const cacheKey = sanitizeKeyFragment(cacheKeyRaw);
   const cleanUrl = unwrapImageProxyUrl(url);
   if (!cacheKey || !cleanUrl || cleanUrl.startsWith('data:') || cleanUrl.startsWith('blob:')) return null;
-  const mem = artworkDataUrlMemory.get(cacheKey);
-  if (mem) return mem;
+  if (!forceRefresh) {
+    const mem = artworkDataUrlMemory.get(cacheKey);
+    if (mem) return mem;
+  } else {
+    artworkDataUrlMemory.delete(cacheKey);
+  }
 
   const existingPromise = artworkInFlight.get(cacheKey);
-  if (existingPromise) return existingPromise;
+  if (existingPromise && !forceRefresh) return existingPromise;
+
+  const isArtist = cacheKey.startsWith('artist_');
+  const storePrefix = isArtist ? 'artist_' : 'art_';
 
   const task = (async () => {
     try {
@@ -457,7 +664,7 @@ export async function cacheArtworkUrl(cacheKeyRaw: string, url: string): Promise
 
       const db = await openVaultDb();
       try {
-        await idbPut(db, STORE_VAULT, `art_${cacheKey}`, { dataUrl, updatedAt: Date.now() });
+        await idbPut(db, STORE_VAULT, `${storePrefix}${cacheKey}`, { dataUrl, updatedAt: Date.now() });
       } finally {
         db.close();
       }
@@ -493,9 +700,15 @@ export async function readCachedArtworkUrl(cacheKeyRaw: string): Promise<string 
     }
   }
 
+  const isArtist = cacheKey.startsWith('artist_');
+  const storePrefix = isArtist ? 'artist_' : 'art_';
+
   const db = await openVaultDb();
   try {
-    const rec = await idbGet<{ dataUrl?: string }>(db, STORE_VAULT, `art_${cacheKey}`);
+    let rec = await idbGet<{ dataUrl?: string }>(db, STORE_VAULT, `${storePrefix}${cacheKey}`);
+    if (!rec?.dataUrl && isArtist) {
+      rec = await idbGet<{ dataUrl?: string }>(db, STORE_VAULT, `art_${cacheKey}`);
+    }
     if (rec?.dataUrl) {
       artworkDataUrlMemory.set(cacheKey, rec.dataUrl);
       return rec.dataUrl;
@@ -508,14 +721,18 @@ export async function readCachedArtworkUrl(cacheKeyRaw: string): Promise<string 
   }
 }
 
-export async function saveCachedArtistImageUrl(cleanArtist: string, imageUrl: string): Promise<void> {
+export async function saveCachedArtistImageUrl(
+  cleanArtist: string,
+  imageUrl: string,
+  forceRefresh = false
+): Promise<void> {
   const key = deriveArtistCacheKey(cleanArtist);
   if (!key || !imageUrl) return;
   if (imageUrl.startsWith('data:')) {
     artworkDataUrlMemory.set(key, imageUrl);
     return;
   }
-  await cacheArtworkUrl(key, imageUrl);
+  await cacheArtworkUrl(key, imageUrl, forceRefresh);
 }
 
 export async function readCachedArtistImageUrl(cleanArtist: string): Promise<string | null> {
@@ -524,16 +741,23 @@ export async function readCachedArtistImageUrl(cleanArtist: string): Promise<str
   return await readCachedArtworkUrl(key);
 }
 
-export async function fetchAndCacheArtistImage(cleanArtist: string): Promise<string | null> {
+export async function fetchAndCacheArtistImage(
+  cleanArtist: string,
+  forceRefresh = false
+): Promise<string | null> {
   const trimmed = cleanArtist.trim();
   const key = deriveArtistCacheKey(trimmed);
   if (!trimmed || !key) return null;
 
-  const mem = artworkDataUrlMemory.get(key);
-  if (mem) return mem;
+  if (!forceRefresh) {
+    const mem = artworkDataUrlMemory.get(key);
+    if (mem) return mem;
+  } else {
+    artworkDataUrlMemory.delete(key);
+  }
 
   const existing = artworkInFlight.get(key);
-  if (existing) return existing;
+  if (existing && !forceRefresh) return existing;
 
   if (!isTauriRuntime()) return null;
 
@@ -1113,7 +1337,7 @@ export interface TrackAssetCacheFlags {
   hasLyrics: boolean;
 }
 
-function getTrackArtworkCandidates(track: Track): {
+export function getTrackArtworkCandidates(track: Track): {
   primaryUrl: string;
   keys: string[];
   primaryKey: string | null;

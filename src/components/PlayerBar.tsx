@@ -1,8 +1,11 @@
 import {
+  Check,
+  Download,
   Heart,
   Lock,
   Pause,
   Play,
+  RefreshCw,
   Repeat,
   Repeat1,
   Shuffle,
@@ -19,7 +22,11 @@ import {
   type EqPresetId,
   type PlaybackOrigin,
 } from '../hooks/useAudioPlayer';
-import type { Track } from '../types/music';
+import {
+  isTrackFullyDownloaded,
+  type LikedTrackEntry,
+  type Track,
+} from '../types/music';
 import { formatTime } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 import { ArtistAvatar } from './ArtistAvatar';
@@ -40,6 +47,7 @@ interface PlayerBarProps {
   shuffle: boolean;
   repeat: 'off' | 'all' | 'one';
   isLiked: boolean;
+  downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
   queueOpen: boolean;
   nowPlayingOpen: boolean;
@@ -54,6 +62,7 @@ interface PlayerBarProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleLike: (track: Track) => void;
+  onDownloadTrack?: (track: Track) => void;
   onOpenSettings: () => void;
   onToggleQueue: () => void;
   onToggleNowPlaying: () => void;
@@ -138,6 +147,7 @@ export function PlayerBar({
   shuffle,
   repeat,
   isLiked,
+  downloadEntry,
   monochromeArtwork,
   queueOpen,
   nowPlayingOpen,
@@ -152,6 +162,7 @@ export function PlayerBar({
   onToggleShuffle,
   onCycleRepeat,
   onToggleLike,
+  onDownloadTrack,
   onOpenSettings,
   onToggleQueue,
   onToggleNowPlaying,
@@ -265,7 +276,8 @@ export function PlayerBar({
                 e.stopPropagation();
                 onToggleLike(currentTrack);
               }}
-              aria-label={isLiked ? 'Remove from Liked' : 'Save to Liked & Encrypt'}
+              aria-label={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+              title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
               className={`w-8 h-8 rounded flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
                 isLiked ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
               }`}
@@ -409,12 +421,67 @@ export function PlayerBar({
         </div>
       </div>
 
-      {/* Right: Equalizer, Speed Adjustment, Queue, Volume, Open Fullplayer */}
+      {/* Right: Download, Equalizer, Speed Adjustment, Queue, Volume, Open Fullplayer */}
       <div
         ref={popoverRootRef}
         onClick={(e) => e.stopPropagation()}
         className="flex items-center justify-end gap-1 relative"
       >
+        {/* 0. Download Track, Artwork & Lyrics Button */}
+        {(() => {
+          const isFullyDownloaded = isTrackFullyDownloaded(downloadEntry);
+          const isDownloading = Boolean(
+            downloadEntry &&
+              !isFullyDownloaded &&
+              (downloadEntry.cachingAudio ||
+                downloadEntry.cachingArtwork ||
+                downloadEntry.cachingLyrics ||
+                downloadEntry.cacheStatus === 'encrypting')
+          );
+          return (
+            <button
+              type="button"
+              disabled={!currentTrack}
+              onClick={() => {
+                if (currentTrack && !isDownloading) {
+                  onDownloadTrack?.(currentTrack);
+                }
+              }}
+              title={
+                !currentTrack
+                  ? 'Download track'
+                  : isDownloading
+                    ? 'Downloading track, artwork & lyrics...'
+                    : isFullyDownloaded
+                      ? 'Downloaded offline (track, artwork & lyrics)'
+                      : 'Download track, artwork & lyrics to cache'
+              }
+              aria-label={
+                isDownloading
+                  ? 'Downloading track'
+                  : isFullyDownloaded
+                    ? 'Downloaded offline'
+                    : 'Download track for offline'
+              }
+              className={`w-7 h-7 rounded flex items-center justify-center disabled:opacity-30 cursor-pointer transition-colors ${
+                isFullyDownloaded
+                  ? 'text-emerald-400 hover:text-emerald-300'
+                  : isDownloading
+                    ? 'text-white'
+                    : 'text-[#9E9E9E] hover:text-white'
+              }`}
+            >
+              {isDownloading ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : isFullyDownloaded ? (
+                <Check className="w-4 h-4" />
+              ) : (
+                <Download className="w-4 h-4" />
+              )}
+            </button>
+          );
+        })()}
+
         {/* 1. Equalizer Button & Popover */}
         <button
           type="button"

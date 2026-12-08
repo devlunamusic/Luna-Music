@@ -192,8 +192,8 @@ export function TrackList({
                 <button
                   type="button"
                   onClick={() => onToggleLike(track)}
-                  aria-label={isLiked ? `Remove ${track.title} from Liked` : `Like and encrypt ${track.title}`}
-                  title={isLiked ? 'Remove from Liked & Vault' : 'Add to Liked & Encrypt Offline'}
+                  aria-label={isLiked ? `Remove ${track.title} from Liked songs` : `Add ${track.title} to Liked songs`}
+                  title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
                   className={`w-8 h-8 rounded flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white ${
                     isLiked ? 'text-white' : 'text-zinc-500 hover:text-white'
                   }`}

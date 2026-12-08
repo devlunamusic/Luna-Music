@@ -2,6 +2,7 @@ import {
   ArrowDownUp,
   Check,
   ChevronRight,
+  Download,
   Heart,
   Library,
   ListMusic,
@@ -32,6 +33,8 @@ import { ArtworkImage } from '../ArtworkImage';
 
 interface LibraryPageProps {
   likedEntries: LikedTrackEntry[];
+  downloadedEntries: LikedTrackEntry[];
+  downloadedMap?: Map<string, LikedTrackEntry>;
   userPlaylists: UserPlaylist[];
   recentTracks: Track[];
   subscribedArtists?: SubscribedArtist[];
@@ -51,8 +54,6 @@ interface LibraryPageProps {
   onRemoveFromRecent?: (trackId: string) => void;
   onClearAllRecent?: () => void;
   isLoggedIn?: boolean;
-  isOffline?: boolean;
-  showCachedInLibrary?: boolean;
   onOpenAuth?: () => void;
   monochromeArtwork: boolean;
 }
@@ -72,6 +73,8 @@ function formatTracksDuration(tracks: Track[]): string {
 
 export function LibraryPage({
   likedEntries,
+  downloadedEntries,
+  downloadedMap,
   userPlaylists,
   recentTracks,
   subscribedArtists = [],
@@ -91,8 +94,6 @@ export function LibraryPage({
   onRemoveFromRecent,
   onClearAllRecent,
   isLoggedIn = true,
-  isOffline = false,
-  showCachedInLibrary = true,
   onOpenAuth,
   monochromeArtwork,
 }: LibraryPageProps) {
@@ -120,13 +121,12 @@ export function LibraryPage({
     return () => window.removeEventListener('mousedown', onDown);
   }, [openMenuId]);
 
-  const visibleLikedEntries = useMemo(() => {
-    if (showCachedInLibrary || isOffline) return likedEntries;
-    if (!isLoggedIn) return [];
-    return likedEntries;
-  }, [isLoggedIn, isOffline, likedEntries, showCachedInLibrary]);
+  const visibleLikedEntries = useMemo(
+    () => (isLoggedIn ? likedEntries : []),
+    [isLoggedIn, likedEntries]
+  );
 
-  const cachedOfflineCount = visibleLikedEntries.filter((e) =>
+  const cachedOfflineCount = downloadedEntries.filter((e) =>
     isTrackFullyDownloaded(e)
   ).length;
 
@@ -135,17 +135,27 @@ export function LibraryPage({
     [visibleLikedEntries]
   );
 
+  const downloadedTracks = useMemo(
+    () => downloadedEntries.map((e) => e.track),
+    [downloadedEntries]
+  );
+
   const combinedLibraryTracks = useMemo(() => {
     const seen = new Set<string>();
     const out: Track[] = [];
-    for (const t of [...recentTracks, ...likedTracks, ...userPlaylists.flatMap((p) => p.tracks)]) {
+    for (const t of [
+      ...recentTracks,
+      ...likedTracks,
+      ...downloadedTracks,
+      ...userPlaylists.flatMap((p) => p.tracks),
+    ]) {
       if (!seen.has(t.id)) {
         seen.add(t.id);
         out.push(t);
       }
     }
     return out;
-  }, [likedTracks, recentTracks, userPlaylists]);
+  }, [downloadedTracks, likedTracks, recentTracks, userPlaylists]);
 
   const filteredPlaylists = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -191,6 +201,7 @@ export function LibraryPage({
   const playableTracks = filteredRecentTracks.length > 0 ? filteredRecentTracks : combinedLibraryTracks;
   const isLibraryPlaying = isPlaying && playableTracks.some((t) => t.id === currentTrackId);
   const isLikedPlaying = isPlaying && likedTracks.some((t) => t.id === currentTrackId);
+  const isDownloadsPlaying = isPlaying && downloadedTracks.some((t) => t.id === currentTrackId);
 
   const handlePlayAll = () => {
     if (playableTracks.length === 0) return;
@@ -226,6 +237,8 @@ export function LibraryPage({
 
   const showLikedRow =
     !filterText.trim() || 'liked songs'.includes(filterText.trim().toLowerCase());
+  const showDownloadsRow =
+    !filterText.trim() || 'downloads'.includes(filterText.trim().toLowerCase());
 
   return (
     <div className="relative h-full overflow-hidden">
@@ -312,6 +325,15 @@ export function LibraryPage({
 
               <button
                 type="button"
+                onClick={() => onNavigate('downloads')}
+                className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Downloads</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => onNavigate('playlists')}
                 className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
               >
@@ -370,7 +392,7 @@ export function LibraryPage({
           </div>
 
           {/* Collections Container matching LikedPage & PlaylistsPage */}
-          {(showLikedRow || filteredPlaylists.length > 0) && (
+          {(showLikedRow || showDownloadsRow || filteredPlaylists.length > 0) && (
             <section className="flex flex-col gap-2">
               <div className="flex items-center justify-between px-1">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -425,12 +447,10 @@ export function LibraryPage({
                       <div className="min-w-0 flex-1">
                         <p className="text-sm font-medium text-white truncate">Liked songs</p>
                         <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
-                          <Lock className="w-3 h-3 text-zinc-400 shrink-0" />
                           <span className="truncate">
-                            {visibleLikedEntries.length}{' '}
-                            {visibleLikedEntries.length === 1 ? 'track' : 'tracks'}
-                            {' · '}
-                            {cachedOfflineCount} downloaded offline
+                            {isLoggedIn
+                              ? `${visibleLikedEntries.length} ${visibleLikedEntries.length === 1 ? 'track' : 'tracks'}`
+                              : 'Sign in to view liked songs'}
                           </span>
                         </p>
                       </div>
@@ -439,6 +459,65 @@ export function LibraryPage({
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="font-mono text-xs text-[#9E9E9E] tabular-nums hidden sm:inline">
                         {formatTracksDuration(likedTracks)}
+                      </span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white transition-colors" />
+                    </div>
+                  </div>
+                )}
+
+                {showDownloadsRow && (
+                  <div
+                    className={`group relative flex items-center gap-3.5 px-3 py-2 rounded-lg transition-colors duration-150 ${
+                      isDownloadsPlaying ? 'bg-white/[0.1]' : 'hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onNavigate('downloads')}
+                      className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0 bg-gradient-to-br from-white/15 via-white/10 to-white/5 border border-white/[0.08] flex items-center justify-center">
+                        <Download className="w-4 h-4 text-white/85" />
+                        {downloadedTracks.length > 0 && (
+                          <span
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (isDownloadsPlaying) {
+                                onTogglePlay();
+                              } else {
+                                onPlayTrack(downloadedTracks[0], downloadedTracks);
+                              }
+                            }}
+                            className={`absolute inset-0 bg-black/60 flex items-center justify-center transition-opacity ${
+                              isDownloadsPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                            }`}
+                          >
+                            {isDownloadsPlaying ? (
+                              <Pause className="w-4 h-4 text-white" fill="currentColor" />
+                            ) : (
+                              <Play className="w-4 h-4 text-white ml-0.5" fill="currentColor" />
+                            )}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-white truncate">Downloads</p>
+                        <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
+                          <Lock className="w-3 h-3 text-zinc-400 shrink-0" />
+                          <span className="truncate">
+                            {downloadedEntries.length}{' '}
+                            {downloadedEntries.length === 1 ? 'track' : 'tracks'}
+                            {' · '}
+                            {cachedOfflineCount} ready offline
+                          </span>
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-xs text-[#9E9E9E] tabular-nums hidden sm:inline">
+                        {formatTracksDuration(downloadedTracks)}
                       </span>
                       <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white transition-colors" />
                     </div>
@@ -652,8 +731,8 @@ export function LibraryPage({
               <div className="flex flex-col gap-0.5">
                 {filteredRecentTracks.map((track) => {
                   const isCurrent = track.id === currentTrackId;
-                  const likedEntry = likedMap.get(track.id);
-                  const isLiked = Boolean(likedEntry);
+                  const isLiked = likedMap.has(track.id);
+                  const downloadEntry = downloadedMap?.get(track.id);
                   const menuOpen = openMenuId === track.id;
 
                   return (
@@ -698,17 +777,17 @@ export function LibraryPage({
                             {track.title}
                           </p>
                           <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
-                            {isTrackFullyDownloaded(likedEntry) && (
+                            {isTrackFullyDownloaded(downloadEntry) && (
                               <Lock
                                 className="w-3 h-3 text-zinc-400 shrink-0"
                                 aria-label="Downloaded offline (track, artwork & lyrics)"
                               />
                             )}
-                            {!isTrackFullyDownloaded(likedEntry) &&
-                              (likedEntry?.cacheStatus === 'encrypting' ||
-                                likedEntry?.cachingAudio ||
-                                likedEntry?.cachingArtwork ||
-                                likedEntry?.cachingLyrics) && (
+                            {!isTrackFullyDownloaded(downloadEntry) &&
+                              (downloadEntry?.cacheStatus === 'encrypting' ||
+                                downloadEntry?.cachingAudio ||
+                                downloadEntry?.cachingArtwork ||
+                                downloadEntry?.cachingLyrics) && (
                               <RefreshCw
                                 className="w-3 h-3 text-zinc-300 animate-spin shrink-0"
                                 aria-label="Downloading to offline cache"

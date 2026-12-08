@@ -1,17 +1,17 @@
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   Clock,
+  Download,
   Heart,
   Minus,
   Music2,
   Pause,
   Play,
+  RefreshCw,
   Repeat,
   Repeat1,
   RotateCw,
-  Search,
   Shuffle,
   SkipBack,
   SkipForward,
@@ -35,7 +35,13 @@ import {
   minimizeAppWindow,
   toggleMaximizeAppWindow,
 } from '../lib/windowControls';
-import type { LyricsCandidate, LyricsProviderId, Track } from '../types/music';
+import {
+  isTrackFullyDownloaded,
+  type LikedTrackEntry,
+  type LyricsCandidate,
+  type LyricsProviderId,
+  type Track,
+} from '../types/music';
 import {
   extractYouTubeIdFromThumbnail,
   formatTime,
@@ -78,6 +84,7 @@ interface FullPlayerProps {
   shuffle: boolean;
   repeat: 'off' | 'all' | 'one';
   isLiked: boolean;
+  downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
   onClose: () => void;
   onTogglePlay: () => void;
@@ -88,6 +95,7 @@ interface FullPlayerProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleLike: (track: Track) => void;
+  onDownloadTrack?: (track: Track) => void;
   onOpenArtist?: (artistName: string) => void;
 }
 
@@ -150,6 +158,7 @@ export function FullPlayer({
   shuffle,
   repeat,
   isLiked,
+  downloadEntry,
   monochromeArtwork,
   onClose,
   onTogglePlay,
@@ -160,6 +169,7 @@ export function FullPlayer({
   onToggleShuffle,
   onCycleRepeat,
   onToggleLike,
+  onDownloadTrack,
   onOpenArtist,
 }: FullPlayerProps) {
   const [lyricsLoading, setLyricsLoading] = useState(false);
@@ -637,19 +647,72 @@ export function FullPlayer({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={() => onToggleLike(currentTrack)}
-                title={isLiked ? 'Liked & Encrypted Offline' : 'Save to Liked & Encrypt Offline'}
-                aria-label={isLiked ? 'Remove from Liked' : 'Save to Liked'}
-                className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                  isLiked
-                    ? 'bg-white/20 text-white hover:bg-white/30'
-                    : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
-                }`}
-              >
-                {isLiked ? <Check className="w-4 h-4" /> : <Heart className="w-4 h-4" />}
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {(() => {
+                  const isFullyDownloaded = isTrackFullyDownloaded(downloadEntry);
+                  const isDownloading = Boolean(
+                    downloadEntry &&
+                      !isFullyDownloaded &&
+                      (downloadEntry.cachingAudio ||
+                        downloadEntry.cachingArtwork ||
+                        downloadEntry.cachingLyrics ||
+                        downloadEntry.cacheStatus === 'encrypting')
+                  );
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isDownloading) {
+                          onDownloadTrack?.(currentTrack);
+                        }
+                      }}
+                      title={
+                        isDownloading
+                          ? 'Downloading track, artwork & lyrics...'
+                          : isFullyDownloaded
+                            ? 'Downloaded offline (track, artwork & lyrics)'
+                            : 'Download track, artwork & lyrics to cache'
+                      }
+                      aria-label={
+                        isDownloading
+                          ? 'Downloading track'
+                          : isFullyDownloaded
+                            ? 'Downloaded offline'
+                            : 'Download track for offline'
+                      }
+                      className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                        isFullyDownloaded
+                          ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                          : isDownloading
+                            ? 'bg-white/20 text-white'
+                            : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
+                      }`}
+                    >
+                      {isDownloading ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : isFullyDownloaded ? (
+                        <Check className="w-4 h-4" />
+                      ) : (
+                        <Download className="w-4 h-4" />
+                      )}
+                    </button>
+                  );
+                })()}
+
+                <button
+                  type="button"
+                  onClick={() => onToggleLike(currentTrack)}
+                  title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+                  aria-label={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+                  className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                    isLiked
+                      ? 'bg-white/20 text-white hover:bg-white/30'
+                      : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
+                  }`}
+                >
+                  <Heart className="w-4 h-4" fill={isLiked ? 'currentColor' : 'none'} />
+                </button>
+              </div>
             </div>
 
             {/* Dot-Free Progress Seek Bar */}

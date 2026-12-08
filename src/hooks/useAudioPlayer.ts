@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getStreamInfo } from '../lib/apiClient';
-import { readEncryptedAudio } from '../lib/vaultBridge';
+import { isValidAudioPayload, readEncryptedAudio, sniffAudioMime } from '../lib/vaultBridge';
 import type { AppSettings, Track } from '../types/music';
 
 declare global {
@@ -147,6 +147,8 @@ export function useAudioPlayer(
   eqGainsRef.current = eqGains;
   const onTrackStartRef = useRef(onTrackStart);
   onTrackStartRef.current = onTrackStart;
+  const isOfflineRef = useRef(isOffline);
+  isOfflineRef.current = isOffline;
 
   const currentTrack = currentIndex >= 0 && currentIndex < queue.length ? queue[currentIndex] : null;
 
@@ -357,7 +359,13 @@ export function useAudioPlayer(
       if (activeEngineRef.current === 'html5' && audio.getAttribute('src')) {
         setIsBuffering(false);
         setIsPlaying(false);
-        setPlaybackError('Audio stream failed to decode.');
+        if (isOfflineRef.current) {
+          setPlaybackError(
+            'Offline audio could not be decoded. The download may be incomplete or damaged; please delete and redownload it in online mode.'
+          );
+        } else {
+          setPlaybackError('Audio stream failed to decode.');
+        }
       }
     };
 
@@ -568,10 +576,11 @@ export function useAudioPlayer(
         try {
           const cached = await readEncryptedAudio(track.id);
           if (seq !== playSeqRef.current) return;
-          if (cached && cached.bytes.byteLength > 0 && audioRef.current) {
+          if (cached && isValidAudioPayload(cached.bytes) && audioRef.current) {
             activeEngineRef.current = 'html5';
+            const detectedMime = sniffAudioMime(cached.bytes, cached.mimeType || 'audio/mp4');
             const blob = new Blob([new Uint8Array(cached.bytes)], {
-              type: cached.mimeType || 'audio/mp4',
+              type: detectedMime,
             });
             const url = URL.createObjectURL(blob);
             objectUrlRef.current = url;
@@ -601,7 +610,7 @@ export function useAudioPlayer(
         setIsPlaying(false);
         setPlaybackOrigin('idle');
         setPlaybackError(
-          'This song is not downloaded in your offline cache yet. Connect to internet to download liked songs.'
+          `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
         );
         return;
       }

@@ -6,7 +6,6 @@ import {
   Download,
   Folder,
   HardDrive,
-  Heart,
   Info,
   Loader2,
   Mail,
@@ -859,12 +858,12 @@ export function SettingsPage({
                   <div className="px-5 py-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3.5 min-w-0">
                       <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
-                        <Heart className="w-4 h-4 fill-current" />
+                        <Download className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-white">Liked songs</p>
+                        <p className="text-sm font-medium text-white">Offline downloads &amp; mode</p>
                         <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
-                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} · new likes download too
+                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} downloaded · play from cache offline
                         </p>
                       </div>
                     </div>
@@ -873,9 +872,9 @@ export function SettingsPage({
                         {formatBytes(audioBytes)}
                       </span>
                       <ToggleSwitch
-                        checked={settings.autoCacheLiked}
-                        label="Toggle auto-encrypt liked songs"
-                        onToggle={() => onUpdateSettings({ autoCacheLiked: !settings.autoCacheLiked })}
+                        checked={settings.offlineMode}
+                        label="Toggle Offline Mode"
+                        onToggle={() => onUpdateSettings({ offlineMode: !settings.offlineMode })}
                       />
                     </div>
                   </div>

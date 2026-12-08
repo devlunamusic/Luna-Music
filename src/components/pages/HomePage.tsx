@@ -258,7 +258,7 @@ export function HomePage({
               className="w-full text-left px-2.5 py-2 rounded text-xs text-white hover:bg-[#262626] flex items-center gap-2 cursor-pointer"
             >
               <Heart className="w-3.5 h-3.5" fill={isLiked ? 'currentColor' : 'none'} />
-              <span>{isLiked ? 'Remove from Liked' : 'Like & Encrypt Offline'}</span>
+              <span>{isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}</span>
             </button>
 
             <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-zinc-800 mt-1">
@@ -494,7 +494,7 @@ export function HomePage({
                           className="w-full text-left px-2.5 py-2 rounded text-xs text-white hover:bg-[#262626] flex items-center gap-2 cursor-pointer"
                         >
                           <Heart className="w-3.5 h-3.5" fill={isLiked ? 'currentColor' : 'none'} />
-                          <span>{isLiked ? 'Remove from Liked' : 'Like & Encrypt Offline'}</span>
+                          <span>{isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}</span>
                         </button>
 
                         <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-zinc-800 mt-1">

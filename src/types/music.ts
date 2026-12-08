@@ -1,4 +1,4 @@
-export type PageId = 'home' | 'library' | 'liked' | 'playlists' | 'settings' | 'profile' | 'artist';
+export type PageId = 'home' | 'library' | 'liked' | 'downloads' | 'playlists' | 'settings' | 'profile' | 'artist';
 
 export interface Track {
   id: string;

@@ -143,17 +143,20 @@ fn validate_id(id: &str) -> Result<&str, String> {
 fn app_root_dir() -> Result<PathBuf, String> {
     let base = dirs::data_local_dir().ok_or("Could not resolve local app data directory")?;
     let parent = base.join("Luna Music");
-    let dir = parent.join("LunaMusic");
-    if !dir.exists() {
-        let legacy_root = base.join("LunaMusic");
-        if legacy_root.is_dir() {
-            let _ = fs::create_dir_all(&parent);
-            if fs::rename(&legacy_root, &dir).is_ok() {
-                return Ok(dir);
-            }
-        }
+
+    // Completely destroy and delete any existing "LunaMusic" folder inside "Luna Music"
+    // and legacy "%LOCALAPPDATA%\LunaMusic" so only "offlinecache" folder is present.
+    let old_luna_music = parent.join("LunaMusic");
+    if old_luna_music.exists() {
+        let _ = fs::remove_dir_all(&old_luna_music);
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating app data dir: {e}"))?;
+    let old_root_luna = base.join("LunaMusic");
+    if old_root_luna.exists() {
+        let _ = fs::remove_dir_all(&old_root_luna);
+    }
+
+    let dir = parent.join("offlinecache");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed creating offlinecache dir: {e}"))?;
     Ok(dir)
 }
 
@@ -176,7 +179,7 @@ fn bin_dir() -> Result<PathBuf, String> {
 }
 
 fn legacy_vault_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|base| base.join("Luna Music").join("LunaMusic").join("vault"))
+    None
 }
 
 fn confined_path(dir: &Path, filename: &str) -> Result<PathBuf, String> {
@@ -1658,6 +1661,192 @@ pub async fn vault_remove_audio(track_id: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+pub async fn vault_remove_track_audio(track_id: String) -> Result<(), String> {
+    let id = validate_id(&track_id)?.to_string();
+    if let Ok(audio_dir) = cache_sub_dir("audio") {
+        let enc_path = audio_dir.join(format!("track_{id}.enc"));
+        if enc_path.exists() {
+            let _ = fs::remove_file(enc_path);
+        }
+        cleanup_other_audio_files(&audio_dir, &id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_artwork(
+    _track_id: String,
+    art_keys: Vec<String>,
+) -> Result<(), String> {
+    if let Ok(art_dir) = cache_sub_dir("artwork") {
+        for raw_key in art_keys {
+            if let Ok(clean_key) = validate_id(&raw_key) {
+                if let Ok(bin_path) = confined_path(&art_dir, &format!("art_{clean_key}.bin")) {
+                    if bin_path.is_file() {
+                        let _ = fs::remove_file(bin_path);
+                    }
+                }
+                if let Ok(mime_path) = confined_path(&art_dir, &format!("art_{clean_key}.mime")) {
+                    if mime_path.is_file() {
+                        let _ = fs::remove_file(mime_path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_lyrics(track_id: String) -> Result<(), String> {
+    let id = validate_id(&track_id)?.to_string();
+    if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
+        if let Ok(lyrics_path) = confined_path(&lyrics_dir, &format!("lyrics_{id}.json")) {
+            if lyrics_path.is_file() {
+                let _ = fs::remove_file(lyrics_path);
+            }
+        }
+    }
+    if let Ok(state_dir) = cache_sub_dir("state") {
+        for prov in ["lrclib", "simpmusic", "kugou", "musixmatch", "paxsenicx"] {
+            if let Ok(slot_path) = confined_path(&state_dir, &format!("state_lyrics_v4_{prov}_{id}.enc")) {
+                if slot_path.is_file() {
+                    let _ = fs::remove_file(slot_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_assets(
+    track_id: String,
+    art_keys: Vec<String>,
+) -> Result<(), String> {
+    let id = validate_id(&track_id)?.to_string();
+
+    if let Ok(audio_dir) = cache_sub_dir("audio") {
+        let enc_path = audio_dir.join(format!("track_{id}.enc"));
+        if enc_path.exists() {
+            let _ = fs::remove_file(enc_path);
+        }
+        cleanup_other_audio_files(&audio_dir, &id);
+    }
+
+    if let Some(legacy_dir) = legacy_vault_dir() {
+        let lp = legacy_dir.join(format!("track_{id}.enc"));
+        if lp.exists() {
+            let _ = fs::remove_file(lp);
+        }
+    }
+
+    if let Ok(meta_dir) = cache_sub_dir("meta") {
+        if let Ok(meta_path) = confined_path(&meta_dir, &format!("track_{id}.json")) {
+            if meta_path.is_file() {
+                let _ = fs::remove_file(meta_path);
+            }
+        }
+    }
+
+    if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
+        if let Ok(lyrics_path) = confined_path(&lyrics_dir, &format!("lyrics_{id}.json")) {
+            if lyrics_path.is_file() {
+                let _ = fs::remove_file(lyrics_path);
+            }
+        }
+    }
+
+    if let Ok(state_dir) = cache_sub_dir("state") {
+        for prov in ["lrclib", "simpmusic", "kugou", "musixmatch", "paxsenicx"] {
+            if let Ok(slot_path) = confined_path(&state_dir, &format!("state_lyrics_v4_{prov}_{id}.enc")) {
+                if slot_path.is_file() {
+                    let _ = fs::remove_file(slot_path);
+                }
+            }
+        }
+    }
+
+    if let Ok(art_dir) = cache_sub_dir("artwork") {
+        for raw_key in art_keys {
+            if let Ok(clean_key) = validate_id(&raw_key) {
+                if let Ok(bin_path) = confined_path(&art_dir, &format!("art_{clean_key}.bin")) {
+                    if bin_path.is_file() {
+                        let _ = fs::remove_file(bin_path);
+                    }
+                }
+                if let Ok(mime_path) = confined_path(&art_dir, &format!("art_{clean_key}.mime")) {
+                    if mime_path.is_file() {
+                        let _ = fs::remove_file(mime_path);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_audio(track_id: String) -> Result<(), String> {
+    let id = validate_id(&track_id)?.to_string();
+    if let Ok(audio_dir) = cache_sub_dir("audio") {
+        let enc_path = audio_dir.join(format!("track_{id}.enc"));
+        if enc_path.exists() {
+            let _ = fs::remove_file(enc_path);
+        }
+        cleanup_other_audio_files(&audio_dir, &id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_artwork(
+    _track_id: String,
+    art_keys: Vec<String>,
+) -> Result<(), String> {
+    if let Ok(art_dir) = cache_sub_dir("artwork") {
+        for raw_key in art_keys {
+            if let Ok(clean_key) = validate_id(&raw_key) {
+                if let Ok(bin_path) = confined_path(&art_dir, &format!("art_{clean_key}.bin")) {
+                    if bin_path.is_file() {
+                        let _ = fs::remove_file(bin_path);
+                    }
+                }
+                if let Ok(mime_path) = confined_path(&art_dir, &format!("art_{clean_key}.mime")) {
+                    if mime_path.is_file() {
+                        let _ = fs::remove_file(mime_path);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_remove_track_lyrics(track_id: String) -> Result<(), String> {
+    let id = validate_id(&track_id)?.to_string();
+    if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
+        if let Ok(lyrics_path) = confined_path(&lyrics_dir, &format!("lyrics_{id}.json")) {
+            if lyrics_path.is_file() {
+                let _ = fs::remove_file(lyrics_path);
+            }
+        }
+    }
+    if let Ok(state_dir) = cache_sub_dir("state") {
+        for prov in ["lrclib", "simpmusic", "kugou", "musixmatch", "paxsenicx"] {
+            if let Ok(slot_path) = confined_path(&state_dir, &format!("state_lyrics_v4_{prov}_{id}.enc")) {
+                if slot_path.is_file() {
+                    let _ = fs::remove_file(slot_path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn download_and_save_artwork(
     client: &reqwest::Client,
     url: &str,
@@ -1708,11 +1897,17 @@ async fn download_and_save_artwork(
 #[tauri::command]
 pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadArtworkResult, String> {
     let key = validate_id(&cache_key)?;
-    let art_dir = cache_sub_dir("artwork")?;
-    let bin_path = confined_path(&art_dir, &format!("art_{key}.bin"))?;
-    let mime_path = confined_path(&art_dir, &format!("art_{key}.mime"))?;
+    let is_artist = key.starts_with("artist_");
+    let target_dir = if is_artist {
+        cache_sub_dir("artists")?
+    } else {
+        cache_sub_dir("artwork")?
+    };
+    let file_prefix = if is_artist { "artist_" } else { "art_" };
+    let bin_path = confined_path(&target_dir, &format!("{file_prefix}{key}.bin"))?;
+    let mime_path = confined_path(&target_dir, &format!("{file_prefix}{key}.mime"))?;
 
-    if bin_path.exists() {
+    if !is_artist && bin_path.exists() {
         if let Ok(existing) = fs::read(&bin_path) {
             if !existing.is_empty() {
                 let stored_mime = fs::read_to_string(&mime_path).ok();
@@ -1763,22 +1958,10 @@ pub async fn vault_fetch_artist_image(
         return Ok(None);
     }
 
-    let art_dir = cache_sub_dir("artwork")?;
-    let bin_path = confined_path(&art_dir, &format!("art_{key}.bin"))?;
-    let mime_path = confined_path(&art_dir, &format!("art_{key}.mime"))?;
-
-    if bin_path.exists() {
-        if let Ok(existing) = fs::read(&bin_path) {
-            if !existing.is_empty() {
-                let stored_mime = fs::read_to_string(&mime_path).ok();
-                let mime = sniff_image_mime(&existing, stored_mime.as_deref());
-                return Ok(Some(ReadArtworkResult {
-                    base64: B64.encode(existing),
-                    mime_type: mime,
-                }));
-            }
-        }
-    }
+    // Artist images are kept in separate "artists" cache folder from song artwork
+    let artists_dir = cache_sub_dir("artists")?;
+    let bin_path = confined_path(&artists_dir, &format!("artist_{key}.bin"))?;
+    let mime_path = confined_path(&artists_dir, &format!("artist_{key}.mime"))?;
 
     let client = build_http_client(12)?;
     let mut candidate_urls: Vec<String> = Vec::new();
@@ -1823,7 +2006,7 @@ pub async fn vault_fetch_artist_image(
         }
     }
 
-    // 2. YouTube Music Innertube Artist Search (direct, zero Piped proxy corruption)
+    // 2. YouTube Music Innertube Artist Search (direct)
     if candidate_urls.is_empty() {
         let body = serde_json::json!({
             "context": {
@@ -1894,9 +2077,24 @@ pub async fn vault_fetch_artist_image(
         }
     }
 
+    // Fresh download to always keep artist images up to date
     for url in candidate_urls {
         if let Ok(res) = download_and_save_artwork(&client, &url, &bin_path, &mime_path).await {
             return Ok(Some(res));
+        }
+    }
+
+    // Fall back to existing cached file in artists/ if network fetch was unreachable
+    if bin_path.exists() {
+        if let Ok(existing) = fs::read(&bin_path) {
+            if !existing.is_empty() {
+                let stored_mime = fs::read_to_string(&mime_path).ok();
+                let mime = sniff_image_mime(&existing, stored_mime.as_deref());
+                return Ok(Some(ReadArtworkResult {
+                    base64: B64.encode(existing),
+                    mime_type: mime,
+                }));
+            }
         }
     }
 
@@ -1906,8 +2104,14 @@ pub async fn vault_fetch_artist_image(
 #[tauri::command]
 pub async fn vault_read_artwork(cache_key: String) -> Result<Option<ReadArtworkResult>, String> {
     let key = validate_id(&cache_key)?;
-    let art_dir = cache_sub_dir("artwork")?;
-    let bin_path = confined_path(&art_dir, &format!("art_{key}.bin"))?;
+    let is_artist = key.starts_with("artist_");
+    let target_dir = if is_artist {
+        cache_sub_dir("artists")?
+    } else {
+        cache_sub_dir("artwork")?
+    };
+    let file_prefix = if is_artist { "artist_" } else { "art_" };
+    let bin_path = confined_path(&target_dir, &format!("{file_prefix}{key}.bin"))?;
     if !bin_path.exists() {
         return Ok(None);
     }
@@ -1915,7 +2119,7 @@ pub async fn vault_read_artwork(cache_key: String) -> Result<Option<ReadArtworkR
     if bytes.is_empty() {
         return Ok(None);
     }
-    let mime_path = confined_path(&art_dir, &format!("art_{key}.mime"))?;
+    let mime_path = confined_path(&target_dir, &format!("{file_prefix}{key}.mime"))?;
     let stored_mime = fs::read_to_string(&mime_path).ok();
     let mime_type = sniff_image_mime(&bytes, stored_mime.as_deref());
     Ok(Some(ReadArtworkResult {
@@ -2049,6 +2253,7 @@ pub async fn vault_get_stats() -> Result<VaultStats, String> {
     let root = cache_root_dir()?;
     let audio_dir = cache_sub_dir("audio")?;
     let art_dir = cache_sub_dir("artwork")?;
+    let artists_dir = cache_sub_dir("artists")?;
     let lyrics_dir = cache_sub_dir("lyrics")?;
     let state_dir = cache_sub_dir("state")?;
     let meta_dir = cache_sub_dir("meta")?;
@@ -2083,17 +2288,19 @@ pub async fn vault_get_stats() -> Result<VaultStats, String> {
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&art_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".bin") {
-                    cached_artwork += 1;
-                }
-                if let Ok(meta) = entry.metadata() {
-                    let len = meta.len();
-                    cache_bytes += len;
-                    total_bytes += len;
+    for dir in [&art_dir, &artists_dir] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    if name.ends_with(".bin") {
+                        cached_artwork += 1;
+                    }
+                    if let Ok(meta) = entry.metadata() {
+                        let len = meta.len();
+                        cache_bytes += len;
+                        total_bytes += len;
+                    }
                 }
             }
         }
@@ -2143,7 +2350,7 @@ pub async fn vault_get_stats() -> Result<VaultStats, String> {
 
 #[tauri::command]
 pub async fn vault_purge_all() -> Result<(), String> {
-    for sub in ["audio", "artwork", "lyrics", "meta", "state", "tmp"] {
+    for sub in ["audio", "artwork", "artists", "lyrics", "meta", "state", "tmp"] {
         let dir = cache_sub_dir(sub)?;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {

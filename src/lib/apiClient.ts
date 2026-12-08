@@ -16,6 +16,8 @@ import {
   fetchSearchNative,
   fetchYouTubePlaylistNative,
   isTauriRuntime,
+  isValidAudioPayload,
+  sniffAudioMime,
 } from './vaultBridge';
 
 export function getCleanBaseUrl(customProxyUrl?: string): string {
@@ -1176,8 +1178,10 @@ export async function getStreamAudioBlob(
       const contentType = resp.headers.get('content-type') || '';
       if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
         const buffer = await resp.arrayBuffer();
-        if (buffer.byteLength > 4096) {
-          return { ok: true, buffer, mimeType: contentType.split(';')[0] || 'audio/mp4' };
+        const u8 = new Uint8Array(buffer);
+        if (isValidAudioPayload(u8)) {
+          const detectedMime = sniffAudioMime(u8, contentType.split(';')[0] || 'audio/mp4');
+          return { ok: true, buffer, mimeType: detectedMime };
         }
       }
     } catch {
@@ -1210,7 +1214,7 @@ export async function getStreamAudioBlob(
           if (aMp4 !== bMp4) return bMp4 - aMp4;
           return (b.bitrate || 0) - (a.bitrate || 0);
         });
-        for (const candidate of audioStreams.slice(0, 2)) {
+        for (const candidate of audioStreams.slice(0, 3)) {
           if (!candidate.url) continue;
           const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(18000) });
           if (!audioResp.ok) continue;
@@ -1224,8 +1228,10 @@ export async function getStreamAudioBlob(
             continue;
           }
           const buffer = await audioResp.arrayBuffer();
-          if (buffer.byteLength > 4096) {
-            return { ok: true as const, buffer, mimeType: ct.split(';')[0].trim() || 'audio/mp4' };
+          const u8 = new Uint8Array(buffer);
+          if (isValidAudioPayload(u8)) {
+            const detectedMime = sniffAudioMime(u8, ct.split(';')[0].trim() || candidate.mimeType || 'audio/mp4');
+            return { ok: true as const, buffer, mimeType: detectedMime };
           }
         }
         throw new Error('No playable stream candidate');
