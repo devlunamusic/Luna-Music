@@ -1778,7 +1778,7 @@ export default function App() {
   );
 
   const cacheAudioOnlyToVault = useCallback(
-    async (track: Track): Promise<boolean> => {
+    async (track: Track, showFailureNotice = false): Promise<boolean> => {
       if (activeAudioIdsRef.current.has(track.id)) return false;
       if (settings.downloadLimitGb) {
         const limitBytes = settings.downloadLimitGb * 1024 * 1024 * 1024;
@@ -1826,22 +1826,26 @@ export default function App() {
         } else {
           errorMsg = res.error;
         }
-      } catch {
-        // fallback handled below
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
       } finally {
         activeAudioIdsRef.current.delete(track.id);
       }
 
       if (!success) {
+        const noteText =
+          errorMsg ||
+          'Audio download restricted or unavailable; try downloading audio again.';
         upsertDownloadEntry(track, (e) => ({
           ...e,
           cacheStatus: 'metadata_encrypted',
           hasAudio: false,
           cachingAudio: false,
-          cacheNote:
-            errorMsg ||
-            'Audio download restricted or unavailable; try downloading audio again.',
+          cacheNote: noteText,
         }));
+        if (showFailureNotice) {
+          setNotice(`"${track.title}" download failed: ${noteText}`);
+        }
       }
       return success;
     },
@@ -1964,7 +1968,7 @@ export default function App() {
   );
 
   const cacheTrackAudioToVault = useCallback(
-    async (track: Track) => {
+    async (track: Track, showFailureNotice = true) => {
       if (effectiveOffline) {
         setNotice('Go online to download tracks, artwork, and lyrics.');
         return;
@@ -1980,7 +1984,7 @@ export default function App() {
       }
 
       const tasks: Promise<boolean>[] = [];
-      if (!hasAudio) tasks.push(cacheAudioOnlyToVault(track));
+      if (!hasAudio) tasks.push(cacheAudioOnlyToVault(track, showFailureNotice));
       if (!hasArtwork) tasks.push(cacheArtworkOnlyToVault(track));
       if (!hasLyrics) tasks.push(cacheLyricsOnlyToVault(track));
       if (tasks.length === 0) return;
@@ -2007,7 +2011,7 @@ export default function App() {
         return;
       }
       setNotice(`Downloading "${track.title}" (track, artwork & lyrics) to Downloads...`);
-      void cacheTrackAudioToVault(track);
+      void cacheTrackAudioToVault(track, true);
     },
     [cacheTrackAudioToVault, effectiveOffline]
   );
@@ -2155,7 +2159,7 @@ export default function App() {
               (e) => e.track.id === entry.track.id
             );
             if (latest && isTrackFullyDownloaded(latest)) continue;
-            await cacheTrackAudioToVault(entry.track);
+            await cacheTrackAudioToVault(entry.track, false);
           }
         });
         await Promise.all(workers);
@@ -3062,7 +3066,7 @@ export default function App() {
                     isDownloadingOffline={isOfflineDownloadActive}
                     downloadsPaused={downloadsPaused}
                     onCacheTrack={(t) => void cacheTrackAudioToVault(t)}
-                    onCacheAudio={(t) => void cacheAudioOnlyToVault(t)}
+                    onCacheAudio={(t) => void cacheAudioOnlyToVault(t, true)}
                     onCacheArtwork={(t) => void cacheArtworkOnlyToVault(t)}
                     onCacheLyrics={(t) => void cacheLyricsOnlyToVault(t)}
                     onAddToQueue={handleAddTracksToQueue}

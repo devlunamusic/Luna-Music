@@ -27,12 +27,10 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_focus();
             }
-            tauri::async_runtime::spawn(async {
-                crypto_vault::prewarm_ytdlp_if_missing().await;
-            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            crypto_vault::vault_http_request,
             crypto_vault::vault_store_audio,
             crypto_vault::vault_download_and_store_audio,
             crypto_vault::vault_download_liked_audio,

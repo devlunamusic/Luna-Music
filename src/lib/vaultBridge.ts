@@ -8,6 +8,7 @@ import type {
   VaultStats,
 } from '../types/music';
 import { getStreamAudioBlob } from './apiClient';
+import { downloadTrackWithLiner } from './linerDownloader';
 import {
   stripTopicSuffix,
   unwrapImageProxyUrl,
@@ -328,6 +329,7 @@ export async function downloadAndCacheTrackAudio(
         preset,
         audioQuality,
         customProxyUrl: customProxyUrl || null,
+        skipMirrors: false,
       });
       return {
         ok: true,
@@ -335,14 +337,55 @@ export async function downloadAndCacheTrackAudio(
         mimeType: res.mime_type || 'audio/mp4',
         provider: res.provider,
       };
-    } catch (err) {
+    } catch (nativeErr) {
+      // If Rust's direct native download failed, try Liner's JS/PoToken engine via WebPoMinter
+      try {
+        const linerRes = await downloadTrackWithLiner(
+          cleanId,
+          audioQuality === 'saver' ? 'saver' : audioQuality === 'balanced' ? 'balanced' : 'best'
+        );
+        if (linerRes.ok && linerRes.bytes && isValidAudioPayload(linerRes.bytes)) {
+          const mimeType = sniffAudioMime(linerRes.bytes, linerRes.mimeType || 'audio/mp4');
+          const encryptedBytes = await storeEncryptedAudio(cleanId, linerRes.bytes, mimeType);
+          return {
+            ok: true,
+            encryptedBytes,
+            mimeType,
+            provider: linerRes.provider || 'liner_js',
+          };
+        }
+      } catch {
+        // fall through to native error
+      }
       return {
         ok: false,
-        error: err instanceof Error ? err.message : String(err),
+        error: nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
       };
     }
   }
 
+  // Web runtime:
+  // 1. Try Liner downloader directly first
+  try {
+    const linerRes = await downloadTrackWithLiner(
+      cleanId,
+      audioQuality === 'saver' ? 'saver' : audioQuality === 'balanced' ? 'balanced' : 'best'
+    );
+    if (linerRes.ok && linerRes.bytes && isValidAudioPayload(linerRes.bytes)) {
+      const mimeType = sniffAudioMime(linerRes.bytes, linerRes.mimeType || 'audio/mp4');
+      const encryptedBytes = await storeEncryptedAudio(cleanId, linerRes.bytes, mimeType);
+      return {
+        ok: true,
+        encryptedBytes,
+        mimeType,
+        provider: linerRes.provider || 'liner_web',
+      };
+    }
+  } catch {
+    // Fall back to server stream endpoint
+  }
+
+  // 2. Fall back to stream audio blob via server
   const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
   if (!blobRes.ok || !blobRes.buffer) {
     return {

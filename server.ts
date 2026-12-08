@@ -795,13 +795,27 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
 
   const innertubeClients = [
     {
+      name: 'innertube_visionos',
+      id: '101',
+      version: '1.02',
+      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      client: {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471',
+      },
+    },
+    {
       name: 'innertube_android_vr',
       id: '28',
-      version: '1.60.19',
-      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      version: '1.65.10',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
       client: {
         clientName: 'ANDROID_VR',
-        clientVersion: '1.60.19',
+        clientVersion: '1.65.10',
         deviceMake: 'Oculus',
         deviceModel: 'Quest 3',
         osName: 'Android',
@@ -824,11 +838,19 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
       },
     },
     {
-      name: 'innertube_android_music',
-      id: '21',
-      version: '8.05.51',
-      ua: 'com.google.android.apps.youtube.music/8.05.51 (Linux; U; Android 14) gzip',
-      client: { clientName: 'ANDROID_MUSIC', clientVersion: '8.05.51', androidSdkVersion: 34 },
+      name: 'innertube_android',
+      id: '3',
+      version: '20.10.38',
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+      client: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        deviceMake: 'Google',
+        deviceModel: 'Pixel 8',
+        osName: 'Android',
+        osVersion: '14',
+        androidSdkVersion: 34,
+      },
     },
   ];
 
