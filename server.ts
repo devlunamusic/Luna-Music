@@ -3091,6 +3091,118 @@ async function createApp() {
     }
   });
 
+  // 1. Cobalt API ping / health check proxy
+  app.post('/api/cobalt/ping', async (req, res) => {
+    const rawUrl = typeof req.body?.instanceUrl === 'string' ? req.body.instanceUrl.trim() : '';
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    if (!rawUrl) {
+      return res.status(400).json({ error: 'Instance URL is required' });
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return res.status(400).json({ error: 'Invalid URL protocol' });
+      }
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (apiKey) {
+        headers['Authorization'] = apiKey.startsWith('Bearer ') || apiKey.startsWith('Api-Key ') ? apiKey : `Api-Key ${apiKey}`;
+      }
+      const targetUrl = parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname) + '/';
+      const checkResp = await fetch(targetUrl, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      });
+      if (checkResp.ok) {
+        const text = await checkResp.text().catch(() => '');
+        try {
+          const json = JSON.parse(text) as { version?: string; cobalt?: { version?: string } };
+          const version = json.version || json.cobalt?.version || 'online';
+          return res.json({ ok: true, version });
+        } catch {
+          return res.json({ ok: true, version: 'online' });
+        }
+      }
+      return res.status(checkResp.status).json({ error: `Server returned HTTP ${checkResp.status}` });
+    } catch (err) {
+      return res.status(502).json({ error: err instanceof Error ? err.message : 'Connection failed' });
+    }
+  });
+
+  // 2. Cobalt API stream resolution endpoint
+  app.post('/api/cobalt/resolve', async (req, res) => {
+    const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
+    const instanceUrl = typeof req.body?.instanceUrl === 'string' ? req.body.instanceUrl.trim() : '';
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    const audioQuality = typeof req.body?.audioQuality === 'string' ? req.body.audioQuality : 'best';
+
+    if (!VIDEO_ID_RE.test(videoId)) {
+      return res.status(400).json({ error: 'Invalid video ID' });
+    }
+
+    // Try external Cobalt instance first if provided and not self
+    if (instanceUrl && !instanceUrl.includes('localhost:3000') && !instanceUrl.includes('127.0.0.1:3000')) {
+      try {
+        const parsed = new URL(instanceUrl);
+        const endpoint = parsed.origin + (parsed.pathname.replace(/\/+$/, '') || '') + '/';
+        const headers: Record<string, string> = {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        };
+        if (apiKey) {
+          headers['Authorization'] = apiKey.startsWith('Bearer ') || apiKey.startsWith('Api-Key ') ? apiKey : `Api-Key ${apiKey}`;
+        }
+        const extResp = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+            downloadMode: 'audio',
+            audioFormat: 'best',
+            audioBitrate: audioQuality === 'saver' ? '96' : audioQuality === 'balanced' ? '128' : '320',
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+
+        if (extResp.ok) {
+          const cobaltData = await extResp.json();
+          if (cobaltData && (cobaltData.url || cobaltData.status === 'tunnel' || cobaltData.status === 'redirect')) {
+            return res.json(cobaltData);
+          }
+        }
+      } catch {
+        // Fall through to internal high-speed streaming tunnel
+      }
+    }
+
+    // Built-in Cobalt-compliant resolution (returns tunnel to our internal streaming engine)
+    const streamUrl = `/api/newpipe/stream-audio/${videoId}?preset=auto`;
+    return res.json({
+      status: 'tunnel',
+      url: streamUrl,
+      filename: `${videoId}.mp4`,
+    });
+  });
+
+  // 3. Direct Cobalt v10/v11 API compatible POST /api/cobalt
+  app.post('/api/cobalt', async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    let videoId = '';
+    const match = rawUrl.match(/(?:v=|\/embed\/|\/live\/|youtu\.be\/|\/v\/|shorts\/)([a-zA-Z0-9_-]{11})/);
+    if (match?.[1]) {
+      videoId = match[1];
+    } else if (VIDEO_ID_RE.test(rawUrl)) {
+      videoId = rawUrl;
+    }
+    if (!videoId) {
+      return res.status(400).json({ status: 'error', error: { code: 'error.api.url.invalid' } });
+    }
+    return res.json({
+      status: 'tunnel',
+      url: `/api/newpipe/stream-audio/${videoId}?preset=auto`,
+      filename: `${videoId}.mp4`,
+    });
+  });
+
   app.get('/api/newpipe/streams/:videoId', async (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';

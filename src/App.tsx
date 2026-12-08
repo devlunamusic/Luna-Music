@@ -1808,7 +1808,9 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
-          settings.proxyServerUrl
+          settings.proxyServerUrl,
+          settings.cobaltApiUrl,
+          settings.cobaltApiKey
         );
         if (res.ok && res.encryptedBytes) {
           const mimeType = res.mimeType || 'audio/mp4';

@@ -2033,6 +2033,92 @@ pub async fn vault_download_and_store_audio(
     save_encrypted_audio_files(id, &bytes, &mime)
 }
 
+async fn try_cobalt_download(
+    client: &reqwest::Client,
+    dl_client: &reqwest::Client,
+    track_id: &str,
+    instance_url: &str,
+    api_key: Option<&str>,
+    quality: &str,
+) -> Option<(Vec<u8>, String, String)> {
+    let mut base = instance_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return None;
+    }
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        base = format!("https://{base}");
+    }
+    let endpoint = if base.ends_with("/api/json") || base.ends_with("/api/cobalt") {
+        base
+    } else {
+        format!("{base}/")
+    };
+
+    let bitrate = match quality {
+        "saver" => "96",
+        "balanced" => "128",
+        _ => "320",
+    };
+
+    let body = serde_json::json!({
+        "url": format!("https://www.youtube.com/watch?v={track_id}"),
+        "downloadMode": "audio",
+        "audioFormat": "mp3",
+        "audioBitrate": bitrate,
+        "disableMetadata": false,
+    });
+
+    let mut req = client
+        .post(&endpoint)
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json")
+        .json(&body);
+
+    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
+        let auth_val = if key.starts_with("Bearer ") || key.starts_with("Api-Key ") {
+            key.to_string()
+        } else {
+            format!("Api-Key {key}")
+        };
+        req = req.header("Authorization", auth_val);
+    }
+
+    let Ok(resp) = tokio::time::timeout(Duration::from_secs(12), req.send()).await else {
+        return None;
+    };
+    let Ok(r) = resp else {
+        return None;
+    };
+    if !r.status().is_success() {
+        return None;
+    }
+
+    let Ok(json) = r.json::<serde_json::Value>().await else {
+        return None;
+    };
+
+    let stream_url = json
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            json.get("picker")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.get("url"))
+                .and_then(|u| u.as_str())
+        })?;
+
+    if let Ok((bytes, mime)) =
+        download_audio_url(dl_client, stream_url, true, Some("audio/mpeg"), None).await
+    {
+        if bytes.len() >= 16384 {
+            return Some((bytes, mime, "cobalt".to_string()));
+        }
+    }
+
+    None
+}
+
 #[tauri::command]
 pub async fn vault_download_liked_audio(
     track_id: String,
@@ -2040,6 +2126,8 @@ pub async fn vault_download_liked_audio(
     audio_quality: Option<String>,
     custom_proxy_url: Option<String>,
     skip_mirrors: Option<bool>,
+    cobalt_url: Option<String>,
+    cobalt_api_key: Option<String>,
 ) -> Result<DownloadAudioResult, String> {
     let id = validate_id(&track_id)?;
     let audio_dir = cache_sub_dir("audio")?;
@@ -2075,6 +2163,27 @@ pub async fn vault_download_liked_audio(
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let api_client = build_http_client(8)?;
     let dl_client = build_http_client(120)?;
+
+    // 0. Cobalt API (if configured by user)
+    if let Some(c_url) = cobalt_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some((bytes, mime, provider)) = try_cobalt_download(
+            &api_client,
+            &dl_client,
+            id,
+            c_url,
+            cobalt_api_key.as_deref(),
+            &quality_val,
+        )
+        .await
+        {
+            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+            return Ok(DownloadAudioResult {
+                encrypted_bytes,
+                mime_type: mime,
+                provider,
+            });
+        }
+    }
 
     // 1. User-configured custom NewPipe/proxy server (if provided)
     if let Some(proxy_raw) = custom_proxy_url {

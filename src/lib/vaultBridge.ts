@@ -8,6 +8,7 @@ import type {
   VaultStats,
 } from '../types/music';
 import { getStreamAudioBlob } from './apiClient';
+import { downloadTrackWithCobalt } from './cobaltDownloader';
 import { downloadTrackWithLiner } from './linerDownloader';
 import {
   stripTopicSuffix,
@@ -314,7 +315,9 @@ export async function downloadAndCacheTrackAudio(
   trackId: string,
   preset: AppSettings['instancePreset'],
   audioQuality: AppSettings['audioQuality'],
-  customProxyUrl?: string
+  customProxyUrl?: string,
+  cobaltApiUrl?: string,
+  cobaltApiKey?: string
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
 
@@ -330,6 +333,8 @@ export async function downloadAndCacheTrackAudio(
         audioQuality,
         customProxyUrl: customProxyUrl || null,
         skipMirrors: false,
+        cobaltUrl: cobaltApiUrl || null,
+        cobaltApiKey: cobaltApiKey || null,
       });
       return {
         ok: true,
@@ -338,7 +343,30 @@ export async function downloadAndCacheTrackAudio(
         provider: res.provider,
       };
     } catch (nativeErr) {
-      // If Rust's direct native download failed, try Liner's JS/PoToken engine via WebPoMinter
+      // If Rust's direct native download failed, try Cobalt JS client
+      if (cobaltApiUrl) {
+        try {
+          const cobaltRes = await downloadTrackWithCobalt(cleanId, {
+            instanceUrl: cobaltApiUrl,
+            apiKey: cobaltApiKey,
+            audioQuality,
+          });
+          if (cobaltRes.ok && cobaltRes.bytes && isValidAudioPayload(cobaltRes.bytes)) {
+            const mimeType = sniffAudioMime(cobaltRes.bytes, cobaltRes.mimeType || 'audio/mp4');
+            const encryptedBytes = await storeEncryptedAudio(cleanId, cobaltRes.bytes, mimeType);
+            return {
+              ok: true,
+              encryptedBytes,
+              mimeType,
+              provider: 'cobalt',
+            };
+          }
+        } catch {
+          // continue to Liner fallback
+        }
+      }
+
+      // Try Liner's JS/PoToken engine via WebPoMinter
       try {
         const linerRes = await downloadTrackWithLiner(
           cleanId,
@@ -365,7 +393,28 @@ export async function downloadAndCacheTrackAudio(
   }
 
   // Web runtime:
-  // 1. Try Liner downloader directly first
+  // 1. Try Cobalt downloader first
+  try {
+    const cobaltRes = await downloadTrackWithCobalt(cleanId, {
+      instanceUrl: cobaltApiUrl,
+      apiKey: cobaltApiKey,
+      audioQuality,
+    });
+    if (cobaltRes.ok && cobaltRes.bytes && isValidAudioPayload(cobaltRes.bytes)) {
+      const mimeType = sniffAudioMime(cobaltRes.bytes, cobaltRes.mimeType || 'audio/mp4');
+      const encryptedBytes = await storeEncryptedAudio(cleanId, cobaltRes.bytes, mimeType);
+      return {
+        ok: true,
+        encryptedBytes,
+        mimeType,
+        provider: 'cobalt',
+      };
+    }
+  } catch {
+    // continue to Liner
+  }
+
+  // 2. Try Liner downloader directly
   try {
     const linerRes = await downloadTrackWithLiner(
       cleanId,
@@ -385,7 +434,7 @@ export async function downloadAndCacheTrackAudio(
     // Fall back to server stream endpoint
   }
 
-  // 2. Fall back to stream audio blob via server
+  // 3. Fall back to stream audio blob via server
   const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
