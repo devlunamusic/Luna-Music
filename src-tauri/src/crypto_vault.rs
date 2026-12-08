@@ -510,10 +510,10 @@ fn is_complete_audio_container(bytes: &[u8]) -> bool {
             } else if box_type == b"mdat" {
                 seen_mdat = true;
             }
+            pos += box_len;
             if size32 == 0 {
                 break;
             }
-            pos += box_len;
         }
 
         if pos != bytes.len() {
@@ -1597,6 +1597,20 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
     Ok(local_bin)
 }
 
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub async fn prewarm_ytdlp_if_missing() {
+    if let Ok(client) = build_http_client(45) {
+        let _ = ensure_ytdlp_binary(&client).await;
+    }
+}
+
 async fn try_ytdlp_download(
     setup_client: &reqwest::Client,
     track_id: &str,
@@ -1613,6 +1627,7 @@ async fn try_ytdlp_download(
 
     let tmp_dir = cache_sub_dir("tmp")?.join(format!("{track_id}_{}", now_millis()));
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    let _staging_guard = StagingDirGuard(tmp_dir.clone());
     let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().to_string();
 
@@ -1659,13 +1674,14 @@ async fn try_ytdlp_download(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let mut cmd = tokio::process::Command::from(std_cmd);
+            cmd.kill_on_drop(true);
             tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
         }
     };
 
     let mut validated_bytes: Option<Vec<u8>> = None;
 
-    // Attempt 1: Fast concurrent fragments (-N 4) with android_vr/ios clients (avoids slow JS challenges)
+    // Attempt 1: yt-dlp auto-selected clients with -N 4 & 1 MiB HTTP chunking
     let att1 = run_ytdlp_attempt(
         vec![
             "--no-playlist".into(),
@@ -1673,21 +1689,21 @@ async fn try_ytdlp_download(
             "--quiet".into(),
             "-N".into(),
             "4".into(),
+            "--http-chunk-size".into(),
+            "1M".into(),
             "--socket-timeout".into(),
-            "12".into(),
+            "10".into(),
             "--retries".into(),
             "2".into(),
             "--fragment-retries".into(),
             "2".into(),
             "-f".into(),
             format_selector.into(),
-            "--extractor-args".into(),
-            "youtube:player_client=android_vr,ios,android,web".into(),
             "-o".into(),
             out_str.clone(),
             watch_url.clone(),
         ],
-        55,
+        45,
     )
     .await;
 
@@ -1704,7 +1720,7 @@ async fn try_ytdlp_download(
     }
     let mut last_output = Some(att1);
 
-    // Attempt 2: Default yt-dlp extractor settings with -N 4
+    // Attempt 2: Explicit tv,ios,web player clients fallback
     if validated_bytes.is_none() {
         clear_staging(&tmp_dir);
         let att2 = run_ytdlp_attempt(
@@ -1714,19 +1730,23 @@ async fn try_ytdlp_download(
                 "--quiet".into(),
                 "-N".into(),
                 "4".into(),
+                "--http-chunk-size".into(),
+                "1M".into(),
                 "--socket-timeout".into(),
-                "12".into(),
+                "10".into(),
                 "--retries".into(),
                 "2".into(),
                 "--fragment-retries".into(),
                 "2".into(),
+                "--extractor-args".into(),
+                "youtube:player_client=tv,ios,web".into(),
                 "-f".into(),
                 format_selector.into(),
                 "-o".into(),
                 out_str.clone(),
                 watch_url.clone(),
             ],
-            55,
+            40,
         )
         .await;
 
@@ -1756,8 +1776,10 @@ async fn try_ytdlp_download(
                     "--quiet".into(),
                     "-N".into(),
                     "4".into(),
+                    "--http-chunk-size".into(),
+                    "1M".into(),
                     "--socket-timeout".into(),
-                    "12".into(),
+                    "10".into(),
                     "--retries".into(),
                     "2".into(),
                     "--fragment-retries".into(),
@@ -1770,7 +1792,7 @@ async fn try_ytdlp_download(
                     out_str.clone(),
                     watch_url.clone(),
                 ],
-                45,
+                40,
             )
             .await;
 
@@ -1788,8 +1810,6 @@ async fn try_ytdlp_download(
             }
         }
     }
-
-    let _ = fs::remove_dir_all(&tmp_dir);
 
     let Some(bytes) = validated_bytes else {
         let err_msg = match last_output {
@@ -1906,6 +1926,7 @@ pub async fn vault_download_liked_audio(
     );
 
     // 2a. Try best candidate per Innertube profile using 4x parallel range chunks
+    let innertube_empty = innertube_results.is_empty();
     for (prof_name, ua, candidates) in innertube_results {
         if let Some((url, mime)) = candidates.into_iter().next() {
             if let Ok((bytes, resolved_mime)) =
@@ -1921,75 +1942,98 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2b. Try best candidate per Piped/NewPipe node using 4x parallel range chunks
-    for (node, candidates) in piped_results {
-        if let Some((url, mime)) = candidates.into_iter().next() {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(&dl_client, &url, false, Some(&mime), None).await
-            {
-                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
-                return Ok(DownloadAudioResult {
-                    encrypted_bytes,
-                    mime_type: resolved_mime,
-                    provider: node.to_string(),
-                });
+    let piped_and_invidious_fut = async {
+        for (node, candidates) in piped_results {
+            if let Some((url, mime)) = candidates.into_iter().next() {
+                if let Ok((bytes, resolved_mime)) =
+                    download_audio_url(&dl_client, &url, false, Some(&mime), None).await
+                {
+                    return Some((bytes, resolved_mime, node.to_string()));
+                }
             }
         }
-    }
 
-    // 2c. Secondary Innertube ANDROID + Invidious concurrently before invoking yt-dlp
-    let p_android = InnertubeClientProfile {
-        name: "ANDROID",
-        version: "20.10.38",
-        id: "3",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        device_make: Some("Google"),
-        device_model: Some("Pixel 8"),
-        os_name: Some("Android"),
-        os_version: Some("14"),
-        android_sdk: Some(34),
-    };
-    if let Some((prof_name, ua, candidates)) =
-        fetch_innertube_player_candidates(&api_client, id, &quality_val, visitor_data.as_deref(), p_android).await
-    {
-        if let Some((url, mime)) = candidates.into_iter().next() {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(&dl_client, &url, false, Some(&mime), Some(ua)).await
+        if innertube_empty {
+            let p_android = InnertubeClientProfile {
+                name: "ANDROID",
+                version: "20.10.38",
+                id: "3",
+                user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+                device_make: Some("Google"),
+                device_model: Some("Pixel 8"),
+                os_name: Some("Android"),
+                os_version: Some("14"),
+                android_sdk: Some(34),
+            };
+            if let Some((prof_name, ua, candidates)) = fetch_innertube_player_candidates(
+                &api_client,
+                id,
+                &quality_val,
+                visitor_data.as_deref(),
+                p_android,
+            )
+            .await
             {
-                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
-                return Ok(DownloadAudioResult {
-                    encrypted_bytes,
-                    mime_type: resolved_mime,
-                    provider: format!("innertube_{prof_name}"),
-                });
+                if let Some((url, mime)) = candidates.into_iter().next() {
+                    if let Ok((bytes, resolved_mime)) =
+                        download_audio_url(&dl_client, &url, false, Some(&mime), Some(ua)).await
+                    {
+                        return Some((bytes, resolved_mime, format!("innertube_{prof_name}")));
+                    }
+                }
             }
         }
-    }
 
-    if let Some((bytes, mime, provider)) =
         try_invidious_fallback_download(&api_client, &dl_client, id).await
-    {
-        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-        return Ok(DownloadAudioResult {
-            encrypted_bytes,
-            mime_type: mime,
-            provider,
-        });
-    }
+    };
 
-    // 3. Fast yt-dlp desktop extractor fallback (-N 4 concurrent fragments + strict complete-file checks)
-    match try_ytdlp_download(&dl_client, id, &quality_val).await {
-        Ok((bytes, mime, provider)) => {
-            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-            Ok(DownloadAudioResult {
-                encrypted_bytes,
-                mime_type: mime,
-                provider,
-            })
+    // 3. Race Piped/Invidious fallback against fast yt-dlp concurrently — first valid complete file wins
+    let ytdlp_fut = try_ytdlp_download(&dl_client, id, &quality_val);
+    tokio::pin!(piped_and_invidious_fut);
+    tokio::pin!(ytdlp_fut);
+
+    let mut piped_done = false;
+    let mut ytdlp_err: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            res = &mut piped_and_invidious_fut, if !piped_done => {
+                piped_done = true;
+                if let Some((bytes, mime, provider)) = res {
+                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+                    return Ok(DownloadAudioResult {
+                        encrypted_bytes,
+                        mime_type: mime,
+                        provider,
+                    });
+                }
+                if let Some(err) = ytdlp_err.take() {
+                    return Err(format!(
+                        "Could not download audio stream (YouTube/Piped blocked, {err})"
+                    ));
+                }
+            }
+            res = &mut ytdlp_fut, if ytdlp_err.is_none() => {
+                match res {
+                    Ok((bytes, mime, provider)) => {
+                        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+                        return Ok(DownloadAudioResult {
+                            encrypted_bytes,
+                            mime_type: mime,
+                            provider,
+                        });
+                    }
+                    Err(err) => {
+                        if piped_done {
+                            return Err(format!(
+                                "Could not download audio stream (YouTube/Piped blocked, {err})"
+                            ));
+                        }
+                        ytdlp_err = Some(err);
+                    }
+                }
+            }
         }
-        Err(ytdlp_err) => Err(format!(
-            "Could not download audio stream (YouTube/Piped blocked, {ytdlp_err})"
-        )),
     }
 }
 

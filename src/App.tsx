@@ -806,46 +806,66 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [effectiveOffline, handleCheckForUpdates]);
 
+  const vaultRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const vaultRefreshPendingRef = useRef(false);
+
   const refreshVaultStats = useCallback(async () => {
-    try {
-      const [stats, cachedMap] = await Promise.all([
-        getVaultStats(),
-        listCachedAudioTracks(),
-      ]);
-      setVaultStats(stats);
+    if (vaultRefreshInFlightRef.current) {
+      vaultRefreshPendingRef.current = true;
+      return vaultRefreshInFlightRef.current;
+    }
 
-      const tracksMap = new Map<string, Track>();
-      for (const entry of downloadedEntriesRef.current) {
-        if (entry?.track?.id) {
-          tracksMap.set(entry.track.id, entry.track);
-        }
-      }
-      for (const [trackId, info] of cachedMap.entries()) {
-        if (!tracksMap.has(trackId)) {
-          tracksMap.set(
-            trackId,
-            info.track
-              ? { ...info.track, id: info.track.id || trackId }
-              : {
-                  id: trackId,
-                  title: trackId,
-                  artist: 'Downloaded Offline Track',
-                  durationSeconds: 0,
-                  durationLabel: '--:--',
-                  thumbnail: upgradeThumbnailUrl('', trackId),
-                  source: 'ytmusic',
-                }
+    const run = (async () => {
+      do {
+        vaultRefreshPendingRef.current = false;
+        try {
+          const [stats, cachedMap] = await Promise.all([
+            getVaultStats(),
+            listCachedAudioTracks(),
+          ]);
+          setVaultStats(stats);
+
+          const tracksMap = new Map<string, Track>();
+          for (const entry of downloadedEntriesRef.current) {
+            if (entry?.track?.id) {
+              tracksMap.set(entry.track.id, entry.track);
+            }
+          }
+          for (const [trackId, info] of cachedMap.entries()) {
+            if (!tracksMap.has(trackId)) {
+              tracksMap.set(
+                trackId,
+                info.track
+                  ? { ...info.track, id: info.track.id || trackId }
+                  : {
+                      id: trackId,
+                      title: trackId,
+                      artist: 'Downloaded Offline Track',
+                      durationSeconds: 0,
+                      durationLabel: '--:--',
+                      thumbnail: upgradeThumbnailUrl('', trackId),
+                      source: 'ytmusic',
+                    }
+              );
+            }
+          }
+
+          const assetMap = await getCachedAssetsForTracks(Array.from(tracksMap.values()));
+          if (!downloadsLoadedRef.current) return;
+          setDownloadedEntries((prev) =>
+            reconcileDownloadEntries(prev, cachedMap, assetMap, true)
           );
+        } catch {
+          // ignore
         }
-      }
+      } while (vaultRefreshPendingRef.current);
+    })();
 
-      const assetMap = await getCachedAssetsForTracks(Array.from(tracksMap.values()));
-      if (!downloadsLoadedRef.current) return;
-      setDownloadedEntries((prev) =>
-        reconcileDownloadEntries(prev, cachedMap, assetMap, true)
-      );
-    } catch {
-      // ignore
+    vaultRefreshInFlightRef.current = run;
+    try {
+      await run;
+    } finally {
+      vaultRefreshInFlightRef.current = null;
     }
   }, []);
 
