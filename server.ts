@@ -689,6 +689,13 @@ function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string 
   }
 }
 
+interface ResolvedStreamCandidate {
+  url: string;
+  mimeType: string;
+  bitrate: number;
+  userAgent?: string;
+}
+
 interface ResolvedStreamInfo {
   videoId: string;
   title: string;
@@ -700,6 +707,7 @@ interface ResolvedStreamInfo {
   bitrate: number;
   playbackMode: 'direct' | 'embed';
   provider: string;
+  candidates?: ResolvedStreamCandidate[];
 }
 
 async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
@@ -734,9 +742,14 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
       };
       const streams = (json.audioStreams || [])
         .filter((s) => typeof s.url === 'string' && isAllowedUpstreamAudioUrl(s.url, configuredBase))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        .sort((a, b) => {
+          const aMp4 = a.mimeType?.includes('mp4') ? 1 : 0;
+          const bMp4 = b.mimeType?.includes('mp4') ? 1 : 0;
+          if (aMp4 !== bMp4) return bMp4 - aMp4;
+          return (b.bitrate || 0) - (a.bitrate || 0);
+        });
 
-      const best = streams.find((s) => s.mimeType?.includes('mp4')) || streams[0];
+      const best = streams[0];
       if (best?.url) {
         return {
           videoId,
@@ -749,6 +762,11 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
           bitrate: best.bitrate || 128000,
           playbackMode: 'direct',
           provider: node.name,
+          candidates: streams.slice(0, 4).map((s) => ({
+            url: s.url!,
+            mimeType: s.mimeType || 'audio/mp4',
+            bitrate: s.bitrate || 128000,
+          })),
         };
       }
     } catch {
@@ -820,8 +838,6 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           'User-Agent': ic.ua,
-          Origin: 'https://www.youtube.com',
-          Referer: 'https://www.youtube.com/',
           'X-YouTube-Client-Name': ic.id,
           'X-YouTube-Client-Version': ic.version,
         };
@@ -848,9 +864,14 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
         };
         const audio = (pj.streamingData?.adaptiveFormats || [])
           .filter((f) => f.mimeType?.startsWith('audio/') && typeof f.url === 'string' && isAllowedUpstreamAudioUrl(f.url, configuredBase))
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+          .sort((a, b) => {
+            const aMp4 = a.mimeType?.includes('mp4') ? 1 : 0;
+            const bMp4 = b.mimeType?.includes('mp4') ? 1 : 0;
+            if (aMp4 !== bMp4) return bMp4 - aMp4;
+            return (b.bitrate || 0) - (a.bitrate || 0);
+          });
 
-        const best = audio.find((f) => f.mimeType?.includes('mp4')) || audio[0];
+        const best = audio[0];
         if (!best?.url) throw new Error('No direct audio URL');
         return {
           videoId,
@@ -863,6 +884,12 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
           bitrate: best.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: ic.name,
+          candidates: audio.slice(0, 4).map((f) => ({
+            url: f.url!,
+            mimeType: f.mimeType || 'audio/mp4',
+            bitrate: f.bitrate || 128000,
+            userAgent: ic.ua,
+          })),
         };
       })
     );
@@ -3078,39 +3105,175 @@ async function createApp() {
       });
     }
 
-    try {
-      const upstreamHeaders: Record<string, string> = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-      };
-      if (typeof req.headers.range === 'string') {
-        upstreamHeaders['Range'] = req.headers.range;
-      }
+    const candidatesToTry =
+      info.candidates && info.candidates.length > 0
+        ? info.candidates
+        : [{ url: info.audioUrl, mimeType: info.mimeType, bitrate: info.bitrate }];
 
-      const upstream = await fetch(info.audioUrl, {
-        headers: upstreamHeaders,
-        signal: AbortSignal.timeout(20000),
+    try {
+      let clientClosed = false;
+      req.on('close', () => {
+        clientClosed = true;
       });
 
-      if (!upstream.ok && upstream.status !== 206) {
-        return res.status(502).json({ error: `Upstream audio returned HTTP ${upstream.status}` });
-      }
+      const parseTotalFromContentRange = (headerVal: string | null): { start: number; end: number; total: number } | null => {
+        if (!headerVal) return null;
+        const m = headerVal.trim().match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
+        if (!m) return null;
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        const total = Number(m[3]);
+        if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(total) || total <= 0 || end < start) {
+          return null;
+        }
+        return { start, end, total };
+      };
 
-      res.status(upstream.status);
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
-      const passHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
-      for (const h of passHeaders) {
-        const val = upstream.headers.get(h);
-        if (val) res.setHeader(h, val);
-      }
-      if (!upstream.headers.get('accept-ranges')) {
-        res.setHeader('Accept-Ranges', 'bytes');
-      }
+      // If client sent explicit Range (e.g. <audio> scrubbing or Tauri parallel downloader), proxy that Range directly
+      if (typeof req.headers.range === 'string') {
+        let upstream: globalThis.Response | null = null;
+        let lastStatus = 502;
 
-      if (!upstream.body) {
+        for (const candidate of candidatesToTry) {
+          const upstreamHeaders: Record<string, string> = {
+            'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            Range: req.headers.range,
+          };
+          const resp = await fetch(candidate.url, {
+            headers: upstreamHeaders,
+            signal: AbortSignal.timeout(45000),
+          });
+          if (resp.ok || resp.status === 206) {
+            upstream = resp;
+            break;
+          }
+          lastStatus = resp.status;
+          await resp.body?.cancel().catch(() => {});
+        }
+
+        if (!upstream) {
+          return res.status(502).json({ error: `Upstream audio returned HTTP ${lastStatus}` });
+        }
+
+        res.status(upstream.status);
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+        const passHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+        for (const h of passHeaders) {
+          const val = upstream.headers.get(h);
+          if (val) res.setHeader(h, val);
+        }
+        if (!upstream.headers.get('accept-ranges')) {
+          res.setHeader('Accept-Ranges', 'bytes');
+        }
+
+        if (!upstream.body) {
+          return res.end();
+        }
+        const reader = upstream.body.getReader();
+        req.on('close', () => {
+          reader.cancel().catch(() => {});
+        });
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          res.write(Buffer.from(value));
+        }
         return res.end();
       }
-      const reader = upstream.body.getReader();
+
+      // Full-track download without Range header: probe first 512 KB and stream remaining 1 MB chunks to avoid YouTube un-ranged throttling
+      const PROBE_END = 524_287;
+      let matchedCandidate: ResolvedStreamCandidate | null = null;
+      let probeResp: globalThis.Response | null = null;
+      let lastStatus = 502;
+
+      for (const candidate of candidatesToTry) {
+        const resp = await fetch(candidate.url, {
+          headers: {
+            'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            Range: `bytes=0-${PROBE_END}`,
+          },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (resp.ok || resp.status === 206) {
+          matchedCandidate = candidate;
+          probeResp = resp;
+          break;
+        }
+        lastStatus = resp.status;
+        await resp.body?.cancel().catch(() => {});
+      }
+
+      if (!probeResp || !matchedCandidate) {
+        return res.status(502).json({ error: `Upstream audio returned HTTP ${lastStatus}` });
+      }
+
+      const contentType = probeResp.headers.get('content-type') || matchedCandidate.mimeType || 'audio/mp4';
+      const rangeMeta =
+        probeResp.status === 206
+          ? parseTotalFromContentRange(probeResp.headers.get('content-range'))
+          : null;
+
+      if (rangeMeta && rangeMeta.start === 0) {
+        const firstBuf = Buffer.from(await probeResp.arrayBuffer());
+        res.status(200);
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Content-Length', String(rangeMeta.total));
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.write(firstBuf);
+
+        let offset = firstBuf.byteLength;
+        const CHUNK_BYTES = 1_048_576;
+        while (offset < rangeMeta.total && !clientClosed) {
+          const chunkEnd = Math.min(offset + CHUNK_BYTES - 1, rangeMeta.total - 1);
+          let chunkBuf: Buffer | null = null;
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              const chunkResp = await fetch(matchedCandidate.url, {
+                headers: {
+                  'User-Agent': matchedCandidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+                  Range: `bytes=${offset}-${chunkEnd}`,
+                },
+                signal: AbortSignal.timeout(20000),
+              });
+              if (!chunkResp.ok && chunkResp.status !== 206) {
+                await chunkResp.body?.cancel().catch(() => {});
+                continue;
+              }
+              chunkBuf = Buffer.from(await chunkResp.arrayBuffer());
+              if (chunkBuf.byteLength > 0) break;
+            } catch {
+              // retry chunk
+            }
+          }
+          if (!chunkBuf || chunkBuf.byteLength === 0) {
+            return res.end();
+          }
+          res.write(chunkBuf);
+          offset += chunkBuf.byteLength;
+        }
+        return res.end();
+      }
+
+      // Upstream returned full 200 OK instead of 206 Partial Content
+      res.status(probeResp.status);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      const passHeaders = ['content-type', 'content-length', 'accept-ranges'];
+      for (const h of passHeaders) {
+        const val = probeResp.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+      if (!probeResp.headers.get('accept-ranges')) {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
+      if (!probeResp.body) {
+        return res.end();
+      }
+      const reader = probeResp.body.getReader();
       req.on('close', () => {
         reader.cancel().catch(() => {});
       });
