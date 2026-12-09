@@ -710,7 +710,27 @@ interface ResolvedStreamInfo {
   candidates?: ResolvedStreamCandidate[];
 }
 
+const RESOLVED_STREAM_CACHE = new Map<string, { info: ResolvedStreamInfo; expiresAt: number }>();
+
 async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
+  const cacheKey = `${videoId}:${preset}`;
+  const cached = RESOLVED_STREAM_CACHE.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() && cached.info.audioUrl) {
+    return cached.info;
+  }
+
+  const info = await resolveNewpipeStreamUncached(videoId, preset);
+  if (info.audioUrl) {
+    if (RESOLVED_STREAM_CACHE.size >= 100) {
+      const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
+      if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
+    }
+    RESOLVED_STREAM_CACHE.set(cacheKey, { info, expiresAt: Date.now() + 10 * 60 * 1000 });
+  }
+  return info;
+}
+
+async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
   const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
 
