@@ -1808,9 +1808,7 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
-          settings.proxyServerUrl,
-          settings.cobaltApiUrl,
-          settings.cobaltApiKey
+          settings.proxyServerUrl
         );
         if (res.ok && res.encryptedBytes) {
           const mimeType = res.mimeType || 'audio/mp4';
@@ -3061,9 +3059,51 @@ export default function App() {
                     onPlayTrack={handlePlayTrack}
                     onTogglePlay={player.togglePlay}
                     onRemoveDownload={handleRemoveDownloadTrack}
-                    onRemoveAudio={(t) => void removeTrackAudioOnly(t.id).then(() => { refreshVaultStats(); setDownloadedEntries([...downloadedEntriesRef.current]); })}
-                    onRemoveArtwork={(t) => void removeTrackArtworkOnly(t).then(() => { refreshVaultStats(); setDownloadedEntries([...downloadedEntriesRef.current]); })}
-                    onRemoveLyrics={(t) => void removeTrackLyricsOnly(t.id).then(() => { refreshVaultStats(); setDownloadedEntries([...downloadedEntriesRef.current]); })}
+                    onRemoveAudio={(t) => {
+                      upsertDownloadEntry(t, (e) => ({
+                        ...e,
+                        hasAudio: false,
+                        cachingAudio: false,
+                        encryptedBytes: 0,
+                        cacheStatus: 'metadata_encrypted',
+                      }));
+                      void removeTrackAudioOnly(t.id)
+                        .catch(() => {})
+                        .finally(() => {
+                          void refreshVaultStats();
+                        });
+                    }}
+                    onRemoveArtwork={(t) => {
+                      upsertDownloadEntry(t, (e) => ({
+                        ...e,
+                        hasArtwork: false,
+                        cachingArtwork: false,
+                      }));
+                      const skipArtKeys = new Set<string>();
+                      for (const entry of downloadedEntriesRef.current) {
+                        if (entry.track.id === t.id) continue;
+                        for (const k of getTrackArtworkCandidates(entry.track).keys) {
+                          skipArtKeys.add(k);
+                        }
+                      }
+                      void removeTrackArtworkOnly(t, skipArtKeys)
+                        .catch(() => {})
+                        .finally(() => {
+                          void refreshVaultStats();
+                        });
+                    }}
+                    onRemoveLyrics={(t) => {
+                      upsertDownloadEntry(t, (e) => ({
+                        ...e,
+                        hasLyrics: false,
+                        cachingLyrics: false,
+                      }));
+                      void removeTrackLyricsOnly(t.id)
+                        .catch(() => {})
+                        .finally(() => {
+                          void refreshVaultStats();
+                        });
+                    }}
                     onSyncUncached={handleSyncUncached}
                     isDownloadingOffline={isOfflineDownloadActive}
                     downloadsPaused={downloadsPaused}

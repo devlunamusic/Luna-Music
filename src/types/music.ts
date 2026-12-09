@@ -146,8 +146,6 @@ export interface AppSettings {
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;
   proxyServerUrl?: string;
-  cobaltApiUrl?: string;
-  cobaltApiKey?: string;
   downloadLimitGb?: 2 | 5 | 20 | null;
   signOutDownloadBehavior?: 'ask' | 'remove' | 'keep';
   maxCacheLimitGb?: 1 | 3 | 10 | null;

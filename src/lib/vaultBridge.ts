@@ -8,8 +8,6 @@ import type {
   VaultStats,
 } from '../types/music';
 import { getStreamAudioBlob } from './apiClient';
-import { downloadTrackWithCobalt } from './cobaltDownloader';
-import { downloadTrackWithLiner } from './linerDownloader';
 import {
   stripTopicSuffix,
   unwrapImageProxyUrl,
@@ -285,6 +283,17 @@ export function isValidAudioPayload(bytes: Uint8Array): boolean {
   return true;
 }
 
+export function isValidM4aAudioPayload(bytes: Uint8Array): boolean {
+  if (!isValidAudioPayload(bytes)) return false;
+  return (
+    bytes.byteLength >= 12 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  );
+}
+
 export async function storeEncryptedAudio(
   trackId: string,
   audioBytes: Uint8Array,
@@ -315,9 +324,7 @@ export async function downloadAndCacheTrackAudio(
   trackId: string,
   preset: AppSettings['instancePreset'],
   audioQuality: AppSettings['audioQuality'],
-  customProxyUrl?: string,
-  cobaltApiUrl?: string,
-  cobaltApiKey?: string
+  customProxyUrl?: string
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
 
@@ -333,8 +340,6 @@ export async function downloadAndCacheTrackAudio(
         audioQuality,
         customProxyUrl: customProxyUrl || null,
         skipMirrors: false,
-        cobaltUrl: cobaltApiUrl || null,
-        cobaltApiKey: cobaltApiKey || null,
       });
       return {
         ok: true,
@@ -343,48 +348,6 @@ export async function downloadAndCacheTrackAudio(
         provider: res.provider,
       };
     } catch (nativeErr) {
-      // If Rust's direct native download failed, try Cobalt JS client
-      if (cobaltApiUrl) {
-        try {
-          const cobaltRes = await downloadTrackWithCobalt(cleanId, {
-            instanceUrl: cobaltApiUrl,
-            apiKey: cobaltApiKey,
-            audioQuality,
-          });
-          if (cobaltRes.ok && cobaltRes.bytes && isValidAudioPayload(cobaltRes.bytes)) {
-            const mimeType = sniffAudioMime(cobaltRes.bytes, cobaltRes.mimeType || 'audio/mp4');
-            const encryptedBytes = await storeEncryptedAudio(cleanId, cobaltRes.bytes, mimeType);
-            return {
-              ok: true,
-              encryptedBytes,
-              mimeType,
-              provider: 'cobalt',
-            };
-          }
-        } catch {
-          // continue to Liner fallback
-        }
-      }
-
-      // Try Liner's JS/PoToken engine via WebPoMinter
-      try {
-        const linerRes = await downloadTrackWithLiner(
-          cleanId,
-          audioQuality === 'saver' ? 'saver' : audioQuality === 'balanced' ? 'balanced' : 'best'
-        );
-        if (linerRes.ok && linerRes.bytes && isValidAudioPayload(linerRes.bytes)) {
-          const mimeType = sniffAudioMime(linerRes.bytes, linerRes.mimeType || 'audio/mp4');
-          const encryptedBytes = await storeEncryptedAudio(cleanId, linerRes.bytes, mimeType);
-          return {
-            ok: true,
-            encryptedBytes,
-            mimeType,
-            provider: linerRes.provider || 'liner_js',
-          };
-        }
-      } catch {
-        // fall through to native error
-      }
       return {
         ok: false,
         error: nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
@@ -392,66 +355,23 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web runtime:
-  // 1. Try Cobalt downloader first
-  try {
-    const cobaltRes = await downloadTrackWithCobalt(cleanId, {
-      instanceUrl: cobaltApiUrl,
-      apiKey: cobaltApiKey,
-      audioQuality,
-    });
-    if (cobaltRes.ok && cobaltRes.bytes && isValidAudioPayload(cobaltRes.bytes)) {
-      const mimeType = sniffAudioMime(cobaltRes.bytes, cobaltRes.mimeType || 'audio/mp4');
-      const encryptedBytes = await storeEncryptedAudio(cleanId, cobaltRes.bytes, mimeType);
-      return {
-        ok: true,
-        encryptedBytes,
-        mimeType,
-        provider: 'cobalt',
-      };
-    }
-  } catch {
-    // continue to Liner
-  }
-
-  // 2. Try Liner downloader directly
-  try {
-    const linerRes = await downloadTrackWithLiner(
-      cleanId,
-      audioQuality === 'saver' ? 'saver' : audioQuality === 'balanced' ? 'balanced' : 'best'
-    );
-    if (linerRes.ok && linerRes.bytes && isValidAudioPayload(linerRes.bytes)) {
-      const mimeType = sniffAudioMime(linerRes.bytes, linerRes.mimeType || 'audio/mp4');
-      const encryptedBytes = await storeEncryptedAudio(cleanId, linerRes.bytes, mimeType);
-      return {
-        ok: true,
-        encryptedBytes,
-        mimeType,
-        provider: linerRes.provider || 'liner_web',
-      };
-    }
-  } catch {
-    // Fall back to server stream endpoint
-  }
-
-  // 3. Fall back to stream audio blob via server
+  // Web preview fallback via NewPipe / Innertube M4A stream proxy
   const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
       ok: false,
-      error: blobRes.error || 'Audio stream unavailable for offline download',
+      error: blobRes.error || 'M4A audio stream unavailable for offline download',
     };
   }
   const bytes = new Uint8Array(blobRes.buffer);
-  if (!isValidAudioPayload(bytes)) {
+  if (!isValidM4aAudioPayload(bytes)) {
     return {
       ok: false,
-      error: 'Audio stream response was corrupted or invalid',
+      error: 'Audio stream response was not a valid M4A container',
     };
   }
-  const mimeType = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
-  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, mimeType);
-  return { ok: true, encryptedBytes, mimeType, provider: 'web_stream' };
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, 'audio/mp4');
+  return { ok: true, encryptedBytes, mimeType: 'audio/mp4', provider: 'newpipe_m4a' };
 }
 
 export async function readEncryptedAudio(

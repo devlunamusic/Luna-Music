@@ -741,13 +741,12 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
         }>;
       };
       const streams = (json.audioStreams || [])
-        .filter((s) => typeof s.url === 'string' && isAllowedUpstreamAudioUrl(s.url, configuredBase))
-        .sort((a, b) => {
-          const aMp4 = a.mimeType?.includes('mp4') ? 1 : 0;
-          const bMp4 = b.mimeType?.includes('mp4') ? 1 : 0;
-          if (aMp4 !== bMp4) return bMp4 - aMp4;
-          return (b.bitrate || 0) - (a.bitrate || 0);
-        });
+        .filter((s) => {
+          if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
+          const mime = (s.mimeType || '').toLowerCase();
+          return (mime.includes('mp4') || mime.includes('m4a')) && isAllowedUpstreamAudioUrl(s.url, configuredBase);
+        })
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
 
       const best = streams[0];
       if (best?.url) {
@@ -795,20 +794,6 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
 
   const innertubeClients = [
     {
-      name: 'innertube_visionos',
-      id: '101',
-      version: '1.02',
-      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-      client: {
-        clientName: 'VISIONOS',
-        clientVersion: '1.02',
-        deviceMake: 'Apple',
-        deviceModel: 'RealityDevice17,1',
-        osName: 'visionOS',
-        osVersion: '26.5.23O471',
-      },
-    },
-    {
       name: 'innertube_android_vr',
       id: '28',
       version: '1.65.10',
@@ -824,13 +809,42 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
       },
     },
     {
+      name: 'innertube_android_vr_143',
+      id: '28',
+      version: '1.43.32',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.43.32',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12',
+        androidSdkVersion: 32,
+      },
+    },
+    {
+      name: 'innertube_visionos',
+      id: '101',
+      version: '1.02',
+      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      client: {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471',
+      },
+    },
+    {
       name: 'innertube_ios',
       id: '5',
-      version: '20.10.4',
-      ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+      version: '20.11.6',
+      ua: 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
       client: {
         clientName: 'IOS',
-        clientVersion: '20.10.4',
+        clientVersion: '20.11.6',
         deviceMake: 'Apple',
         deviceModel: 'iPhone16,2',
         osName: 'iPhone',
@@ -840,11 +854,11 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
     {
       name: 'innertube_android',
       id: '3',
-      version: '20.10.38',
-      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+      version: '21.03.36',
+      ua: 'com.google.android.youtube/21.03.36 (Linux; U; Android 14) gzip',
       client: {
         clientName: 'ANDROID',
-        clientVersion: '20.10.38',
+        clientVersion: '21.03.36',
         deviceMake: 'Google',
         deviceModel: 'Pixel 8',
         osName: 'Android',
@@ -881,17 +895,17 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
           playabilityStatus?: { status?: string };
           videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
           streamingData?: {
-            adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+            adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
           };
         };
         const audio = (pj.streamingData?.adaptiveFormats || [])
-          .filter((f) => f.mimeType?.startsWith('audio/') && typeof f.url === 'string' && isAllowedUpstreamAudioUrl(f.url, configuredBase))
-          .sort((a, b) => {
-            const aMp4 = a.mimeType?.includes('mp4') ? 1 : 0;
-            const bMp4 = b.mimeType?.includes('mp4') ? 1 : 0;
-            if (aMp4 !== bMp4) return bMp4 - aMp4;
-            return (b.bitrate || 0) - (a.bitrate || 0);
-          });
+          .filter((f) => {
+            if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
+            const mime = (f.mimeType || '').toLowerCase();
+            const isM4a = mime.startsWith('audio/mp4') || mime.startsWith('audio/m4a') || mime.includes('mp4a') || f.itag === 141 || f.itag === 140 || f.itag === 139;
+            return mime.startsWith('audio/') && isM4a && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+          })
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
 
         const best = audio[0];
         if (!best?.url) throw new Error('No direct audio URL');
@@ -3089,118 +3103,6 @@ async function createApp() {
         error: err instanceof Error ? err.message : 'Unable to fetch artist details',
       });
     }
-  });
-
-  // 1. Cobalt API ping / health check proxy
-  app.post('/api/cobalt/ping', async (req, res) => {
-    const rawUrl = typeof req.body?.instanceUrl === 'string' ? req.body.instanceUrl.trim() : '';
-    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-    if (!rawUrl) {
-      return res.status(400).json({ error: 'Instance URL is required' });
-    }
-    try {
-      const parsed = new URL(rawUrl);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return res.status(400).json({ error: 'Invalid URL protocol' });
-      }
-      const headers: Record<string, string> = { Accept: 'application/json' };
-      if (apiKey) {
-        headers['Authorization'] = apiKey.startsWith('Bearer ') || apiKey.startsWith('Api-Key ') ? apiKey : `Api-Key ${apiKey}`;
-      }
-      const targetUrl = parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname) + '/';
-      const checkResp = await fetch(targetUrl, {
-        headers,
-        signal: AbortSignal.timeout(6000),
-      });
-      if (checkResp.ok) {
-        const text = await checkResp.text().catch(() => '');
-        try {
-          const json = JSON.parse(text) as { version?: string; cobalt?: { version?: string } };
-          const version = json.version || json.cobalt?.version || 'online';
-          return res.json({ ok: true, version });
-        } catch {
-          return res.json({ ok: true, version: 'online' });
-        }
-      }
-      return res.status(checkResp.status).json({ error: `Server returned HTTP ${checkResp.status}` });
-    } catch (err) {
-      return res.status(502).json({ error: err instanceof Error ? err.message : 'Connection failed' });
-    }
-  });
-
-  // 2. Cobalt API stream resolution endpoint
-  app.post('/api/cobalt/resolve', async (req, res) => {
-    const videoId = typeof req.body?.videoId === 'string' ? req.body.videoId.trim() : '';
-    const instanceUrl = typeof req.body?.instanceUrl === 'string' ? req.body.instanceUrl.trim() : '';
-    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
-    const audioQuality = typeof req.body?.audioQuality === 'string' ? req.body.audioQuality : 'best';
-
-    if (!VIDEO_ID_RE.test(videoId)) {
-      return res.status(400).json({ error: 'Invalid video ID' });
-    }
-
-    // Try external Cobalt instance first if provided and not self
-    if (instanceUrl && !instanceUrl.includes('localhost:3000') && !instanceUrl.includes('127.0.0.1:3000')) {
-      try {
-        const parsed = new URL(instanceUrl);
-        const endpoint = parsed.origin + (parsed.pathname.replace(/\/+$/, '') || '') + '/';
-        const headers: Record<string, string> = {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        };
-        if (apiKey) {
-          headers['Authorization'] = apiKey.startsWith('Bearer ') || apiKey.startsWith('Api-Key ') ? apiKey : `Api-Key ${apiKey}`;
-        }
-        const extResp = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            url: `https://www.youtube.com/watch?v=${videoId}`,
-            downloadMode: 'audio',
-            audioFormat: 'best',
-            audioBitrate: audioQuality === 'saver' ? '96' : audioQuality === 'balanced' ? '128' : '320',
-          }),
-          signal: AbortSignal.timeout(10000),
-        });
-
-        if (extResp.ok) {
-          const cobaltData = await extResp.json();
-          if (cobaltData && (cobaltData.url || cobaltData.status === 'tunnel' || cobaltData.status === 'redirect')) {
-            return res.json(cobaltData);
-          }
-        }
-      } catch {
-        // Fall through to internal high-speed streaming tunnel
-      }
-    }
-
-    // Built-in Cobalt-compliant resolution (returns tunnel to our internal streaming engine)
-    const streamUrl = `/api/newpipe/stream-audio/${videoId}?preset=auto`;
-    return res.json({
-      status: 'tunnel',
-      url: streamUrl,
-      filename: `${videoId}.mp4`,
-    });
-  });
-
-  // 3. Direct Cobalt v10/v11 API compatible POST /api/cobalt
-  app.post('/api/cobalt', async (req, res) => {
-    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-    let videoId = '';
-    const match = rawUrl.match(/(?:v=|\/embed\/|\/live\/|youtu\.be\/|\/v\/|shorts\/)([a-zA-Z0-9_-]{11})/);
-    if (match?.[1]) {
-      videoId = match[1];
-    } else if (VIDEO_ID_RE.test(rawUrl)) {
-      videoId = rawUrl;
-    }
-    if (!videoId) {
-      return res.status(400).json({ status: 'error', error: { code: 'error.api.url.invalid' } });
-    }
-    return res.json({
-      status: 'tunnel',
-      url: `/api/newpipe/stream-audio/${videoId}?preset=auto`,
-      filename: `${videoId}.mp4`,
-    });
   });
 
   app.get('/api/newpipe/streams/:videoId', async (req, res) => {

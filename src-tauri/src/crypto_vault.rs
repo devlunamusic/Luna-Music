@@ -522,6 +522,10 @@ fn is_complete_audio_container(bytes: &[u8]) -> bool {
     true
 }
 
+fn is_complete_m4a_container(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && is_complete_audio_container(bytes)
+}
+
 fn is_dark_letterbox_row(rgb: &image::RgbImage, y: u32, w: u32) -> bool {
     let samples = 24u32.min(w.max(1));
     let mut non_black = 0u32;
@@ -812,9 +816,9 @@ fn parse_content_range_total(header_val: Option<&str>) -> Option<(u64, u64, u64)
     Some((start, end, total))
 }
 
-fn should_attach_web_origin(parsed: &reqwest::Url, ua_override: Option<&str>) -> bool {
-    if ua_override.is_some() {
-        return false;
+fn should_attach_web_origin(parsed: &reqwest::Url, attach_override: Option<bool>) -> bool {
+    if let Some(force) = attach_override {
+        return force;
     }
     let is_googlevideo = parsed
         .host_str()
@@ -827,7 +831,10 @@ fn should_attach_web_origin(parsed: &reqwest::Url, ua_override: Option<&str>) ->
     if lower.contains("c=android") || lower.contains("c=ios") {
         return false;
     }
-    lower.contains("c=web") || lower.contains("c=mweb") || lower.contains("c=tvhtml5")
+    lower.contains("c=web")
+        || lower.contains("c=mweb")
+        || lower.contains("c=tvhtml5")
+        || lower.contains("c=visionos")
 }
 
 async fn download_audio_single_get(
@@ -1161,47 +1168,11 @@ fn url_with_query_range(parsed: &reqwest::Url, start: u64, end: u64) -> reqwest:
     cloned
 }
 
-async fn assert_stream_reachable(
-    client: &reqwest::Client,
-    parsed: &reqwest::Url,
-    content_length: Option<u64>,
-    ua_override: Option<&str>,
-) -> Result<(), String> {
-    const PROBE_OFFSET: u64 = 1_048_576 + 4096;
-    let offset = match content_length {
-        Some(cl) if cl > PROBE_OFFSET => PROBE_OFFSET,
-        _ => 0,
-    };
-    let probe_url = if is_googlevideo_url(parsed) {
-        url_with_query_range(parsed, offset, offset)
-    } else {
-        parsed.clone()
-    };
-
-    let mut req = client.get(probe_url).header("Accept", "*/*");
-    if !is_googlevideo_url(parsed) {
-        req = req.header("Range", format!("bytes={offset}-{offset}"));
-    }
-    if let Some(ua) = ua_override {
-        req = req.header("User-Agent", ua);
-    }
-
-    let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
-        .await
-        .map_err(|_| "Stream reachability probe timed out".to_string())?
-        .map_err(|e| format!("Stream url unreachable: {e}"))?;
-
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("stream url rejected with {status}"));
-    }
-    Ok(())
-}
-
 async fn download_audio_googlevideo_chunked(
     client: &reqwest::Client,
     parsed: &reqwest::Url,
     total_len: u64,
+    attach_web_origin: bool,
     hint_mime: Option<&str>,
     ua_override: Option<&str>,
 ) -> Result<(Vec<u8>, String), String> {
@@ -1209,7 +1180,7 @@ async fn download_audio_googlevideo_chunked(
         return Err("GoogleVideo content length outside allowed audio bounds".into());
     }
 
-    const CHUNK_SIZE: usize = 1_048_576; // 1 MB chunks matching Liner
+    const CHUNK_SIZE: usize = 1_048_576; // 1 MB chunks
     const WORKER_COUNT: usize = 4;
 
     let total_usize = total_len as usize;
@@ -1253,6 +1224,11 @@ async fn download_audio_googlevideo_chunked(
                     let mut req = c.get(chunk_url.clone()).header("Accept", "*/*");
                     if let Some(ref ua) = ua_w {
                         req = req.header("User-Agent", ua);
+                    }
+                    if attach_web_origin {
+                        req = req
+                            .header("Origin", "https://www.youtube.com")
+                            .header("Referer", "https://www.youtube.com/");
                     }
 
                     let res = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1343,35 +1319,14 @@ async fn download_audio_googlevideo_chunked(
     Ok((assembled, mime))
 }
 
-async fn download_audio_url_with_len(
+async fn download_audio_fallback_modes(
     client: &reqwest::Client,
-    url_str: &str,
-    allow_local: bool,
+    parsed: &reqwest::Url,
+    attach_web_origin: bool,
     hint_mime: Option<&str>,
     ua_override: Option<&str>,
-    content_length_hint: Option<u64>,
 ) -> Result<(Vec<u8>, String), String> {
-    let parsed = validate_external_url(url_str, allow_local)?;
-
-    if is_googlevideo_url(&parsed) {
-        if let Some(total_len) = content_length_hint.filter(|&n| n > 0) {
-            if let Ok(ok) = download_audio_googlevideo_chunked(
-                client,
-                &parsed,
-                total_len,
-                hint_mime,
-                ua_override,
-            )
-            .await
-            {
-                return Ok(ok);
-            }
-        }
-    }
-
-    let attach_web_origin = should_attach_web_origin(&parsed, ua_override);
-
-    match download_audio_ranged(client, &parsed, attach_web_origin, hint_mime, ua_override).await {
+    match download_audio_ranged(client, parsed, attach_web_origin, hint_mime, ua_override).await {
         Ok(ok) => Ok(ok),
         Err(err) => {
             if err.contains("404")
@@ -1382,11 +1337,79 @@ async fn download_audio_url_with_len(
                 return Err(err);
             }
             // Fallback to a clean single GET without Range headers for CDNs/proxies that block range bursts
-            download_audio_single_get(client, &parsed, attach_web_origin, hint_mime, ua_override)
+            download_audio_single_get(client, parsed, attach_web_origin, hint_mime, ua_override)
                 .await
                 .or(Err(err))
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_audio_url_full(
+    client: &reqwest::Client,
+    url_str: &str,
+    allow_local: bool,
+    hint_mime: Option<&str>,
+    ua_override: Option<&str>,
+    content_length_hint: Option<u64>,
+    attach_web_origin_override: Option<bool>,
+    require_m4a: bool,
+) -> Result<(Vec<u8>, String), String> {
+    let parsed = validate_external_url(url_str, allow_local)?;
+    let attach_web_origin = should_attach_web_origin(&parsed, attach_web_origin_override);
+
+    let (bytes, mime) = if is_googlevideo_url(&parsed) {
+        if let Some(total_len) = content_length_hint.filter(|&n| n > 0) {
+            if let Ok(ok) = download_audio_googlevideo_chunked(
+                client,
+                &parsed,
+                total_len,
+                attach_web_origin,
+                hint_mime,
+                ua_override,
+            )
+            .await
+            {
+                ok
+            } else {
+                download_audio_fallback_modes(
+                    client,
+                    &parsed,
+                    attach_web_origin,
+                    hint_mime,
+                    ua_override,
+                )
+                .await?
+            }
+        } else {
+            download_audio_fallback_modes(
+                client,
+                &parsed,
+                attach_web_origin,
+                hint_mime,
+                ua_override,
+            )
+            .await?
+        }
+    } else {
+        download_audio_fallback_modes(
+            client,
+            &parsed,
+            attach_web_origin,
+            hint_mime,
+            ua_override,
+        )
+        .await?
+    };
+
+    if require_m4a {
+        if !is_complete_m4a_container(&bytes) {
+            return Err("Downloaded audio stream is not a valid complete M4A container".into());
+        }
+        return Ok((bytes, "audio/mp4".to_string()));
+    }
+
+    Ok((bytes, mime))
 }
 
 async fn download_audio_url(
@@ -1396,7 +1419,17 @@ async fn download_audio_url(
     hint_mime: Option<&str>,
     ua_override: Option<&str>,
 ) -> Result<(Vec<u8>, String), String> {
-    download_audio_url_with_len(client, url_str, allow_local, hint_mime, ua_override, None).await
+    download_audio_url_full(
+        client,
+        url_str,
+        allow_local,
+        hint_mime,
+        ua_override,
+        None,
+        None,
+        false,
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -1420,7 +1453,7 @@ fn pick_innertube_audio_candidates(
     {
         for fmt in formats {
             let url = match fmt.get("url").and_then(|v| v.as_str()) {
-                Some(u) if u.starts_with("https://") => u.to_string(),
+                Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
                 _ => continue,
             };
             let mime_full = fmt
@@ -1431,25 +1464,26 @@ fn pick_innertube_audio_candidates(
             if !mime_full.starts_with("audio/") {
                 continue;
             }
-            let mime = mime_full
-                .split(';')
-                .next()
-                .unwrap_or("audio/mp4")
-                .trim()
-                .to_string();
+            let itag = fmt.get("itag").and_then(|v| v.as_i64()).unwrap_or(0);
+            let is_m4a = mime_full.starts_with("audio/mp4")
+                || mime_full.starts_with("audio/m4a")
+                || mime_full.contains("mp4a")
+                || matches!(itag, 141 | 140 | 139);
+            if !is_m4a {
+                continue;
+            }
             let bitrate = fmt
                 .get("bitrate")
                 .and_then(|v| v.as_i64())
                 .or_else(|| fmt.get("averageBitrate").and_then(|v| v.as_i64()))
                 .unwrap_or(128000);
-            let itag = fmt.get("itag").and_then(|v| v.as_i64()).unwrap_or(0);
             let content_length = fmt
                 .get("contentLength")
                 .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
                 .filter(|&n| n > 0);
             candidates.push(InnertubeCandidate {
                 url,
-                mime_type: mime,
+                mime_type: "audio/mp4".to_string(),
                 bitrate,
                 itag,
                 content_length,
@@ -1458,9 +1492,9 @@ fn pick_innertube_audio_candidates(
     }
 
     let preferred_itags: &[i64] = match quality {
-        "saver" => &[139, 249, 250, 140, 251],
-        "balanced" => &[140, 250, 251, 139, 249],
-        _ => &[140, 251, 250, 139, 249],
+        "saver" => &[139, 140, 141],
+        "balanced" => &[140, 139, 141],
+        _ => &[141, 140, 139],
     };
 
     candidates.sort_by(|a, b| {
@@ -1526,11 +1560,14 @@ async fn fetch_youtube_visitor_data(client: &reqwest::Client) -> Option<String> 
 
 #[derive(Clone, Copy)]
 struct InnertubeClientProfile {
+    key: &'static str,
     name: &'static str,
     version: &'static str,
     id: &'static str,
     user_agent: &'static str,
     include_ua_in_context: bool,
+    attach_web_origin: bool,
+    third_party_embed: bool,
     device_make: Option<&'static str>,
     device_model: Option<&'static str>,
     os_name: Option<&'static str>,
@@ -1575,14 +1612,36 @@ async fn fetch_innertube_player_candidates(
         }
     }
 
-    let body = serde_json::json!({
+    let mut context_obj = serde_json::json!({
+        "client": client_obj
+    });
+    if prof.third_party_embed {
+        if let Some(ctx_map) = context_obj.as_object_mut() {
+            ctx_map.insert(
+                "thirdParty".into(),
+                serde_json::json!({ "embedUrl": "https://www.youtube.com/" }),
+            );
+        }
+    }
+
+    let mut body = serde_json::json!({
         "videoId": track_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": {
-            "client": client_obj
-        }
+        "context": context_obj
     });
+    if prof.third_party_embed {
+        if let Some(body_map) = body.as_object_mut() {
+            body_map.insert(
+                "playbackContext".into(),
+                serde_json::json!({
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS"
+                    }
+                }),
+            );
+        }
+    }
 
     let mut req = api_client
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
@@ -1591,6 +1650,9 @@ async fn fetch_innertube_player_candidates(
         .header("Content-Type", "application/json")
         .header("X-YouTube-Client-Name", prof.id)
         .header("X-YouTube-Client-Version", prof.version);
+    if prof.attach_web_origin {
+        req = req.header("Referer", "https://www.youtube.com/");
+    }
     if let Some(vd) = visitor_data {
         req = req.header("X-Goog-Visitor-Id", vd);
     }
@@ -1618,7 +1680,7 @@ async fn fetch_innertube_player_candidates(
     if candidates.is_empty() {
         (false, None)
     } else {
-        (false, Some((prof.name, prof.user_agent, candidates)))
+        (false, Some((prof.key, prof.user_agent, candidates)))
     }
 }
 
@@ -1630,36 +1692,105 @@ async fn clear_youtube_visitor_data_cache() {
 }
 
 async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
-    let p_visionos = InnertubeClientProfile {
-        name: "VISIONOS",
-        version: "1.02",
-        id: "101",
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-        include_ua_in_context: true,
-        device_make: Some("Apple"),
-        device_model: Some("RealityDevice17,1"),
-        os_name: Some("visionOS"),
-        os_version: Some("26.5.23O471"),
-        android_sdk: None,
-    };
-    let p_vr = InnertubeClientProfile {
+    let p_vr_165 = InnertubeClientProfile {
+        key: "android_vr_165",
         name: "ANDROID_VR",
         version: "1.65.10",
         id: "28",
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         include_ua_in_context: true,
+        attach_web_origin: false,
+        third_party_embed: false,
         device_make: Some("Oculus"),
         device_model: Some("Quest 3"),
         os_name: Some("Android"),
         os_version: Some("12L"),
         android_sdk: Some(32),
     };
-    let p_ios = InnertubeClientProfile {
-        name: "IOS",
-        version: "20.10.4",
-        id: "5",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+    let p_vr_143 = InnertubeClientProfile {
+        key: "android_vr_143",
+        name: "ANDROID_VR",
+        version: "1.43.32",
+        id: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        include_ua_in_context: true,
+        attach_web_origin: false,
+        third_party_embed: false,
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        os_name: Some("Android"),
+        os_version: Some("12"),
+        android_sdk: Some(32),
+    };
+    let p_tv_embed = InnertubeClientProfile {
+        key: "tvhtml5_embedded",
+        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version: "2.0",
+        id: "85",
+        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
         include_ua_in_context: false,
+        attach_web_origin: true,
+        third_party_embed: true,
+        device_make: None,
+        device_model: None,
+        os_name: None,
+        os_version: None,
+        android_sdk: None,
+    };
+    let p_web_embed = InnertubeClientProfile {
+        key: "web_embedded",
+        name: "WEB_EMBEDDED_PLAYER",
+        version: "1.20260206.01.00",
+        id: "56",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+        include_ua_in_context: false,
+        attach_web_origin: true,
+        third_party_embed: true,
+        device_make: None,
+        device_model: None,
+        os_name: None,
+        os_version: None,
+        android_sdk: None,
+    };
+    let p_android_ts = InnertubeClientProfile {
+        key: "android_testsuite",
+        name: "ANDROID_TESTSUITE",
+        version: "1.9",
+        id: "30",
+        user_agent: "com.google.android.youtube/1.9 (Linux; U; Android 13; en_US; Pixel 7) gzip",
+        include_ua_in_context: false,
+        attach_web_origin: false,
+        third_party_embed: false,
+        device_make: Some("Google"),
+        device_model: Some("Pixel 7"),
+        os_name: Some("Android"),
+        os_version: Some("13"),
+        android_sdk: Some(33),
+    };
+    let p_visionos = InnertubeClientProfile {
+        key: "visionos",
+        name: "VISIONOS",
+        version: "1.02",
+        id: "101",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        include_ua_in_context: true,
+        attach_web_origin: true,
+        third_party_embed: false,
+        device_make: Some("Apple"),
+        device_model: Some("RealityDevice17,1"),
+        os_name: Some("visionOS"),
+        os_version: Some("26.5.23O471"),
+        android_sdk: None,
+    };
+    let p_ios = InnertubeClientProfile {
+        key: "ios",
+        name: "IOS",
+        version: "20.11.6",
+        id: "5",
+        user_agent: "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+        include_ua_in_context: false,
+        attach_web_origin: false,
+        third_party_embed: false,
         device_make: Some("Apple"),
         device_model: Some("iPhone16,2"),
         os_name: Some("iPhone"),
@@ -1667,11 +1798,14 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
         android_sdk: None,
     };
     let p_android = InnertubeClientProfile {
+        key: "android",
         name: "ANDROID",
-        version: "20.10.38",
+        version: "21.03.36",
         id: "3",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+        user_agent: "com.google.android.youtube/21.03.36 (Linux; U; Android 14) gzip",
         include_ua_in_context: false,
+        attach_web_origin: false,
+        third_party_embed: false,
         device_make: Some("Google"),
         device_model: Some("Pixel 8"),
         os_name: Some("Android"),
@@ -1679,10 +1813,19 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
         android_sdk: Some(34),
     };
 
-    let mut base = vec![p_visionos, p_vr, p_ios, p_android];
+    let mut base = vec![
+        p_vr_165,
+        p_vr_143,
+        p_tv_embed,
+        p_web_embed,
+        p_android_ts,
+        p_visionos,
+        p_ios,
+        p_android,
+    ];
     if let Some(lock) = LAST_WORKING_INNERTUBE.get() {
-        if let Some(last_name) = *lock.read().await {
-            if let Some(pos) = base.iter().position(|p| p.name == last_name) {
+        if let Some(last_key) = *lock.read().await {
+            if let Some(pos) = base.iter().position(|p| p.key == last_key) {
                 let preferred = base.remove(pos);
                 base.insert(0, preferred);
             }
@@ -1691,10 +1834,10 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
     base
 }
 
-async fn set_last_working_innertube(name: &'static str) {
+async fn set_last_working_innertube(key: &'static str) {
     let lock = LAST_WORKING_INNERTUBE.get_or_init(|| tokio::sync::RwLock::new(None));
     let mut guard = lock.write().await;
-    *guard = Some(name);
+    *guard = Some(key);
 }
 
 fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
@@ -1721,42 +1864,37 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
     let Some(streams) = json.get("audioStreams").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let mut candidates: Vec<(i64, bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(i64, String, String)> = Vec::new();
 
     for st in streams {
         let url = match st.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
             _ => continue,
         };
         let mime_full = st
             .get("mimeType")
             .and_then(|v| v.as_str())
-            .unwrap_or("audio/mp4")
+            .unwrap_or("")
             .to_ascii_lowercase();
-        let mime = mime_full
-            .split(';')
-            .next()
-            .unwrap_or("audio/mp4")
-            .trim()
-            .to_string();
+        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
+        if !is_mp4 {
+            continue;
+        }
         let bitrate = st.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(128000);
-        let is_mp4 = mime.contains("mp4") || mime.contains("m4a");
-        candidates.push((bitrate, is_mp4, url, mime));
+        candidates.push((bitrate, url, "audio/mp4".to_string()));
     }
 
-    candidates.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| match quality {
-            "saver" => a.0.cmp(&b.0),
-            "balanced" => {
-                let da = (a.0 - 135000).abs();
-                let db = (b.0 - 135000).abs();
-                da.cmp(&db)
-            }
-            _ => b.0.cmp(&a.0),
-        })
+    candidates.sort_by(|a, b| match quality {
+        "saver" => a.0.cmp(&b.0),
+        "balanced" => {
+            let da = (a.0 - 135000).abs();
+            let db = (b.0 - 135000).abs();
+            da.cmp(&db)
+        }
+        _ => b.0.cmp(&a.0),
     });
 
-    candidates.into_iter().map(|c| (c.2, c.3)).collect()
+    candidates.into_iter().map(|c| (c.1, c.2)).collect()
 }
 
 async fn probe_piped_node(
@@ -1788,6 +1926,7 @@ async fn probe_invidious_node(
     api_client: &reqwest::Client,
     node: &'static str,
     track_id: &str,
+    quality: &str,
 ) -> Option<(&'static str, Vec<(String, String)>)> {
     let endpoint = format!("{node}/api/v1/videos/{track_id}");
     let resp = api_client
@@ -1801,7 +1940,7 @@ async fn probe_invidious_node(
     }
     let json: serde_json::Value = resp.json().await.ok()?;
     let adaptive = json.get("adaptiveFormats")?.as_array()?;
-    let mut candidates: Vec<(i64, bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(i64, String, String)> = Vec::new();
     for fmt in adaptive {
         let mime_full = fmt
             .get("type")
@@ -1811,27 +1950,32 @@ async fn probe_invidious_node(
         if !mime_full.starts_with("audio/") {
             continue;
         }
+        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
+        if !is_mp4 {
+            continue;
+        }
         let url = match fmt.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
             _ => continue,
         };
-        let mime = mime_full
-            .split(';')
-            .next()
-            .unwrap_or("audio/mp4")
-            .trim()
-            .to_string();
         let bitrate = fmt
             .get("bitrate")
             .and_then(|v| v.as_str())
             .and_then(|s| s.parse::<i64>().ok())
             .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
             .unwrap_or(128000);
-        let is_mp4 = mime.contains("mp4");
-        candidates.push((bitrate, is_mp4, url, mime));
+        candidates.push((bitrate, url, "audio/mp4".to_string()));
     }
-    candidates.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
-    let list: Vec<(String, String)> = candidates.into_iter().map(|c| (c.2, c.3)).collect();
+    candidates.sort_by(|a, b| match quality {
+        "saver" => a.0.cmp(&b.0),
+        "balanced" => {
+            let da = (a.0 - 135000).abs();
+            let db = (b.0 - 135000).abs();
+            da.cmp(&db)
+        }
+        _ => b.0.cmp(&a.0),
+    });
+    let list: Vec<(String, String)> = candidates.into_iter().map(|c| (c.1, c.2)).collect();
     if list.is_empty() {
         None
     } else {
@@ -1862,16 +2006,26 @@ async fn try_invidious_fallback_download(
     api_client: &reqwest::Client,
     dl_client: &reqwest::Client,
     track_id: &str,
+    quality: &str,
 ) -> Option<(Vec<u8>, String, String)> {
     let (i0, i1, i2) = tokio::join!(
-        probe_invidious_node(api_client, "https://inv.nadeko.net", track_id),
-        probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id),
-        probe_invidious_node(api_client, "https://yewtu.be", track_id),
+        probe_invidious_node(api_client, "https://inv.nadeko.net", track_id, quality),
+        probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id, quality),
+        probe_invidious_node(api_client, "https://yewtu.be", track_id, quality),
     );
     for (node, candidates) in [i0, i1, i2].into_iter().flatten() {
         for (url, mime) in candidates.into_iter().take(3) {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(dl_client, &url, false, Some(&mime), None).await
+            if let Ok((bytes, resolved_mime)) = download_audio_url_full(
+                dl_client,
+                &url,
+                false,
+                Some(&mime),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
             {
                 return Some((bytes, resolved_mime, node.to_string()));
             }
@@ -1891,15 +2045,24 @@ async fn try_piped_or_invidious_fallback(
     let piped_results = probe_all_piped_nodes(api_client, track_id, preset, quality).await;
     for (node, candidates) in piped_results {
         for (url, mime) in candidates.into_iter().take(3) {
-            if let Ok((bytes, resolved_mime)) =
-                download_audio_url(dl_client, &url, false, Some(&mime), None).await
+            if let Ok((bytes, resolved_mime)) = download_audio_url_full(
+                dl_client,
+                &url,
+                false,
+                Some(&mime),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
             {
                 return Some((bytes, resolved_mime, node.to_string()));
             }
         }
     }
 
-    try_invidious_fallback_download(api_client, dl_client, track_id).await
+    try_invidious_fallback_download(api_client, dl_client, track_id, quality).await
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -2033,92 +2196,6 @@ pub async fn vault_download_and_store_audio(
     save_encrypted_audio_files(id, &bytes, &mime)
 }
 
-async fn try_cobalt_download(
-    client: &reqwest::Client,
-    dl_client: &reqwest::Client,
-    track_id: &str,
-    instance_url: &str,
-    api_key: Option<&str>,
-    quality: &str,
-) -> Option<(Vec<u8>, String, String)> {
-    let mut base = instance_url.trim().trim_end_matches('/').to_string();
-    if base.is_empty() {
-        return None;
-    }
-    if !base.starts_with("http://") && !base.starts_with("https://") {
-        base = format!("https://{base}");
-    }
-    let endpoint = if base.ends_with("/api/json") || base.ends_with("/api/cobalt") {
-        base
-    } else {
-        format!("{base}/")
-    };
-
-    let bitrate = match quality {
-        "saver" => "96",
-        "balanced" => "128",
-        _ => "320",
-    };
-
-    let body = serde_json::json!({
-        "url": format!("https://www.youtube.com/watch?v={track_id}"),
-        "downloadMode": "audio",
-        "audioFormat": "mp3",
-        "audioBitrate": bitrate,
-        "disableMetadata": false,
-    });
-
-    let mut req = client
-        .post(&endpoint)
-        .header("Accept", "application/json")
-        .header("Content-Type", "application/json")
-        .json(&body);
-
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        let auth_val = if key.starts_with("Bearer ") || key.starts_with("Api-Key ") {
-            key.to_string()
-        } else {
-            format!("Api-Key {key}")
-        };
-        req = req.header("Authorization", auth_val);
-    }
-
-    let Ok(resp) = tokio::time::timeout(Duration::from_secs(12), req.send()).await else {
-        return None;
-    };
-    let Ok(r) = resp else {
-        return None;
-    };
-    if !r.status().is_success() {
-        return None;
-    }
-
-    let Ok(json) = r.json::<serde_json::Value>().await else {
-        return None;
-    };
-
-    let stream_url = json
-        .get("url")
-        .and_then(|v| v.as_str())
-        .or_else(|| {
-            json.get("picker")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.get("url"))
-                .and_then(|u| u.as_str())
-        })?;
-
-    if let Ok((bytes, mime)) =
-        download_audio_url(dl_client, stream_url, true, Some("audio/mpeg"), None).await
-    {
-        if bytes.len() >= 16384 {
-            return Some((bytes, mime, "cobalt".to_string()));
-        }
-    }
-
-    None
-}
-
 #[tauri::command]
 pub async fn vault_download_liked_audio(
     track_id: String,
@@ -2126,34 +2203,31 @@ pub async fn vault_download_liked_audio(
     audio_quality: Option<String>,
     custom_proxy_url: Option<String>,
     skip_mirrors: Option<bool>,
-    cobalt_url: Option<String>,
-    cobalt_api_key: Option<String>,
 ) -> Result<DownloadAudioResult, String> {
     let id = validate_id(&track_id)?;
     let audio_dir = cache_sub_dir("audio")?;
     consolidate_audio_cache(&audio_dir);
 
-    // Return immediately if canonical encrypted file exists AND contains a complete audio container
+    // Return immediately if canonical encrypted file exists AND contains a complete M4A audio container
     let canonical_path = audio_dir.join(format!("track_{id}.enc"));
     if canonical_path.is_file() {
         let mut is_valid_existing = false;
         if let Ok(blob) = fs::read(&canonical_path) {
             if let Ok(master_key) = load_or_create_master_key() {
                 if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
-                    if is_complete_audio_container(&plaintext) {
+                    if is_complete_m4a_container(&plaintext) {
                         is_valid_existing = true;
                         cleanup_other_audio_files(&audio_dir, id);
-                        let mime = sniff_audio_mime(&plaintext, None);
                         return Ok(DownloadAudioResult {
                             encrypted_bytes: blob.len() as u64,
-                            mime_type: mime,
+                            mime_type: "audio/mp4".to_string(),
                             provider: "local_cache".to_string(),
                         });
                     }
                 }
             }
         }
-        // Self-heal any truncated/half-saved .enc cache file from previous runs by removing it
+        // Self-heal any truncated/half-saved/non-M4A .enc cache file from previous runs by removing it
         if !is_valid_existing {
             let _ = fs::remove_file(&canonical_path);
         }
@@ -2164,27 +2238,6 @@ pub async fn vault_download_liked_audio(
     let api_client = build_http_client(8)?;
     let dl_client = build_http_client(120)?;
 
-    // 0. Cobalt API (if configured by user)
-    if let Some(c_url) = cobalt_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Some((bytes, mime, provider)) = try_cobalt_download(
-            &api_client,
-            &dl_client,
-            id,
-            c_url,
-            cobalt_api_key.as_deref(),
-            &quality_val,
-        )
-        .await
-        {
-            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-            return Ok(DownloadAudioResult {
-                encrypted_bytes,
-                mime_type: mime,
-                provider,
-            });
-        }
-    }
-
     // 1. User-configured custom NewPipe/proxy server (if provided)
     if let Some(proxy_raw) = custom_proxy_url {
         let trimmed = proxy_raw.trim().trim_end_matches('/');
@@ -2192,20 +2245,29 @@ pub async fn vault_download_liked_audio(
             let proxy_stream = format!(
                 "{trimmed}/api/newpipe/stream-audio/{id}?preset={preset_val}"
             );
-            if let Ok((bytes, mime)) =
-                download_audio_url(&dl_client, &proxy_stream, true, None, None).await
+            if let Ok((bytes, mime)) = download_audio_url_full(
+                &dl_client,
+                &proxy_stream,
+                true,
+                Some("audio/mp4"),
+                None,
+                None,
+                None,
+                true,
+            )
+            .await
             {
                 let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
                 return Ok(DownloadAudioResult {
                     encrypted_bytes,
-                    mime_type: mime,
+                    mime_type: "audio/mp4".to_string(),
                     provider: "custom_proxy".to_string(),
                 });
             }
         }
     }
 
-    // 2. Liner Innertube profiles (VISIONOS -> ANDROID_VR 1.65.10 -> IOS -> ANDROID, sticky lastWorkingProfile)
+    // 2. Direct NewPipe / Innertube M4A profiles (sticky last-working profile)
     let mut visitor_data = fetch_youtube_visitor_data(&api_client).await;
     let ordered = ordered_innertube_profiles().await;
     let mut failures: Vec<String> = Vec::new();
@@ -2229,52 +2291,58 @@ pub async fn vault_download_liked_audio(
             resolved = retry.1;
         }
 
-        if let Some((prof_name, ua, candidates)) = resolved {
-            for cand in candidates.into_iter().take(2) {
-                let Ok(parsed) = validate_external_url(&cand.url, false) else {
-                    continue;
-                };
-                if let Err(probe_err) =
-                    assert_stream_reachable(&api_client, &parsed, cand.content_length, Some(ua))
-                        .await
-                {
-                    failures.push(format!("{prof_name}: {probe_err}"));
+        if let Some((prof_key, ua, candidates)) = resolved {
+            for cand in candidates.into_iter().take(3) {
+                if validate_external_url(&cand.url, false).is_err() {
                     continue;
                 }
-                if let Ok((bytes, resolved_mime)) = download_audio_url_with_len(
+                match download_audio_url_full(
                     &dl_client,
                     &cand.url,
                     false,
                     Some(&cand.mime_type),
                     Some(ua),
                     cand.content_length,
+                    Some(prof.attach_web_origin),
+                    true,
                 )
                 .await
                 {
-                    set_last_working_innertube(prof.name).await;
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &resolved_mime)?;
-                    return Ok(DownloadAudioResult {
-                        encrypted_bytes,
-                        mime_type: resolved_mime,
-                        provider: format!("liner_{}", prof_name.to_ascii_lowercase()),
-                    });
+                    Ok((bytes, _resolved_mime)) => {
+                        set_last_working_innertube(prof.key).await;
+                        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+                        return Ok(DownloadAudioResult {
+                            encrypted_bytes,
+                            mime_type: "audio/mp4".to_string(),
+                            provider: format!("newpipe_{prof_key}"),
+                        });
+                    }
+                    Err(dl_err) => {
+                        failures.push(format!("{prof_key}: {dl_err}"));
+                    }
                 }
             }
         } else if login_req {
-            failures.push(format!("{}: LOGIN_REQUIRED", prof.name));
+            failures.push(format!("{}: LOGIN_REQUIRED", prof.key));
         }
     }
 
-    // 3. Optional Piped/Invidious fallback when caller isn't running Liner JS WEB_REMIX/TVHTML5 next
+    // 3. NewPipe Piped / Invidious M4A fallback mirrors (5s fast mirror probe)
     if !skip_mirrors.unwrap_or(false) {
-        if let Some((bytes, mime, provider)) =
-            try_piped_or_invidious_fallback(&api_client, &dl_client, id, &preset_val, &quality_val)
-                .await
+        let mirror_client = build_http_client(5)?;
+        if let Some((bytes, _mime, provider)) = try_piped_or_invidious_fallback(
+            &mirror_client,
+            &dl_client,
+            id,
+            &preset_val,
+            &quality_val,
+        )
+        .await
         {
-            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
             return Ok(DownloadAudioResult {
                 encrypted_bytes,
-                mime_type: mime,
+                mime_type: "audio/mp4".to_string(),
                 provider,
             });
         }
@@ -2283,7 +2351,7 @@ pub async fn vault_download_liked_audio(
     let detail = failures
         .into_iter()
         .next()
-        .unwrap_or_else(|| "Direct YouTube profiles refused stream".to_string());
+        .unwrap_or_else(|| "M4A audio stream unavailable from NewPipe/Innertube".to_string());
     Err(detail)
 }
 
