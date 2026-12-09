@@ -993,7 +993,7 @@ async fn download_audio_ranged(
 
                 let remaining_start = first_chunk.len();
                 let remaining_bytes = total_usize - remaining_start;
-                let chunk_size = ((remaining_bytes + 5) / 6).clamp(262_144, 524_288);
+                let chunk_size = ((remaining_bytes + 3) / 4).clamp(262_144, 524_288);
                 let mut ranges = VecDeque::new();
                 let mut offset = remaining_start;
                 while offset < total_usize {
@@ -1004,7 +1004,7 @@ async fn download_audio_ranged(
 
                 let queue = Arc::new(tokio::sync::Mutex::new(ranges));
                 let ua_owned = ua_override.map(|s| s.to_string());
-                let worker_count = 6usize;
+                let worker_count = 4usize;
                 let mut handles = Vec::with_capacity(worker_count);
 
                 for _ in 0..worker_count {
@@ -1185,7 +1185,7 @@ async fn download_audio_googlevideo_chunked(
     }
 
     const CHUNK_SIZE: usize = 524_288; // 512 KB chunks avoid per-connection YouTube throttling
-    const WORKER_COUNT: usize = 6;
+    const WORKER_COUNT: usize = 4;
 
     let total_usize = total_len as usize;
     let mut assembled = vec![0u8; total_usize];
@@ -1540,7 +1540,7 @@ async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> St
 
     let embed_url = format!("https://www.youtube.com/embed/{track_id}");
     if let Ok(Ok(resp)) = tokio::time::timeout(
-        Duration::from_millis(1500),
+        Duration::from_millis(2500),
         client
             .get(&embed_url)
             .header(
@@ -1656,7 +1656,7 @@ async fn fetch_youtube_visitor_data_for_profile(
         }
     });
     let resp = tokio::time::timeout(
-        Duration::from_millis(2000),
+        Duration::from_millis(3000),
         client
             .post(&endpoint)
             .header("User-Agent", prof.user_agent)
@@ -1714,15 +1714,21 @@ async fn fetch_innertube_player_candidates(
         req = req.header("X-Goog-Visitor-Id", vd);
     }
 
-    let Ok(resp) = req.json(&body).send().await else {
-        return (Some("player request failed".to_string()), None);
+    let resp = match req.json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => return (Some(format!("player request failed ({e})")), None),
     };
     let http_status = resp.status();
     if !http_status.is_success() {
         return (Some(format!("HTTP {http_status}")), None);
     }
-    let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return (Some("invalid JSON response".to_string()), None);
+    let body_text = match resp.text().await {
+        Ok(t) => t,
+        Err(e) => return (Some(format!("player body read failed ({e})")), None),
+    };
+    let json = match serde_json::from_str::<serde_json::Value>(&body_text) {
+        Ok(v) => v,
+        Err(e) => return (Some(format!("invalid JSON response ({e})")), None),
     };
     let status = json
         .pointer("/playabilityStatus/status")
@@ -2365,7 +2371,7 @@ pub async fn vault_download_liked_audio(
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let skip_mirrors_flag = skip_mirrors.unwrap_or(false);
-    let api_client = build_http_client(6)?;
+    let api_client = build_http_client(15)?;
     let dl_client = build_http_client(35)?;
 
     // 1. User-configured custom NewPipe/proxy server (if provided)
@@ -2397,162 +2403,142 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2A. Fast-path: try the last known working Innertube client first with a tight deadline
+    // 2A. Try the primary Innertube client cleanly first (ordered_innertube_profiles already puts LAST_WORKING_INNERTUBE first)
     let api_key = fetch_innertube_api_key(&api_client, id).await;
     let ordered = ordered_innertube_profiles().await;
     let mut failures: Vec<String> = Vec::new();
-    let cached_winner = if let Some(lock) = LAST_WORKING_INNERTUBE.get() {
-        *lock.read().await
-    } else {
-        None
-    };
+    let mut prof_iter = ordered.into_iter();
 
-    let mut remaining_profiles = Vec::with_capacity(ordered.len());
-    if let Some(winner_key) = cached_winner {
-        let mut fast_prof_opt = None;
-        for prof in ordered {
-            if prof.key == winner_key && fast_prof_opt.is_none() {
-                fast_prof_opt = Some(prof);
-            } else {
-                remaining_profiles.push(prof);
-            }
-        }
-        if let Some(fast_prof) = fast_prof_opt {
-            if let Ok((status_err, resolved)) = tokio::time::timeout(
-                Duration::from_secs(6),
-                resolve_innertube_profile(&api_client, &api_key, id, &quality_val, fast_prof),
-            )
-            .await
-            {
-                if let Some((prof_key, ua, candidates)) = resolved {
-                    let racer = RaceCandidate {
-                        provider: format!("newpipe_{prof_key}"),
-                        prof_key: Some(fast_prof.key),
-                        ua: Some(ua),
-                        attach_web_origin: Some(fast_prof.attach_web_origin),
-                        urls: candidates
-                            .into_iter()
-                            .take(2)
-                            .map(|c| (c.url, c.mime_type, c.content_length))
-                            .collect(),
-                    };
-                    match race_download_candidates(&dl_client, vec![racer], 20).await {
-                        Ok((bytes, provider, _)) => {
-                            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
-                            return Ok(DownloadAudioResult {
-                                encrypted_bytes,
-                                mime_type: "audio/mp4".to_string(),
-                                provider,
-                            });
-                        }
-                        Err(errs) => failures.extend(errs),
-                    }
-                } else if let Some(err_msg) = status_err {
-                    failures.push(format!("{}: {err_msg}", fast_prof.key));
-                }
-            } else {
-                failures.push(format!("{}: profile timed out", fast_prof.key));
-            }
-        }
-    } else {
-        remaining_profiles = ordered;
-    }
-
-    // 2B. Probe all remaining Innertube profiles + Piped mirrors concurrently, then race the fastest stream
-    let mut probe_handles = Vec::with_capacity(remaining_profiles.len());
-    for prof in remaining_profiles {
-        let client_c = api_client.clone();
-        let key_c = api_key.clone();
-        let id_c = id.to_string();
-        let qual_c = quality_val.clone();
-        probe_handles.push(tokio::spawn(async move {
-            let res = tokio::time::timeout(
-                Duration::from_secs(6),
-                resolve_innertube_profile(&client_c, &key_c, &id_c, &qual_c, prof),
-            )
-            .await;
-            (prof, res)
-        }));
-    }
-
-    let piped_probe_handle = if !skip_mirrors_flag {
-        if let Ok(mirror_client) = build_http_client(5) {
-            let id_p = id.to_string();
-            let preset_p = preset_val.clone();
-            let qual_p = quality_val.clone();
-            Some(tokio::spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    probe_all_piped_nodes(&mirror_client, &id_p, &preset_p, &qual_p),
-                )
-                .await
-            }))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let mut racers: Vec<RaceCandidate> = Vec::new();
-    for handle in probe_handles {
-        if let Ok((prof, Ok((status_err, resolved)))) = handle.await {
+    if let Some(primary_prof) = prof_iter.next() {
+        if let Ok((status_err, resolved)) = tokio::time::timeout(
+            Duration::from_secs(12),
+            resolve_innertube_profile(&api_client, &api_key, id, &quality_val, primary_prof),
+        )
+        .await
+        {
             if let Some((prof_key, ua, candidates)) = resolved {
-                racers.push(RaceCandidate {
+                let racer = RaceCandidate {
                     provider: format!("newpipe_{prof_key}"),
-                    prof_key: Some(prof.key),
+                    prof_key: Some(primary_prof.key),
                     ua: Some(ua),
-                    attach_web_origin: Some(prof.attach_web_origin),
+                    attach_web_origin: Some(primary_prof.attach_web_origin),
                     urls: candidates
                         .into_iter()
                         .take(2)
                         .map(|c| (c.url, c.mime_type, c.content_length))
                         .collect(),
-                });
-            } else if let Some(err_msg) = status_err {
-                failures.push(format!("{}: {err_msg}", prof.key));
-            }
-        }
-    }
-
-    if let Some(ph) = piped_probe_handle {
-        if let Ok(Ok(piped_results)) = ph.await {
-            for (node, candidates) in piped_results {
-                racers.push(RaceCandidate {
-                    provider: node.to_string(),
-                    prof_key: None,
-                    ua: None,
-                    attach_web_origin: None,
-                    urls: candidates
-                        .into_iter()
-                        .take(2)
-                        .map(|(u, m)| (u, m, None))
-                        .collect(),
-                });
-            }
-        }
-    }
-
-    if !racers.is_empty() {
-        match race_download_candidates(&dl_client, racers, 28).await {
-            Ok((bytes, provider, prof_key_opt)) => {
-                if let Some(pk) = prof_key_opt {
-                    set_last_working_innertube(pk).await;
+                };
+                match race_download_candidates(&dl_client, vec![racer], 24).await {
+                    Ok((bytes, provider, _)) => {
+                        set_last_working_innertube(primary_prof.key).await;
+                        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+                        return Ok(DownloadAudioResult {
+                            encrypted_bytes,
+                            mime_type: "audio/mp4".to_string(),
+                            provider,
+                        });
+                    }
+                    Err(errs) => failures.extend(errs),
                 }
-                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
-                return Ok(DownloadAudioResult {
-                    encrypted_bytes,
-                    mime_type: "audio/mp4".to_string(),
-                    provider,
-                });
+            } else if let Some(err_msg) = status_err {
+                failures.push(format!("{}: {err_msg}", primary_prof.key));
             }
-            Err(errs) => failures.extend(errs),
+        } else {
+            failures.push(format!("{}: profile timed out", primary_prof.key));
         }
     }
 
-    // 3. Last-resort Invidious mirrors raced concurrently
+    // 2B. Probe remaining Innertube profiles in pairs of 2 (avoiding 12-request HTTP/2 burst timeouts) and race each winning pair
+    let remaining_profiles: Vec<InnertubeClientProfile> = prof_iter.collect();
+    for pair in remaining_profiles.chunks(2) {
+        let mut pair_handles = Vec::with_capacity(pair.len());
+        for &prof in pair {
+            let client_c = api_client.clone();
+            let key_c = api_key.clone();
+            let id_c = id.to_string();
+            let qual_c = quality_val.clone();
+            pair_handles.push(tokio::spawn(async move {
+                let res = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    resolve_innertube_profile(&client_c, &key_c, &id_c, &qual_c, prof),
+                )
+                .await;
+                (prof, res)
+            }));
+        }
+
+        let mut racers: Vec<RaceCandidate> = Vec::new();
+        for handle in pair_handles {
+            if let Ok((prof, Ok((status_err, resolved)))) = handle.await {
+                if let Some((prof_key, ua, candidates)) = resolved {
+                    racers.push(RaceCandidate {
+                        provider: format!("newpipe_{prof_key}"),
+                        prof_key: Some(prof.key),
+                        ua: Some(ua),
+                        attach_web_origin: Some(prof.attach_web_origin),
+                        urls: candidates
+                            .into_iter()
+                            .take(2)
+                            .map(|c| (c.url, c.mime_type, c.content_length))
+                            .collect(),
+                    });
+                } else if let Some(err_msg) = status_err {
+                    failures.push(format!("{}: {err_msg}", prof.key));
+                }
+            }
+        }
+
+        if !racers.is_empty() {
+            match race_download_candidates(&dl_client, racers, 25).await {
+                Ok((bytes, provider, prof_key_opt)) => {
+                    if let Some(pk) = prof_key_opt {
+                        set_last_working_innertube(pk).await;
+                    }
+                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+                    return Ok(DownloadAudioResult {
+                        encrypted_bytes,
+                        mime_type: "audio/mp4".to_string(),
+                        provider,
+                    });
+                }
+                Err(errs) => failures.extend(errs),
+            }
+        }
+    }
+
+    // 3. Fallback Piped & Invidious mirrors raced concurrently
     if !skip_mirrors_flag {
-        let mirror_client = build_http_client(5)?;
+        let mirror_client = build_http_client(8)?;
+        let piped_results = probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val).await;
+        let piped_racers: Vec<RaceCandidate> = piped_results
+            .into_iter()
+            .map(|(node, candidates)| RaceCandidate {
+                provider: node.to_string(),
+                prof_key: None,
+                ua: None,
+                attach_web_origin: None,
+                urls: candidates
+                    .into_iter()
+                    .take(2)
+                    .map(|(u, m)| (u, m, None))
+                    .collect(),
+            })
+            .collect();
+
+        if !piped_racers.is_empty() {
+            match race_download_candidates(&dl_client, piped_racers, 25).await {
+                Ok((bytes, provider, _)) => {
+                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+                    return Ok(DownloadAudioResult {
+                        encrypted_bytes,
+                        mime_type: "audio/mp4".to_string(),
+                        provider,
+                    });
+                }
+                Err(errs) => failures.extend(errs),
+            }
+        }
+
         if let Some((bytes, _mime, provider)) =
             try_invidious_fallback_download(&mirror_client, &dl_client, id, &quality_val).await
         {
