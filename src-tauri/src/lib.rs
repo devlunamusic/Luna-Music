@@ -27,6 +27,9 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.set_focus();
             }
+            tauri::async_runtime::spawn(async {
+                crypto_vault::prewarm_ytdlp_if_missing().await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
