@@ -16,7 +16,8 @@ import {
   fetchSearchNative,
   fetchYouTubePlaylistNative,
   isTauriRuntime,
-  isValidM4aAudioPayload,
+  isValidAudioPayload,
+  sniffAudioMime,
 } from './vaultBridge';
 
 export function getCleanBaseUrl(customProxyUrl?: string): string {
@@ -1136,10 +1137,11 @@ export async function getStreamAudioBlob(
         const buffer = await resp.arrayBuffer();
         const u8 = new Uint8Array(buffer);
         if (
-          isValidM4aAudioPayload(u8) &&
+          isValidAudioPayload(u8) &&
           (expectedLen <= 0 || u8.byteLength === expectedLen)
         ) {
-          return { ok: true, buffer, mimeType: 'audio/mp4' };
+          const mime = sniffAudioMime(u8, contentType || 'audio/webm');
+          return { ok: true, buffer, mimeType: mime };
         }
       }
     } catch {
@@ -1165,13 +1167,17 @@ export async function getStreamAudioBlob(
         const json = (await streamResp.json()) as {
           audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
         };
-        const m4aStreams = (json.audioStreams || []).filter((s) => {
+        const audioStreams = (json.audioStreams || []).filter((s) => {
           if (!s.url || s.url.includes('sabr=1')) return false;
           const mime = (s.mimeType || '').toLowerCase();
-          return mime.includes('mp4') || mime.includes('m4a');
+          return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
         });
-        m4aStreams.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        for (const candidate of m4aStreams.slice(0, 3)) {
+        audioStreams.sort((a, b) => {
+          const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+          const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+          return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+        });
+        for (const candidate of audioStreams.slice(0, 3)) {
           if (!candidate.url) continue;
           const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(45000) });
           if (!audioResp.ok) continue;
@@ -1188,17 +1194,18 @@ export async function getStreamAudioBlob(
           const buffer = await audioResp.arrayBuffer();
           const u8 = new Uint8Array(buffer);
           if (
-            isValidM4aAudioPayload(u8) &&
+            isValidAudioPayload(u8) &&
             (expectedLen <= 0 || u8.byteLength === expectedLen)
           ) {
-            return { ok: true as const, buffer, mimeType: 'audio/mp4' };
+            const mime = sniffAudioMime(u8, ct || 'audio/webm');
+            return { ok: true as const, buffer, mimeType: mime };
           }
         }
-        throw new Error('No playable M4A stream candidate');
+        throw new Error('No playable audio stream candidate');
       })
     );
   } catch {
-    return { ok: false, error: 'M4A stream unavailable in current browser environment' };
+    return { ok: false, error: 'Audio stream unavailable in current browser environment' };
   }
 }
 

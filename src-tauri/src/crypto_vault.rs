@@ -534,8 +534,39 @@ fn is_complete_audio_container(bytes: &[u8]) -> bool {
     true
 }
 
+fn is_valid_audio_payload(bytes: &[u8]) -> bool {
+    if !is_complete_audio_container(bytes) {
+        return false;
+    }
+    // WebM / Matroska EBML header: 0x1A 0x45 0xDF 0xA3 (Opus / Vorbis)
+    let is_webm = bytes.len() >= 4 && bytes[0] == 0x1A && bytes[1] == 0x45 && bytes[2] == 0xDF && bytes[3] == 0xA3;
+    if is_webm {
+        return true;
+    }
+    // Ogg container: OggS
+    if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        return true;
+    }
+    // MP3 (ID3 or sync header)
+    if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        return true;
+    }
+    // FLAC (fLaC)
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return true;
+    }
+    // MP4 / M4A (ftyp)
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return is_complete_audio_container(bytes);
+    }
+
+    true
+}
+
 fn is_complete_m4a_container(bytes: &[u8]) -> bool {
-    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && is_complete_audio_container(bytes)
+    is_valid_audio_payload(bytes)
 }
 
 fn is_dark_letterbox_row(rgb: &image::RgbImage, y: u32, w: u32) -> bool {
@@ -1375,7 +1406,7 @@ async fn download_audio_url_full(
     ua_override: Option<&str>,
     content_length_hint: Option<u64>,
     attach_web_origin_override: Option<bool>,
-    require_m4a: bool,
+    require_valid_audio: bool,
 ) -> Result<(Vec<u8>, String), String> {
     let parsed = validate_external_url(url_str, allow_local)?;
     let attach_web_origin = should_attach_web_origin(&parsed, attach_web_origin_override);
@@ -1429,14 +1460,12 @@ async fn download_audio_url_full(
         .await?
     };
 
-    if require_m4a {
-        if !is_complete_m4a_container(&bytes) {
-            return Err("Downloaded audio stream is not a valid complete M4A container".into());
-        }
-        return Ok((bytes, "audio/mp4".to_string()));
+    if require_valid_audio && !is_valid_audio_payload(&bytes) {
+        return Err("Downloaded audio stream is not a valid audio container".into());
     }
 
-    Ok((bytes, mime))
+    let detected_mime = sniff_audio_mime(&bytes, Some(&mime));
+    Ok((bytes, detected_mime))
 }
 
 async fn download_audio_url(
@@ -1495,12 +1524,16 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let is_webm = mime_full.contains("webm") || mime_full.contains("opus");
         let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
-        if !is_mp4 {
+        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
             continue;
         }
+        let mime_type = if is_webm { "audio/webm".to_string() } else { "audio/mp4".to_string() };
         let bitrate = st.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(128000);
-        candidates.push((bitrate, url, "audio/mp4".to_string()));
+        // Prioritize WebM/Opus (YouTube standard format, identical to Liner app)
+        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
+        candidates.push((rank_score, url, mime_type));
     }
 
     candidates.sort_by(|a, b| match quality {
@@ -1566,24 +1599,24 @@ async fn probe_invidious_node(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !mime_full.starts_with("audio/") {
-            continue;
-        }
+        let is_webm = mime_full.contains("webm") || mime_full.contains("opus");
         let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
-        if !is_mp4 {
+        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
             continue;
         }
         let url = match fmt.get("url").and_then(|v| v.as_str()) {
             Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
             _ => continue,
         };
+        let mime_type = if is_webm { "audio/webm".to_string() } else { "audio/mp4".to_string() };
         let bitrate = fmt
             .get("bitrate")
             .and_then(|v| v.as_str())
             .and_then(|s| s.parse::<i64>().ok())
             .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
             .unwrap_or(128000);
-        candidates.push((bitrate, url, "audio/mp4".to_string()));
+        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
+        candidates.push((rank_score, url, mime_type));
     }
     candidates.sort_by(|a, b| match quality {
         "saver" => a.0.cmp(&b.0),
@@ -2027,11 +2060,11 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
     }
 
     if outcome.timed_out {
-        format!("yt-dlp ({label}) timed out downloading M4A audio")
+        format!("yt-dlp ({label}) timed out downloading audio")
     } else if let Some(code) = outcome.exit_code {
-        format!("yt-dlp ({label}) exited with code {code} without a complete M4A file")
+        format!("yt-dlp ({label}) exited with code {code} without a complete audio file")
     } else {
-        format!("yt-dlp ({label}) failed without a complete M4A file")
+        format!("yt-dlp ({label}) failed without a complete audio file")
     }
 }
 
@@ -2046,11 +2079,11 @@ async fn try_ytdlp_download(
     );
     let bin_path = bin_res?;
 
-    // Strictly 1 single audio-only M4A format across all tracks (never muxing, never webm/opus, never video)
+    // Prioritize WebM/Opus (YouTube's native high-fidelity audio stream, identical to Liner app)
     let format_selector = match quality {
-        "saver" => "bestaudio[ext=m4a][abr<=96][protocol!*=m3u8]/bestaudio[ext=m4a][abr<=96]/bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
-        "balanced" => "bestaudio[ext=m4a][abr<=160][protocol!*=m3u8]/bestaudio[ext=m4a][abr<=160]/bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
-        _ => "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        "saver" => "bestaudio[ext=webm][abr<=96]/bestaudio[abr<=96]/bestaudio[ext=webm]/bestaudio/best",
+        "balanced" => "bestaudio[ext=webm][abr<=160]/bestaudio[abr<=160]/bestaudio[ext=webm]/bestaudio/best",
+        _ => "bestaudio[ext=webm]/bestaudio[acodec=opus]/bestaudio/best",
     };
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -2137,8 +2170,9 @@ async fn try_ytdlp_download(
     if att1.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
-                if is_complete_m4a_container(&bytes) {
-                    return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
+                if is_valid_audio_payload(&bytes) {
+                    let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
+                    return Ok((bytes, mime, "yt-dlp".to_string()));
                 }
             }
         }
@@ -2159,8 +2193,9 @@ async fn try_ytdlp_download(
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
-                if is_complete_m4a_container(&bytes) {
-                    return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
+                if is_valid_audio_payload(&bytes) {
+                    let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
+                    return Ok((bytes, mime, "yt-dlp".to_string()));
                 }
             }
         }
@@ -2181,8 +2216,9 @@ async fn try_ytdlp_download(
             if att3.success {
                 if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                     if let Ok(bytes) = fs::read(&target_file) {
-                        if is_complete_m4a_container(&bytes) {
-                            return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
+                        if is_valid_audio_payload(&bytes) {
+                            let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
+                            return Ok((bytes, mime, "yt-dlp".to_string()));
                         }
                     }
                 }
@@ -2315,7 +2351,10 @@ async fn try_invidious_fallback_download(
         .collect();
 
     match race_download_candidates(dl_client, racers, 22).await {
-        Ok((bytes, provider)) => Some((bytes, "audio/mp4".to_string(), provider)),
+        Ok((bytes, provider)) => {
+            let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
+            Some((bytes, mime, provider))
+        }
         Err(_) => None,
     }
 }
@@ -2464,26 +2503,27 @@ pub async fn vault_download_liked_audio(
     let audio_dir = cache_sub_dir("audio")?;
     consolidate_audio_cache(&audio_dir);
 
-    // Return immediately if canonical encrypted file exists AND contains a complete M4A audio container
+    // Return immediately if canonical encrypted file exists AND contains a complete audio container
     let canonical_path = audio_dir.join(format!("track_{id}.enc"));
     if canonical_path.is_file() {
         let mut is_valid_existing = false;
         if let Ok(blob) = fs::read(&canonical_path) {
             if let Ok(master_key) = load_or_create_master_key() {
                 if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
-                    if is_complete_m4a_container(&plaintext) {
+                    if is_valid_audio_payload(&plaintext) {
                         is_valid_existing = true;
                         cleanup_other_audio_files(&audio_dir, id);
+                        let detected_mime = sniff_audio_mime(&plaintext, None);
                         return Ok(DownloadAudioResult {
                             encrypted_bytes: blob.len() as u64,
-                            mime_type: "audio/mp4".to_string(),
+                            mime_type: detected_mime,
                             provider: "local_cache".to_string(),
                         });
                     }
                 }
             }
         }
-        // Self-heal any truncated/half-saved/non-M4A .enc cache file from previous runs by removing it
+        // Self-heal any truncated/half-saved cache file from previous runs by removing it
         if !is_valid_existing {
             let _ = fs::remove_file(&canonical_path);
         }
@@ -2505,7 +2545,7 @@ pub async fn vault_download_liked_audio(
                 &dl_client,
                 &proxy_stream,
                 true,
-                Some("audio/mp4"),
+                Some("audio/webm"),
                 None,
                 None,
                 None,
@@ -2516,14 +2556,14 @@ pub async fn vault_download_liked_audio(
                 let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
                 return Ok(DownloadAudioResult {
                     encrypted_bytes,
-                    mime_type: "audio/mp4".to_string(),
+                    mime_type: mime,
                     provider: "custom_proxy".to_string(),
                 });
             }
         }
     }
 
-    // 2. Primary yt-dlp + Deno single-format M4A downloader (no android_vr spoofing)
+    // 2. Primary yt-dlp + Deno WebM/Opus audio downloader (no android_vr spoofing)
     let mut failures: Vec<String> = Vec::new();
     let ytdlp_setup_client = build_binary_download_client()?;
     match try_ytdlp_download(&ytdlp_setup_client, id, &quality_val).await {
@@ -2531,7 +2571,7 @@ pub async fn vault_download_liked_audio(
             let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
             return Ok(DownloadAudioResult {
                 encrypted_bytes,
-                mime_type: "audio/mp4".to_string(),
+                mime_type: mime,
                 provider,
             });
         }
@@ -2559,10 +2599,11 @@ pub async fn vault_download_liked_audio(
         if !piped_racers.is_empty() {
             match race_download_candidates(&dl_client, piped_racers, 25).await {
                 Ok((bytes, provider)) => {
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+                    let detected_mime = sniff_audio_mime(&bytes, Some("audio/webm"));
+                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &detected_mime)?;
                     return Ok(DownloadAudioResult {
                         encrypted_bytes,
-                        mime_type: "audio/mp4".to_string(),
+                        mime_type: detected_mime,
                         provider,
                     });
                 }
@@ -2570,23 +2611,24 @@ pub async fn vault_download_liked_audio(
             }
         }
 
-        if let Some((bytes, _mime, provider)) =
+        if let Some((bytes, mime, provider)) =
             try_invidious_fallback_download(&mirror_client, &dl_client, id, &quality_val).await
         {
-            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
+            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
             return Ok(DownloadAudioResult {
                 encrypted_bytes,
-                mime_type: "audio/mp4".to_string(),
+                mime_type: mime,
                 provider,
             });
         }
     }
 
     let detail = if failures.is_empty() {
-        "M4A audio stream unavailable from yt-dlp".to_string()
+        "Audio stream unavailable for offline download".to_string()
     } else {
         failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
     };
+    Err(detail)
     Err(detail)
 }
 

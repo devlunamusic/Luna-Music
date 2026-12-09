@@ -344,7 +344,7 @@ export async function downloadAndCacheTrackAudio(
       return {
         ok: true,
         encryptedBytes: res.encrypted_bytes,
-        mimeType: res.mime_type || 'audio/mp4',
+        mimeType: res.mime_type || 'audio/webm',
         provider: res.provider,
       };
     } catch (nativeErr) {
@@ -355,23 +355,24 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via NewPipe / Innertube M4A stream proxy
+  // Web preview fallback via stream proxy (accepts WebM or M4A)
   const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
       ok: false,
-      error: blobRes.error || 'M4A audio stream unavailable for offline download',
+      error: blobRes.error || 'Audio stream unavailable for offline download',
     };
   }
   const bytes = new Uint8Array(blobRes.buffer);
-  if (!isValidM4aAudioPayload(bytes)) {
+  if (!isValidAudioPayload(bytes)) {
     return {
       ok: false,
-      error: 'Audio stream response was not a valid M4A container',
+      error: 'Audio stream response was not a valid audio container',
     };
   }
-  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, 'audio/mp4');
-  return { ok: true, encryptedBytes, mimeType: 'audio/mp4', provider: 'newpipe_m4a' };
+  const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/webm');
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
+  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
 }
 
 export async function readEncryptedAudio(

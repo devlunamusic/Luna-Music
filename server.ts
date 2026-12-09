@@ -764,12 +764,18 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
         .filter((s) => {
           if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
           const mime = (s.mimeType || '').toLowerCase();
-          return (mime.includes('mp4') || mime.includes('m4a')) && isAllowedUpstreamAudioUrl(s.url, configuredBase);
+          return (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) && isAllowedUpstreamAudioUrl(s.url, configuredBase);
         })
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        .sort((a, b) => {
+          const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+          const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+          return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+        });
 
       const best = streams[0];
       if (best?.url) {
+        const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
+        const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
         return {
           videoId,
           title: json.title || 'Unknown Track',
@@ -777,13 +783,13 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
           durationSeconds: json.duration || 0,
           thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: best.url,
-          mimeType: best.mimeType || 'audio/mp4',
+          mimeType: resolvedMime,
           bitrate: best.bitrate || 128000,
           playbackMode: 'direct',
           provider: node.name,
           candidates: streams.slice(0, 4).map((s) => ({
             url: s.url!,
-            mimeType: s.mimeType || 'audio/mp4',
+            mimeType: (s.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
             bitrate: s.bitrate || 128000,
           })),
         };
@@ -973,13 +979,18 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
             const mime = (f.mimeType || '').toLowerCase();
-            const isM4a = mime.startsWith('audio/mp4') || mime.startsWith('audio/m4a') || mime.includes('mp4a') || f.itag === 141 || f.itag === 140 || f.itag === 139;
-            return mime.startsWith('audio/') && isM4a && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+            return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
           })
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+          .sort((a, b) => {
+            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+          });
 
         const best = audio[0];
         if (!best?.url) throw new Error('No direct audio URL');
+        const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
+        const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
         return {
           videoId,
           title: pj.videoDetails?.title || 'Unknown Track',
@@ -987,13 +998,13 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
           durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: best.url,
-          mimeType: 'audio/mp4',
+          mimeType: resolvedMime,
           bitrate: best.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: ic.name,
           candidates: audio.slice(0, 4).map((f) => ({
             url: f.url!,
-            mimeType: 'audio/mp4',
+            mimeType: (f.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
             bitrate: f.bitrate || 128000,
             userAgent: ic.ua,
           })),
