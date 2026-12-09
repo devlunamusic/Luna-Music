@@ -1155,21 +1155,25 @@ fn is_googlevideo_url(parsed: &reqwest::Url) -> bool {
 }
 
 fn url_with_query_range(parsed: &reqwest::Url, start: u64, end: u64) -> reqwest::Url {
-    let mut cloned = parsed.clone();
-    let existing: Vec<(String, String)> = parsed
-        .query_pairs()
-        .filter(|(k, _)| k != "range")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    {
-        let mut qp = cloned.query_pairs_mut();
-        qp.clear();
-        for (k, v) in existing {
-            qp.append_pair(&k, &v);
+    let raw = parsed.as_str();
+    let base = if let Some(q_idx) = raw.find('?') {
+        let (prefix, query_with_q) = raw.split_at(q_idx);
+        let query = &query_with_q[1..];
+        let filtered: Vec<&str> = query
+            .split('&')
+            .filter(|part| !part.starts_with("range=") && !part.is_empty())
+            .collect();
+        if filtered.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}?{}", filtered.join("&"))
         }
-        qp.append_pair("range", &format!("{start}-{end}"));
-    }
-    cloned
+    } else {
+        raw.to_string()
+    };
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let with_range = format!("{base}{sep}range={start}-{end}");
+    reqwest::Url::parse(&with_range).unwrap_or_else(|_| parsed.clone())
 }
 
 async fn download_audio_googlevideo_chunked(
@@ -1325,8 +1329,7 @@ async fn download_audio_googlevideo_chunked(
 
 fn is_terminal_url_failure(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("403")
-        || lower.contains("404")
+    lower.contains("404")
         || lower.contains("410")
         || lower.contains("timed out")
         || lower.contains("content-type")
@@ -2053,7 +2056,7 @@ async fn race_download_candidates(
         let tx_clone = tx.clone();
         let h = tokio::spawn(async move {
             let mut last_err = String::new();
-            for (url, mime, content_len) in racer.urls.into_iter().take(2) {
+            for (url, mime, content_len) in racer.urls.into_iter().take(3) {
                 if validate_external_url(&url, false).is_err() {
                     continue;
                 }
@@ -2424,7 +2427,7 @@ pub async fn vault_download_liked_audio(
                     attach_web_origin: Some(primary_prof.attach_web_origin),
                     urls: candidates
                         .into_iter()
-                        .take(2)
+                        .take(3)
                         .map(|c| (c.url, c.mime_type, c.content_length))
                         .collect(),
                 };
@@ -2478,7 +2481,7 @@ pub async fn vault_download_liked_audio(
                         attach_web_origin: Some(prof.attach_web_origin),
                         urls: candidates
                             .into_iter()
-                            .take(2)
+                            .take(3)
                             .map(|c| (c.url, c.mime_type, c.content_length))
                             .collect(),
                     });
