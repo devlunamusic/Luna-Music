@@ -136,22 +136,22 @@ export interface VaultStats {
 
 export interface AppSettings {
   offlineMode: boolean;
-  autoCacheLiked: boolean;
   audioQuality: 'best' | 'balanced' | 'saver';
   downloadQuality?: 'best' | 'balanced' | 'saver';
   skipSilence?: boolean;
   autoMix?: boolean;
+  echoOnStop?: boolean;
+  echoStyle?: 'subtle' | 'studio' | 'deep';
+  /** @deprecated Legacy field kept for seamless settings migration */
   fadeOutOnStop?: boolean;
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;
   proxyServerUrl?: string;
   downloadLimitGb?: 2 | 5 | 20 | null;
-  signOutDownloadBehavior?: 'ask' | 'remove' | 'keep';
   maxCacheLimitGb?: 1 | 3 | 10 | null;
   showCachedInLibrary?: boolean;
   theme?: 'dark' | 'midnight' | 'solar' | 'synth';
-  liquidGlassStyle?: boolean;
   miniplayer?: boolean;
   fullplayer?: boolean;
 }

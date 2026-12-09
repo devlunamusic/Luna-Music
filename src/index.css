@@ -6,6 +6,43 @@
   --font-mono: "Inter", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
 }
 
+:root,
+[data-theme='dark'] {
+  --luna-canvas: #000000;
+  --luna-surface: #121212;
+  --luna-surface-hover: #181818;
+  --luna-surface-elevated: #1f1f1f;
+  --luna-accent: #e4f0cc;
+  --luna-border: rgba(255, 255, 255, 0.08);
+}
+
+[data-theme='midnight'] {
+  --luna-canvas: #050811;
+  --luna-surface: #0d1322;
+  --luna-surface-hover: #131c31;
+  --luna-surface-elevated: #1a243d;
+  --luna-accent: #bfdbfe;
+  --luna-border: rgba(148, 163, 184, 0.14);
+}
+
+[data-theme='solar'] {
+  --luna-canvas: #0c0906;
+  --luna-surface: #17120c;
+  --luna-surface-hover: #201911;
+  --luna-surface-elevated: #2a2117;
+  --luna-accent: #fde68a;
+  --luna-border: rgba(251, 191, 36, 0.12);
+}
+
+[data-theme='synth'] {
+  --luna-canvas: #090611;
+  --luna-surface: #130e20;
+  --luna-surface-hover: #1b142d;
+  --luna-surface-elevated: #241b3b;
+  --luna-accent: #ddd6fe;
+  --luna-border: rgba(192, 132, 252, 0.14);
+}
+
 @layer base {
   html,
   body,
@@ -16,7 +53,7 @@
     padding: 0;
     overflow: hidden;
     overscroll-behavior: none;
-    background-color: #000000;
+    background-color: var(--luna-canvas);
     color: #ffffff;
     font-family: var(--font-sans);
     letter-spacing: 0.01em;

@@ -49,6 +49,7 @@ interface PlayerBarProps {
   isLiked: boolean;
   downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
+  allowFullplayer?: boolean;
   queueOpen: boolean;
   nowPlayingOpen: boolean;
   onTogglePlay: () => void;
@@ -149,6 +150,7 @@ export function PlayerBar({
   isLiked,
   downloadEntry,
   monochromeArtwork,
+  allowFullplayer = true,
   queueOpen,
   nowPlayingOpen,
   onTogglePlay,
@@ -212,11 +214,11 @@ export function PlayerBar({
   return (
     <footer
       onClick={() => {
-        if (currentTrack) onToggleNowPlaying();
+        if (currentTrack && allowFullplayer) onToggleNowPlaying();
       }}
-      title={currentTrack ? 'Open Fullplayer & Lyrics' : undefined}
-      className={`h-[74px] px-4 bg-[#121212] rounded-xl grid grid-cols-[1.05fr_1.5fr_1.05fr] items-center gap-4 shrink-0 relative ${
-        currentTrack ? 'cursor-pointer hover:bg-[#161616] transition-colors' : ''
+      title={currentTrack && allowFullplayer ? 'Open Fullplayer & Lyrics' : undefined}
+      className={`h-[74px] px-5 grid grid-cols-[1.05fr_1.5fr_1.05fr] items-center gap-4 shrink-0 relative transition-all duration-200 rounded-xl bg-[var(--luna-surface)] border border-transparent ${
+        currentTrack && allowFullplayer ? 'cursor-pointer hover:bg-[var(--luna-surface-hover)]' : ''
       }`}
     >
       {/* Left: Cover + Auto-Marquee Title/Artist + Inline Heart */}
@@ -328,7 +330,7 @@ export function PlayerBar({
             }}
             disabled={!currentTrack}
             aria-label={isPlaying ? 'Pause' : 'Play'}
-            className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center hover:bg-zinc-200 disabled:opacity-30 transition-transform active:scale-95 cursor-pointer"
+            className="w-9 h-9 rounded-full bg-white text-black hover:bg-zinc-200 flex items-center justify-center disabled:opacity-30 transition-all active:scale-95 cursor-pointer"
           >
             {isBuffering ? (
               <span className="w-3.5 h-3.5 border-2 border-black border-t-transparent rounded-full animate-spin" />
@@ -408,7 +410,7 @@ export function PlayerBar({
             }}
             className="flex-1 h-4 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
           >
-            <div className="w-full h-1 bg-[#2E2E2E] rounded-full overflow-hidden">
+            <div className="w-full h-1 rounded-full overflow-hidden bg-[#2E2E2E]">
               <div
                 className="h-full bg-white transition-[width] duration-75"
                 style={{ width: `${Math.round(progressRatio * 1000) / 10}%` }}
@@ -569,7 +571,7 @@ export function PlayerBar({
             }}
             className="w-20 h-5 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
           >
-            <div className="w-full h-1 bg-[#2E2E2E] rounded-full overflow-hidden">
+            <div className="w-full h-1 rounded-full overflow-hidden bg-[#2E2E2E]">
               <div
                 className="h-full bg-white transition-[width] duration-75"
                 style={{ width: `${Math.round(volume * 100)}%` }}
@@ -579,20 +581,22 @@ export function PlayerBar({
         </div>
 
         {/* 5. Open Fullplayer Button */}
-        <button
-          type="button"
-          onClick={onToggleNowPlaying}
-          disabled={!currentTrack}
-          title={nowPlayingOpen ? 'Close Fullplayer' : 'Open Fullplayer'}
-          aria-label={nowPlayingOpen ? 'Close Fullplayer' : 'Open Fullplayer'}
-          className="w-7 h-7 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white disabled:opacity-30 cursor-pointer transition-colors"
-        >
-          <OpenFullplayerIcon />
-        </button>
+        {allowFullplayer && (
+          <button
+            type="button"
+            onClick={onToggleNowPlaying}
+            disabled={!currentTrack}
+            title={nowPlayingOpen ? 'Close Fullplayer' : 'Open Fullplayer'}
+            aria-label={nowPlayingOpen ? 'Close Fullplayer' : 'Open Fullplayer'}
+            className="w-7 h-7 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white disabled:opacity-30 cursor-pointer transition-colors"
+          >
+            <OpenFullplayerIcon />
+          </button>
+        )}
 
         {/* Equalizer Floating Popover */}
         {activePopover === 'eq' && (
-          <div className="absolute right-0 bottom-14 w-72 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-2xl p-4 z-50">
+          <div className="absolute right-0 bottom-16 w-72 rounded-2xl shadow-2xl p-4 z-50 bg-[#1A1A1A] border border-white/10">
             <div className="flex items-center justify-between mb-3">
               <span className="text-xs font-semibold text-white">5-Band Equalizer</span>
               <button
@@ -650,7 +654,7 @@ export function PlayerBar({
 
         {/* Speed Adjustment Floating Popover */}
         {activePopover === 'speed' && (
-          <div className="absolute right-8 bottom-14 w-48 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-2xl p-2 z-50">
+          <div className="absolute right-8 bottom-16 w-48 rounded-2xl shadow-2xl p-2 z-50 bg-[#1A1A1A] border border-white/10">
             <p className="px-2 py-1 text-[11px] font-medium text-[#9E9E9E]">Playback Speed</p>
             <div className="grid grid-cols-3 gap-1 mt-1">
               {SPEED_OPTIONS.map((rate) => {

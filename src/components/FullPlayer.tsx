@@ -506,12 +506,12 @@ export function FullPlayer({
                 setAmbientCandidateIdx((prev) => prev + 1);
               }
             }}
-            className={`w-full h-full object-cover scale-125 blur-[90px] opacity-65 ${
-              monochromeArtwork ? 'grayscale' : 'saturate-125'
+            className={`w-full h-full object-cover scale-125 blur-[92px] opacity-80 ${
+              monochromeArtwork ? 'grayscale' : 'saturate-150'
             }`}
           />
         )}
-        <div className="absolute inset-0 bg-gradient-to-br from-black/50 via-[#16120E]/55 to-black/75" />
+        <div className="absolute inset-0 bg-gradient-to-br from-black/30 via-[#16120E]/40 to-black/65" />
       </div>
 
       {/* Upper Action Bar */}
@@ -522,14 +522,14 @@ export function FullPlayer({
           onClick={onClose}
           title="Collapse to Miniplayer"
           aria-label="Collapse full player"
-          className="w-8 h-8 rounded-lg bg-black/25 hover:bg-black/45 flex items-center justify-center text-white/85 hover:text-white transition-colors cursor-pointer"
+          className="w-8 h-8 rounded-lg bg-black/25 hover:bg-black/45 flex items-center justify-center text-white/90 hover:text-white transition-all cursor-pointer"
         >
           <ChevronDown className="w-4 h-4" />
         </button>
 
         {/* Top-Center Lyrics Provider & Offset Bar */}
         <div className="relative">
-          <div className="h-9 px-3 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 flex items-center gap-2.5 text-xs text-white/90 shadow-lg">
+          <div className="h-9 px-3.5 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 flex items-center gap-2.5 text-xs text-white/90 shadow-lg">
             <span
               title="Lyrics Provider: LRCLIB"
               className="flex items-center gap-2 font-medium text-white whitespace-nowrap"
@@ -599,7 +599,7 @@ export function FullPlayer({
             onClick={() => void minimizeAppWindow(onClose)}
             title="Minimize"
             aria-label="Minimize"
-            className="w-7 h-6 rounded flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="w-7 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white cursor-pointer"
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
@@ -608,7 +608,7 @@ export function FullPlayer({
             onClick={() => void toggleMaximizeAppWindow()}
             title="Maximize"
             aria-label="Maximize"
-            className="w-7 h-6 rounded flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="w-7 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white cursor-pointer"
           >
             <Square className="w-3 h-3" />
           </button>
@@ -617,7 +617,7 @@ export function FullPlayer({
             onClick={() => void closeAppWindow(onClose)}
             title="Close"
             aria-label="Close"
-            className="w-7 h-6 rounded flex items-center justify-center text-white/75 hover:text-white hover:bg-white/10 cursor-pointer"
+            className="w-7 h-6 rounded hover:bg-white/10 flex items-center justify-center text-white/75 hover:text-white cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -725,7 +725,7 @@ export function FullPlayer({
                             ? 'Downloaded offline'
                             : 'Download track for offline'
                       }
-                      className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                      className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-all cursor-pointer ${
                         isFullyDownloaded
                           ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
                           : isDownloading
@@ -749,7 +749,7 @@ export function FullPlayer({
                   onClick={() => onToggleLike(currentTrack)}
                   title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
                   aria-label={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
-                  className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-all cursor-pointer ${
                     isLiked
                       ? 'bg-white/20 text-white hover:bg-white/30'
                       : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
@@ -808,7 +808,7 @@ export function FullPlayer({
             </div>
 
             {/* Transport Row */}
-            <div className="flex items-center justify-center gap-6 mt-4">
+            <div className="flex items-center justify-center gap-6 mt-4 transition-all">
               <button
                 type="button"
                 onClick={onToggleShuffle}
@@ -833,7 +833,7 @@ export function FullPlayer({
                 type="button"
                 onClick={onTogglePlay}
                 aria-label={isPlaying ? 'Pause' : 'Play'}
-                className="w-12 h-12 rounded-full flex items-center justify-center text-white hover:scale-105 active:scale-95 transition-transform cursor-pointer"
+                className="w-12 h-12 rounded-full flex items-center justify-center text-white hover:scale-105 active:scale-95 transition-all cursor-pointer"
               >
                 {isBuffering ? (
                   <span className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
@@ -871,7 +871,7 @@ export function FullPlayer({
                 type="button"
                 onClick={() => onVolume(volume > 0 ? 0 : 0.8)}
                 aria-label={volume === 0 ? 'Unmute' : 'Mute'}
-                className="text-white/80 hover:text-white cursor-pointer shrink-0"
+                className="w-7 h-7 flex items-center justify-center text-white/80 hover:text-white cursor-pointer shrink-0"
               >
                 {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>

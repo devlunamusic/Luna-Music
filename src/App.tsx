@@ -119,22 +119,21 @@ import {
 
 const DEFAULT_SETTINGS: AppSettings = {
   offlineMode: false,
-  autoCacheLiked: false,
   audioQuality: 'best',
   downloadQuality: 'best',
   skipSilence: true,
   autoMix: false,
+  echoOnStop: true,
+  echoStyle: 'studio',
   fadeOutOnStop: true,
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
   proxyServerUrl: '',
   downloadLimitGb: 2,
-  signOutDownloadBehavior: 'keep',
   maxCacheLimitGb: 1,
   showCachedInLibrary: true,
   theme: 'dark',
-  liquidGlassStyle: true,
   miniplayer: true,
   fullplayer: true,
 };
@@ -702,7 +701,6 @@ export default function App() {
   vaultStatsRef.current = vaultStats;
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [signOutPromptOpen, setSignOutPromptOpen] = useState(false);
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
   const queueSuggestSeqRef = useRef(0);
   const queueSuggestAbortRef = useRef<AbortController | null>(null);
@@ -950,7 +948,18 @@ export default function App() {
           getVaultStats(),
         ]);
         if (!active) return;
-        if (savedSettings) setSettings({ ...DEFAULT_SETTINGS, ...savedSettings });
+        if (savedSettings) {
+          const {
+            liquidGlassStyle: _legacyGlass,
+            fadeOutOnStop: legacyFadeOut,
+            ...cleanSavedSettings
+          } = savedSettings as AppSettings & {
+            liquidGlassStyle?: unknown;
+            fadeOutOnStop?: boolean;
+          };
+          const migratedEcho = cleanSavedSettings.echoOnStop ?? legacyFadeOut ?? true;
+          setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings, echoOnStop: migratedEcho });
+        }
         setVaultStats(stats);
 
         const baseDownloads = Array.isArray(savedDownloads) ? savedDownloads : [];
@@ -2601,29 +2610,10 @@ export default function App() {
     await refreshVaultStats();
   }, [refreshVaultStats]);
 
-  const executeSignOut = useCallback(
-    async (removeDownloads: boolean) => {
-      setSignOutPromptOpen(false);
-      if (removeDownloads) {
-        await handleRemoveDownloads();
-      }
-      await signOut(auth);
-      await refreshVaultStats();
-    },
-    [handleRemoveDownloads, refreshVaultStats]
-  );
-
   const handleSignOut = useCallback(async () => {
-    const behavior = settings.signOutDownloadBehavior ?? 'keep';
-    const hasDownloads =
-      (vaultStatsRef.current?.cached_tracks ?? 0) > 0 ||
-      downloadedEntries.length > 0;
-    if (behavior === 'ask' && hasDownloads) {
-      setSignOutPromptOpen(true);
-      return;
-    }
-    await executeSignOut(behavior === 'remove');
-  }, [downloadedEntries.length, executeSignOut, settings.signOutDownloadBehavior]);
+    await signOut(auth);
+    await refreshVaultStats();
+  }, [refreshVaultStats]);
 
   const handleUpdateDisplayName = useCallback(
     async (newName: string) => {
@@ -2780,10 +2770,19 @@ export default function App() {
     setAuthModalOpen(false);
   }, []);
 
+  useEffect(() => {
+    if (settings.fullplayer === false && nowPlayingOpen) {
+      setNowPlayingOpen(false);
+    }
+  }, [settings.fullplayer, nowPlayingOpen]);
+
   const activeAlert = player.playbackError || notice;
 
   return (
-    <div className="fixed inset-0 w-full h-full bg-black text-white flex p-2 gap-2 overflow-hidden">
+    <div
+      data-theme={settings.theme || 'dark'}
+      className="fixed inset-0 w-full h-full bg-[var(--luna-canvas)] text-white flex p-2 gap-2 overflow-hidden transition-colors duration-200"
+    >
       {/* Hidden YouTube Audio Bridge */}
       <div
         aria-hidden="true"
@@ -2936,7 +2935,7 @@ export default function App() {
         </header>
 
         <div className="flex-1 flex min-h-0 gap-2 overflow-hidden">
-          <div className="flex-1 flex flex-col min-w-0 bg-[#121212] rounded-xl overflow-hidden relative">
+          <div className="flex-1 flex flex-col min-w-0 bg-[var(--luna-surface)] rounded-xl overflow-hidden relative transition-colors duration-200">
             {activeAlert && (
               <div className="px-6 py-2.5 bg-[#1A1A1A] border-b border-white/10 flex items-center justify-between gap-4 text-xs text-zinc-200 shrink-0">
                 <span className="flex items-center gap-2">
@@ -3200,6 +3199,11 @@ export default function App() {
                   <SettingsPage
                     settings={settings}
                     onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+                    onResetSettings={() => setSettings(DEFAULT_SETTINGS)}
+                    eqPreset={player.eqPreset}
+                    onApplyEqPreset={player.applyEqPreset}
+                    playbackRate={player.playbackRate}
+                    onSetPlaybackRate={player.setPlaybackRate}
                     vaultStats={vaultStats}
                     apiStatus={apiStatus}
                     onRefreshStats={() => void refreshVaultStats()}
@@ -3230,7 +3234,7 @@ export default function App() {
 
           {/* Optional Right Queue Panel */}
           {queueOpen && (
-            <aside className="w-[290px] bg-[#121212] rounded-xl p-4 flex flex-col gap-3 shrink-0 overflow-hidden">
+            <aside className="w-[290px] rounded-xl bg-[var(--luna-surface)] p-4 flex flex-col gap-3 shrink-0 overflow-hidden transition-colors duration-200">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-white">Queue</h2>
                 <button
@@ -3283,46 +3287,53 @@ export default function App() {
         </div>
 
         {/* Floating Ash-Gray Miniplayer */}
-        <PlayerBar
-          currentTrack={player.currentTrack}
-          isPlaying={player.isPlaying}
-          isBuffering={player.isBuffering}
-          currentTime={player.currentTime}
-          duration={player.duration}
-          volume={player.volume}
-          playbackRate={player.playbackRate}
-          eqPreset={player.eqPreset}
-          eqGains={player.eqGains}
-          playbackOrigin={player.playbackOrigin}
-          shuffle={player.shuffle}
-          repeat={player.repeat}
-          isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
-          downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
-          monochromeArtwork={settings.monochromeArtwork}
-          queueOpen={queueOpen}
-          nowPlayingOpen={nowPlayingOpen}
-          onTogglePlay={player.togglePlay}
-          onPrev={player.prevTrack}
-          onNext={player.nextTrack}
-          onSeek={player.seek}
-          onVolume={player.setVolume}
-          onSetPlaybackRate={player.setPlaybackRate}
-          onApplyEqPreset={player.applyEqPreset}
-          onSetEqBand={player.setEqBand}
-          onToggleShuffle={() => player.setShuffle((s) => !s)}
-          onCycleRepeat={() =>
-            player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
-          }
-          onToggleLike={handleToggleLike}
-          onDownloadTrack={handleDownloadTrack}
-          onOpenSettings={() => {
-            setNowPlayingOpen(false);
-            navigateToPage('settings');
-          }}
-          onToggleQueue={() => setQueueOpen((q) => !q)}
-          onToggleNowPlaying={() => setNowPlayingOpen((n) => !n)}
-          onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
-        />
+        {(settings.miniplayer ?? true) && (
+          <PlayerBar
+            currentTrack={player.currentTrack}
+            isPlaying={player.isPlaying}
+            isBuffering={player.isBuffering}
+            currentTime={player.currentTime}
+            duration={player.duration}
+            volume={player.volume}
+            playbackRate={player.playbackRate}
+            eqPreset={player.eqPreset}
+            eqGains={player.eqGains}
+            playbackOrigin={player.playbackOrigin}
+            shuffle={player.shuffle}
+            repeat={player.repeat}
+            isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
+            downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
+            monochromeArtwork={settings.monochromeArtwork}
+            allowFullplayer={settings.fullplayer ?? true}
+            queueOpen={queueOpen}
+            nowPlayingOpen={nowPlayingOpen}
+            onTogglePlay={player.togglePlay}
+            onPrev={player.prevTrack}
+            onNext={player.nextTrack}
+            onSeek={player.seek}
+            onVolume={player.setVolume}
+            onSetPlaybackRate={player.setPlaybackRate}
+            onApplyEqPreset={player.applyEqPreset}
+            onSetEqBand={player.setEqBand}
+            onToggleShuffle={() => player.setShuffle((s) => !s)}
+            onCycleRepeat={() =>
+              player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
+            }
+            onToggleLike={handleToggleLike}
+            onDownloadTrack={handleDownloadTrack}
+            onOpenSettings={() => {
+              setNowPlayingOpen(false);
+              navigateToPage('settings');
+            }}
+            onToggleQueue={() => setQueueOpen((q) => !q)}
+            onToggleNowPlaying={() => {
+              if (settings.fullplayer !== false) {
+                setNowPlayingOpen((n) => !n);
+              }
+            }}
+            onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
+          />
+        )}
       </div>
 
       {/* Desktop Auto-Update Banner */}
@@ -3337,7 +3348,7 @@ export default function App() {
 
       {/* Fullscreen Fullplayer with LRCLIB Synced Lyrics */}
       <FullPlayer
-        isOpen={nowPlayingOpen}
+        isOpen={(settings.fullplayer ?? true) && nowPlayingOpen}
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
         isBuffering={player.isBuffering}
@@ -3365,48 +3376,6 @@ export default function App() {
         onDownloadTrack={handleDownloadTrack}
         onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
       />
-
-      {signOutPromptOpen && (
-        <div
-          className="fixed inset-0 z-[75] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Sign out downloads confirmation"
-        >
-          <div className="w-full max-w-sm rounded-2xl bg-[#161616] border border-white/10 p-6 shadow-2xl flex flex-col gap-4">
-            <div>
-              <h2 className="text-base font-semibold text-white">Downloads when you sign out</h2>
-              <p className="text-xs text-zinc-400 mt-1.5 leading-relaxed">
-                You have downloaded tracks stored locally on this device. Would you like to keep
-                them playable offline or remove them before signing out?
-              </p>
-            </div>
-            <div className="flex flex-col gap-2">
-              <button
-                type="button"
-                onClick={() => void executeSignOut(false)}
-                className="h-9 px-4 rounded-xl bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
-              >
-                Keep downloads &amp; sign out
-              </button>
-              <button
-                type="button"
-                onClick={() => void executeSignOut(true)}
-                className="h-9 px-4 rounded-xl bg-[#242424] hover:bg-[#2E2E2E] text-xs font-medium text-white transition-colors cursor-pointer"
-              >
-                Remove downloads &amp; sign out
-              </button>
-              <button
-                type="button"
-                onClick={() => setSignOutPromptOpen(false)}
-                className="h-9 px-4 rounded-xl text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

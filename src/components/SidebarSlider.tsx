@@ -104,7 +104,7 @@ export function SidebarSlider({
   return (
     <aside
       aria-label="Primary navigation"
-      className="h-full w-[46px] bg-black flex flex-col justify-between items-center pt-0 pb-0 shrink-0 select-none"
+      className="h-full w-[48px] flex flex-col justify-between items-center shrink-0 select-none transition-all duration-200 bg-[var(--luna-canvas)] pt-0 pb-0"
     >
       {/* Top App Icon + Nav Rail */}
       <div className="flex flex-col items-center gap-2.5 w-full">
@@ -136,7 +136,7 @@ export function SidebarSlider({
                   title={item.label}
                   aria-label={item.label}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
                     isActive
                       ? 'bg-[#1F1F1F] text-white'
                       : 'text-[#9E9E9E] hover:text-white hover:bg-[#161616]'
@@ -152,7 +152,7 @@ export function SidebarSlider({
                     title="Downloads"
                     aria-label="Downloads"
                     aria-current={!searchOpen && activePage === 'downloads' ? 'page' : undefined}
-                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
+                    className={`w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
                       !searchOpen && activePage === 'downloads'
                         ? 'bg-[#1F1F1F] text-white'
                         : 'text-[#9E9E9E] hover:text-white hover:bg-[#161616]'
@@ -169,7 +169,7 @@ export function SidebarSlider({
 
 
       {/* Bottom-left User Profile Slot aligned horizontally with the 74px floating miniplayer */}
-      <div className="h-[74px] w-full flex items-center justify-center shrink-0">
+      <div className="w-full h-[74px] flex items-center justify-center shrink-0">
         <button
           type="button"
           onClick={onToggleProfile}

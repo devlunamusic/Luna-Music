@@ -5,6 +5,7 @@ import {
   Database,
   Download,
   Folder,
+  Globe,
   HardDrive,
   Info,
   Loader2,
@@ -12,6 +13,7 @@ import {
   Palette,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -19,15 +21,27 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
 import type { ApiStatus, AppSettings, VaultStats } from '../../types/music';
 import { formatBytes } from '../../utils/format';
 
-type SettingsSectionId = 'account' | 'playback' | 'appearance' | 'storage' | 'about';
+type SettingsSectionId =
+  | 'account'
+  | 'playback'
+  | 'appearance'
+  | 'storage'
+  | 'network'
+  | 'about';
 
 interface SettingsPageProps {
   settings: AppSettings;
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
+  onResetSettings?: () => void;
+  eqPreset?: EqPresetId;
+  onApplyEqPreset?: (preset: Exclude<EqPresetId, 'custom'>) => void;
+  playbackRate?: number;
+  onSetPlaybackRate?: (rate: number) => void;
   vaultStats: VaultStats | null;
   apiStatus: ApiStatus | null;
   onRefreshStats: () => void;
@@ -68,7 +82,8 @@ const NAV_GROUPS: NavGroup[] = [
       {
         id: 'account',
         label: 'Account',
-        keywords: 'account profile email password google login sign out sync',
+        keywords:
+          'account profile email password google login sign out sync',
         icon: UserIcon,
       },
     ],
@@ -79,7 +94,8 @@ const NAV_GROUPS: NavGroup[] = [
       {
         id: 'playback',
         label: 'Playback',
-        keywords: 'playback streaming audio quality bitrate download quality skip silence auto mix fade out normalization sound level transitions',
+        keywords:
+          'playback streaming audio quality bitrate download quality skip silence auto mix fade out echo out delay tail equalizer eq speed normalization sound level transitions',
         icon: Play,
       },
     ],
@@ -90,7 +106,8 @@ const NAV_GROUPS: NavGroup[] = [
       {
         id: 'appearance',
         label: 'Appearance',
-        keywords: 'appearance grayscale monochrome artwork cover theme visual',
+        keywords:
+          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual',
         icon: Palette,
       },
     ],
@@ -101,13 +118,22 @@ const NAV_GROUPS: NavGroup[] = [
       {
         id: 'storage',
         label: 'Cache & Storage',
-        keywords: 'cache storage vault aes encrypt download liked songs folder path verify purge',
+        keywords:
+          'cache storage vault aes encrypt download limit folder path verify purge',
         icon: Database,
+      },
+      {
+        id: 'network',
+        label: 'Network & Proxy',
+        keywords:
+          'network proxy custom server routing preset piped innertube stream bypass',
+        icon: Globe,
       },
       {
         id: 'about',
         label: 'About',
-        keywords: 'about luna music runtime cipher engine version update updates auto-update',
+        keywords:
+          'about luna music runtime cipher engine version update updates reset defaults',
         icon: Info,
       },
     ],
@@ -119,8 +145,21 @@ const SECTION_META: Record<SettingsSectionId, { title: string }> = {
   playback: { title: 'Playback' },
   appearance: { title: 'Appearance' },
   storage: { title: 'Cache & Storage' },
+  network: { title: 'Network & Proxy' },
   about: { title: 'About' },
 };
+
+const PLAYBACK_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const;
+
+const PRESET_OPTIONS: Array<{
+  id: AppSettings['instancePreset'];
+  label: string;
+}> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'piped_private', label: 'Private' },
+  { id: 'piped_kavin', label: 'Kavin' },
+  { id: 'piped_adminforge', label: 'Ducks' },
+];
 
 function ToggleSwitch({
   checked,
@@ -139,7 +178,7 @@ function ToggleSwitch({
       aria-label={label}
       onClick={onToggle}
       className={`w-11 h-6 rounded-full p-0.5 transition-colors duration-150 shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 ${
-        checked ? 'bg-[#E4F0CC]' : 'bg-[#2C2C2C]'
+        checked ? 'bg-[var(--luna-accent)]' : 'bg-[#2C2C2C]'
       }`}
     >
       <span
@@ -154,6 +193,11 @@ function ToggleSwitch({
 export function SettingsPage({
   settings,
   onUpdateSettings,
+  onResetSettings,
+  eqPreset = 'flat',
+  onApplyEqPreset,
+  playbackRate = 1,
+  onSetPlaybackRate,
   vaultStats,
   apiStatus: _apiStatus,
   onRefreshStats,
@@ -183,11 +227,19 @@ export function SettingsPage({
   const [purging, setPurging] = useState(false);
   const [confirmRemoveDownloads, setConfirmRemoveDownloads] = useState(false);
   const [removingDownloads, setRemovingDownloads] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
+  const [proxyDraft, setProxyDraft] = useState(settings.proxyServerUrl || '');
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxyNotice, setProxyNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setProxyDraft(settings.proxyServerUrl || '');
+  }, [settings.proxyServerUrl]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -256,7 +308,9 @@ export function SettingsPage({
       await sendPasswordResetEmail(auth, user.email);
       setAccountNotice(`Password reset link sent to ${user.email}.`);
     } catch (err) {
-      setAccountNotice(err instanceof Error ? err.message : 'Unable to send password reset email.');
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to send password reset email.'
+      );
     } finally {
       setAccountBusy(false);
     }
@@ -273,14 +327,65 @@ export function SettingsPage({
     }
   };
 
-  const isGoogleUser = Boolean(user?.providerData?.some((p) => p.providerId === 'google.com'));
+  const handleSaveProxy = async (runTest: boolean) => {
+    const trimmed = proxyDraft.trim().replace(/\/+$/, '');
+    if (!trimmed) {
+      onUpdateSettings({ proxyServerUrl: '' });
+      setProxyNotice('Cleared custom proxy URL. Using built-in native endpoints.');
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        setProxyNotice('Proxy URL must begin with https:// or http://');
+        return;
+      }
+    } catch {
+      setProxyNotice('Enter a valid proxy URL (for example https://your-server.app)');
+      return;
+    }
+
+    const cleanUrl = parsed.origin;
+    setProxyDraft(cleanUrl);
+    onUpdateSettings({ proxyServerUrl: cleanUrl });
+
+    if (!runTest) {
+      setProxyNotice(`Saved stream proxy: ${cleanUrl}`);
+      return;
+    }
+
+    setProxyTesting(true);
+    setProxyNotice(null);
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 6000);
+    try {
+      const resp = await fetch(`${cleanUrl}/api/newpipe/status`, {
+        signal: controller.signal,
+      });
+      if (resp.ok) {
+        setProxyNotice(`Connected to proxy server (${cleanUrl})`);
+      } else {
+        setProxyNotice(`Saved proxy, but server returned HTTP ${resp.status}`);
+      }
+    } catch {
+      setProxyNotice('Saved proxy, but connection test timed out or was unreachable.');
+    } finally {
+      window.clearTimeout(timer);
+      setProxyTesting(false);
+    }
+  };
+
+  const isGoogleUser = Boolean(
+    user?.providerData?.some((p) => p.providerId === 'google.com')
+  );
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
   const avatarInitial = displayName.charAt(0).toUpperCase();
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
-  const cacheBytes =
-    vaultStats?.cache_bytes ?? Math.max(0, totalBytes - audioBytes);
+  const cacheBytes = vaultStats?.cache_bytes ?? Math.max(0, totalBytes - audioBytes);
   const totalBytesFormatted = formatBytes(totalBytes);
   const [totalNumberPart, totalUnitPart = ''] = totalBytesFormatted.split(' ');
   const cachedTracksCount = vaultStats?.cached_tracks ?? 0;
@@ -306,7 +411,11 @@ export function SettingsPage({
   const meta = SECTION_META[effectiveSection];
 
   useEffect(() => {
-    if (effectiveSection !== 'storage' || typeof navigator === 'undefined' || !navigator.storage?.estimate) {
+    if (
+      effectiveSection !== 'storage' ||
+      typeof navigator === 'undefined' ||
+      !navigator.storage?.estimate
+    ) {
       return;
     }
     let active = true;
@@ -314,7 +423,11 @@ export function SettingsPage({
       .estimate()
       .then((est) => {
         if (!active) return;
-        if (typeof est.quota === 'number' && typeof est.usage === 'number' && est.quota > est.usage) {
+        if (
+          typeof est.quota === 'number' &&
+          typeof est.usage === 'number' &&
+          est.quota > est.usage
+        ) {
           setFreeStorageBytes(est.quota - est.usage);
         }
       })
@@ -326,7 +439,11 @@ export function SettingsPage({
 
   const downloadLimitGb =
     settings.downloadLimitGb === undefined ? 2 : settings.downloadLimitGb;
+  const maxCacheLimitGb =
+    settings.maxCacheLimitGb === undefined ? 1 : settings.maxCacheLimitGb;
   const showCachedInLibrary = settings.showCachedInLibrary ?? true;
+  const echoOnStopEnabled = settings.echoOnStop ?? settings.fadeOutOnStop ?? true;
+  const echoStyle = settings.echoStyle || 'studio';
 
   const downloadLimitHint =
     downloadLimitGb === 2
@@ -337,10 +454,19 @@ export function SettingsPage({
           ? 'About 6,100 songs. Downloading pauses when full.'
           : 'No storage limit for offline downloads.';
 
+  const cacheLimitHint =
+    maxCacheLimitGb === 1
+      ? 'Up to 1 GB reserved for artwork, lyrics, and recent artwork buffers.'
+      : maxCacheLimitGb === 3
+        ? 'Up to 3 GB reserved for artwork and lyrics cache.'
+        : maxCacheLimitGb === 10
+          ? 'Up to 10 GB reserved for artwork and lyrics cache.'
+          : 'No storage cap on temporary artwork and lyrics cache.';
+
   return (
-    <div className="h-full flex flex-col md:flex-row overflow-hidden bg-[#121212]">
+    <div className="h-full flex flex-col md:flex-row overflow-hidden bg-[var(--luna-surface)] transition-colors duration-200">
       {/* Left Settings Sidebar */}
-      <aside className="w-full md:w-[232px] lg:w-[248px] bg-[#0D0D0D] border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col shrink-0">
+      <aside className="w-full md:w-[232px] lg:w-[248px] bg-[var(--luna-canvas)]/65 border-b md:border-b-0 md:border-r border-white/[0.06] flex flex-col shrink-0">
         <div className="p-3 pb-2">
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -389,8 +515,8 @@ export function SettingsPage({
                       onClick={() => setActiveSection(item.id)}
                       className={`h-9 px-2.5 rounded-lg flex items-center gap-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                         active
-                          ? 'bg-[#202020] text-white'
-                          : 'text-zinc-400 hover:text-white hover:bg-[#161616]'
+                          ? 'bg-[var(--luna-surface-elevated)] text-white'
+                          : 'text-zinc-400 hover:text-white hover:bg-white/[0.04]'
                       }`}
                     >
                       <Icon className="w-4 h-4 shrink-0" />
@@ -516,7 +642,9 @@ export function SettingsPage({
                             <Database className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-white">Personal Cloud Sync</p>
+                            <p className="text-sm font-medium text-white">
+                              Personal Cloud Sync
+                            </p>
                           </div>
                         </div>
                         <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
@@ -525,8 +653,6 @@ export function SettingsPage({
                       </div>
                     </div>
                   </section>
-
-
 
                   <div className="pt-2 flex justify-center">
                     <button
@@ -547,7 +673,8 @@ export function SettingsPage({
                   <div>
                     <p className="text-base font-medium text-white">Sign in to Luna Music</p>
                     <p className="text-xs text-zinc-400 mt-1 max-w-md">
-                      Sign in to like songs, create or import playlists, and sync your library across sessions.
+                      Sign in to like songs, create or import playlists, and sync your library
+                      across sessions.
                     </p>
                   </div>
                   <button
@@ -566,14 +693,14 @@ export function SettingsPage({
           {effectiveSection === 'playback' && (
             <section className="divide-y divide-white/[0.06]">
               {/* Preferred Audio Quality */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                 <div>
                   <p className="text-sm font-medium text-white">Preferred Audio Quality</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
                     Bitrate target for online streaming
                   </p>
                 </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
                   {(['best', 'balanced', 'saver'] as const).map((q) => (
                     <button
                       key={q}
@@ -592,14 +719,14 @@ export function SettingsPage({
               </div>
 
               {/* Preferred Download Quality */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
+              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                 <div>
-                  <p className="text-sm font-medium text-white">Prefered Download Quality</p>
+                  <p className="text-sm font-medium text-white">Preferred Download Quality</p>
                   <p className="text-xs text-zinc-400 mt-0.5">
                     Bitrate target when saving and downloading songs for offline playback
                   </p>
                 </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
                   {(['best', 'balanced', 'saver'] as const).map((q) => (
                     <button
                       key={q}
@@ -616,6 +743,64 @@ export function SettingsPage({
                   ))}
                 </div>
               </div>
+
+              {/* Equalizer Preset */}
+              {onApplyEqPreset && (
+                <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                  <div>
+                    <p className="text-sm font-medium text-white">Equalizer Preset</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      5-band EQ profile synced with the miniplayer controls
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
+                    {(
+                      Object.keys(EQ_PRESETS) as Array<Exclude<EqPresetId, 'custom'>>
+                    ).map((id) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onApplyEqPreset(id)}
+                        className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                          eqPreset === id
+                            ? 'bg-[#2A2A2A] text-white font-medium'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {EQ_PRESETS[id].label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Playback Speed */}
+              {onSetPlaybackRate && (
+                <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                  <div>
+                    <p className="text-sm font-medium text-white">Playback Speed</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Default tempo multiplier for active playback
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                    {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                      <button
+                        key={rate}
+                        type="button"
+                        onClick={() => onSetPlaybackRate(rate)}
+                        className={`px-3 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                          Math.abs(playbackRate - rate) < 0.01
+                            ? 'bg-[#2A2A2A] text-white font-medium'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {rate}x
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Skip Silence */}
               <div className="px-1 py-4 flex items-center justify-between gap-4">
@@ -651,21 +836,54 @@ export function SettingsPage({
                 />
               </div>
 
-              {/* Fade Out */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-white">Fade Out</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Will give a fade out transition for the song when it clicks to stop
-                  </p>
+              {/* Fade Out & Echo Effect */}
+              <div className="px-1 py-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-medium text-white">Fade Out &amp; Echo Effect</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Smoothly fades out the track while carrying a warm echo tail when stopping or
+                      pausing playback
+                    </p>
+                  </div>
+                  <ToggleSwitch
+                    checked={echoOnStopEnabled}
+                    label="Toggle Fade Out and Echo Effect"
+                    onToggle={() =>
+                      onUpdateSettings({
+                        echoOnStop: !echoOnStopEnabled,
+                      })
+                    }
+                  />
                 </div>
-                <ToggleSwitch
-                  checked={settings.fadeOutOnStop ?? true}
-                  label="Toggle Fade Out"
-                  onToggle={() =>
-                    onUpdateSettings({ fadeOutOnStop: !(settings.fadeOutOnStop ?? true) })
-                  }
-                />
+
+                {echoOnStopEnabled && (
+                  <div className="flex items-center justify-between gap-4 pt-1 flex-wrap sm:flex-nowrap">
+                    <span className="text-xs text-zinc-400">Echo Tail Style</span>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                      {(
+                        [
+                          { id: 'subtle', label: 'Subtle' },
+                          { id: 'studio', label: 'Studio' },
+                          { id: 'deep', label: 'Deep' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onUpdateSettings({ echoStyle: opt.id })}
+                          className={`px-3 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                            echoStyle === opt.id
+                              ? 'bg-[#2A2A2A] text-white font-medium'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Audio Normalization */}
@@ -696,14 +914,14 @@ export function SettingsPage({
               <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Theme</h3>
                 <div className="divide-y divide-white/[0.06]">
-                  <div className="px-1 py-4 flex items-center justify-between gap-4">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                     <div>
                       <p className="text-sm font-medium text-white">Color Theme</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Choose visual color palette for the app
+                        Choose visual color palette for the app shell and panels
                       </p>
                     </div>
-                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06]">
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
                       {(['dark', 'midnight', 'solar', 'synth'] as const).map((t) => (
                         <button
                           key={t}
@@ -723,37 +941,41 @@ export function SettingsPage({
                 </div>
               </section>
 
-              {/* Liquid Glass Style Sub-Settings */}
+              {/* Artwork Styling */}
               <section className="flex flex-col gap-1">
-                <h3 className="text-sm font-semibold text-white px-1">Liquid Glass Style</h3>
+                <h3 className="text-sm font-semibold text-white px-1">
+                  Artwork
+                </h3>
                 <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
-                      <p className="text-sm font-medium text-white">Translucent Glass Effect</p>
+                      <p className="text-sm font-medium text-white">Monochrome Artwork</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Enable frosted glass blur styling for panels and overlays
+                        Display album and track covers in clean grayscale across the interface
                       </p>
                     </div>
                     <ToggleSwitch
-                      checked={settings.liquidGlassStyle ?? true}
-                      label="Toggle Liquid Glass Style"
+                      checked={settings.monochromeArtwork}
+                      label="Toggle Monochrome Artwork"
                       onToggle={() =>
-                        onUpdateSettings({ liquidGlassStyle: !(settings.liquidGlassStyle ?? true) })
+                        onUpdateSettings({
+                          monochromeArtwork: !settings.monochromeArtwork,
+                        })
                       }
                     />
                   </div>
                 </div>
               </section>
 
-              {/* Miniplayer Sub-Settings */}
+              {/* Player Layout Surfaces */}
               <section className="flex flex-col gap-1">
-                <h3 className="text-sm font-semibold text-white px-1">Miniplayer</h3>
+                <h3 className="text-sm font-semibold text-white px-1">Player Controls</h3>
                 <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">Floating Miniplayer</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Keep floating playback bar accessible across pages
+                        Keep the bottom playback bar visible across pages
                       </p>
                     </div>
                     <ToggleSwitch
@@ -764,18 +986,14 @@ export function SettingsPage({
                       }
                     />
                   </div>
-                </div>
-              </section>
 
-              {/* Fullplayer Sub-Settings */}
-              <section className="flex flex-col gap-1">
-                <h3 className="text-sm font-semibold text-white px-1">Fullplayer</h3>
-                <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
-                      <p className="text-sm font-medium text-white">Immersive Fullplayer View</p>
+                      <p className="text-sm font-medium text-white">
+                        Immersive Fullplayer View
+                      </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Enable full-screen immersive artwork view mode
+                        Allow expanding tracks into fullscreen artwork &amp; synced lyrics view
                       </p>
                     </div>
                     <ToggleSwitch
@@ -847,7 +1065,9 @@ export function SettingsPage({
                     title="Inspect local encrypted vault folder"
                     aria-label="Inspect local encrypted vault folder"
                     className={`p-1 rounded-md transition-colors cursor-pointer ${
-                      vaultPanelOpen ? 'text-white bg-white/10' : 'text-zinc-400 hover:text-white'
+                      vaultPanelOpen
+                        ? 'text-white bg-white/10'
+                        : 'text-zinc-400 hover:text-white'
                     }`}
                   >
                     <Folder className="w-4 h-4" />
@@ -861,20 +1081,25 @@ export function SettingsPage({
                         <Download className="w-4 h-4" />
                       </div>
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-white">Offline downloads &amp; mode</p>
+                        <p className="text-sm font-medium text-white">
+                          Offline downloads &amp; mode
+                        </p>
                         <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
-                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} downloaded · play from cache offline
+                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} downloaded
+                          · play from cache offline
                         </p>
                       </div>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
-                      <span className="px-3.5 py-1.5 rounded-full bg-[#262626] text-xs font-medium font-mono tabular-nums text-zinc-200 whitespace-nowrap">
+                      <span className="text-xs font-medium font-mono tabular-nums text-zinc-300 whitespace-nowrap">
                         {formatBytes(audioBytes)}
                       </span>
                       <ToggleSwitch
                         checked={settings.offlineMode}
                         label="Toggle Offline Mode"
-                        onToggle={() => onUpdateSettings({ offlineMode: !settings.offlineMode })}
+                        onToggle={() =>
+                          onUpdateSettings({ offlineMode: !settings.offlineMode })
+                        }
                       />
                     </div>
                   </div>
@@ -962,7 +1187,9 @@ export function SettingsPage({
                     title="Inspect local cache path & integrity"
                     aria-label="Inspect local cache path and integrity"
                     className={`p-1 rounded-md transition-colors cursor-pointer ${
-                      vaultPanelOpen ? 'text-white bg-white/10' : 'text-zinc-400 hover:text-white'
+                      vaultPanelOpen
+                        ? 'text-white bg-white/10'
+                        : 'text-zinc-400 hover:text-white'
                     }`}
                   >
                     <Folder className="w-4 h-4" />
@@ -972,19 +1199,56 @@ export function SettingsPage({
                 <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-white">Songs, lyrics and artwork</p>
+                      <p className="text-sm font-medium text-white">
+                        Songs, lyrics and artwork
+                      </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
                         Saved while you listen. Luna gets them again when needed.
                       </p>
                     </div>
-                    <span className="px-3.5 py-1.5 rounded-full bg-[#262626] text-xs font-medium font-mono tabular-nums text-zinc-200 whitespace-nowrap shrink-0">
+                    <span className="text-xs font-medium font-mono tabular-nums text-zinc-300 whitespace-nowrap shrink-0">
                       {formatBytes(cacheBytes)}
                     </span>
                   </div>
 
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Max cache limit</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">{cacheLimitHint}</p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-xl bg-[#222222] shrink-0">
+                      {(
+                        [
+                          { label: '1 GB', value: 1 },
+                          { label: '3 GB', value: 3 },
+                          { label: '10 GB', value: 10 },
+                          { label: 'No limit', value: null },
+                        ] as const
+                      ).map((opt) => {
+                        const active = maxCacheLimitGb === opt.value;
+                        return (
+                          <button
+                            key={opt.label}
+                            type="button"
+                            onClick={() => onUpdateSettings({ maxCacheLimitGb: opt.value })}
+                            className={`px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#383838] text-white font-medium'
+                                : 'text-zinc-300 hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div className="min-w-0">
-                      <p className="text-sm font-medium text-white">Show cached songs in library</p>
+                      <p className="text-sm font-medium text-white">
+                        Show cached songs in library
+                      </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
                         When off, they appear only in offline mode.
                       </p>
@@ -1035,14 +1299,16 @@ export function SettingsPage({
 
                     <div className="px-1 py-4 flex items-center justify-between gap-4">
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-white">Encryption &amp; Key Storage</p>
+                        <p className="text-sm font-medium text-white">
+                          Encryption &amp; Key Storage
+                        </p>
                         <p className="text-xs text-zinc-400 mt-0.5 truncate">
                           {vaultStats?.key_storage || 'Hardware / Non-extractable Key'}
                           {' · '}
                           {cachedArtworkCount} artwork · {cachedLyricsCount} lyrics
                         </p>
                       </div>
-                      <span className="px-3 py-1 rounded-full bg-[#262626] text-xs font-mono text-zinc-200 whitespace-nowrap shrink-0">
+                      <span className="text-xs font-mono text-zinc-300 whitespace-nowrap shrink-0">
                         AES-256-GCM
                       </span>
                     </div>
@@ -1100,12 +1366,95 @@ export function SettingsPage({
             </div>
           )}
 
+          {/* NETWORK & PROXY SECTION */}
+          {effectiveSection === 'network' && (
+            <section className="divide-y divide-white/[0.06]">
+              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                <div>
+                  <p className="text-sm font-medium text-white">Stream Routing Preset</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Select preferred mirror priority for fallback streaming and downloads
+                  </p>
+                </div>
+                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                  {PRESET_OPTIONS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ instancePreset: p.id })}
+                      className={`px-3 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                        settings.instancePreset === p.id
+                          ? 'bg-[#2A2A2A] text-white font-medium'
+                          : 'text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="px-1 py-4 flex flex-col gap-3">
+                <div>
+                  <p className="text-sm font-medium text-white">Custom Stream Proxy URL</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    Route both homepage feeds and offline downloads through your own Luna proxy
+                    instance
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+                  <input
+                    type="url"
+                    value={proxyDraft}
+                    onChange={(e) => setProxyDraft(e.target.value)}
+                    placeholder="https://your-luna-proxy.example.com"
+                    aria-label="Custom Stream Proxy URL"
+                    className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#1A1A1A] border border-white/[0.08] text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
+                  />
+                  <button
+                    type="button"
+                    disabled={proxyTesting}
+                    onClick={() => void handleSaveProxy(true)}
+                    className="h-9 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                  >
+                    {proxyTesting ? 'Testing…' : 'Save & Test'}
+                  </button>
+                  {(settings.proxyServerUrl || proxyDraft) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProxyDraft('');
+                        onUpdateSettings({ proxyServerUrl: '' });
+                        setProxyNotice('Cleared custom proxy URL. Using native endpoints.');
+                      }}
+                      className="h-9 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+
+                {proxyNotice && (
+                  <p className="text-xs text-zinc-300 flex items-center gap-2">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
+                    <span>{proxyNotice}</span>
+                  </p>
+                )}
+              </div>
+            </section>
+          )}
+
           {/* ABOUT SECTION */}
           {effectiveSection === 'about' && (
             <div className="flex flex-col gap-6">
               <div className="px-1 py-2 flex items-start gap-4">
                 <div className="w-12 h-12 rounded-xl bg-[#242424] border border-white/[0.06] flex items-center justify-center shrink-0">
-                  <img src="/luna-icon.ico" alt="Luna Music" className="w-7 h-7 object-contain" />
+                  <img
+                    src="/luna-icon.ico"
+                    alt="Luna Music"
+                    className="w-7 h-7 object-contain"
+                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-3">
@@ -1120,9 +1469,9 @@ export function SettingsPage({
                     </span>
                   </div>
                   <p className="text-xs text-zinc-400 leading-relaxed mt-2">
-                    Luna Music is a dark desktop music player built for distraction-free listening,
-                    live YouTube Music streaming, synchronized lyrics, cloud-synced playlists, and
-                    encrypted offline playback.
+                    Luna Music is a dark desktop music player built for distraction-free
+                    listening, live YouTube Music streaming, synchronized lyrics, cloud-synced
+                    playlists, and encrypted offline playback.
                   </p>
                 </div>
               </div>
@@ -1187,8 +1536,50 @@ export function SettingsPage({
 
                 <div className="px-1 py-4 flex items-center justify-between gap-4">
                   <p className="text-sm font-medium text-white">Streaming Backend</p>
-                  <p className="text-xs text-zinc-300">Youtube Music</p>
+                  <p className="text-xs text-zinc-300">YouTube Music</p>
                 </div>
+
+                {onResetSettings && (
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-white">Reset Preferences</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Restore playback, appearance, and storage settings to defaults
+                      </p>
+                    </div>
+                    {!confirmReset ? (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmReset(true)}
+                        className="h-8 px-3.5 rounded-lg border border-white/10 hover:border-white/20 hover:bg-white/5 text-xs font-medium text-zinc-300 hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reset Settings</span>
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="text-xs text-zinc-400">Reset all settings?</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onResetSettings();
+                            setConfirmReset(false);
+                          }}
+                          className="h-8 px-3 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
+                        >
+                          Confirm
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmReset(false)}
+                          className="h-8 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
             </div>
           )}
