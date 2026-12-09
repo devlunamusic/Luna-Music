@@ -1263,12 +1263,14 @@ async fn download_audio_googlevideo_chunked(
                     break;
                 };
                 let expected_len = e_incl - s + 1;
-                let chunk_url = url_with_query_range(&base_url, s as u64, e_incl as u64);
                 let mut fetched: Option<Vec<u8>> = None;
                 let mut last_err = String::new();
 
                 for attempt in 0..2 {
-                    let mut req = c.get(chunk_url.clone()).header("Accept", "*/*");
+                    let mut req = c
+                        .get(base_url.clone())
+                        .header("Accept", "*/*")
+                        .header("Range", format!("bytes={s}-{e_incl}"));
                     if let Some(ref ua) = ua_w {
                         req = req.header("User-Agent", ua);
                     }
