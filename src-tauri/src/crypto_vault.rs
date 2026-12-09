@@ -2629,7 +2629,6 @@ pub async fn vault_download_liked_audio(
         failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
     };
     Err(detail)
-    Err(detail)
 }
 
 #[tauri::command]
