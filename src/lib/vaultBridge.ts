@@ -8,13 +8,7 @@ import type {
   VaultStats,
 } from '../types/music';
 import { getStreamAudioBlob } from './apiClient';
-import {
-  getCapturedTrackAudio,
-  captureTrackAudioInApp,
-  setCapturedTrackAudio,
-  hasCapturedTrackAudio,
-  clearCapturedTrackAudio,
-} from './inAppAudioCapture';
+
 import {
   stripTopicSuffix,
   unwrapImageProxyUrl,
@@ -335,40 +329,6 @@ export async function downloadAndCacheTrackAudio(
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
 
-  // 1. Instant save from in-memory stream capture (e.g. while or after playing the track in-app)
-  const inMem = getCapturedTrackAudio(cleanId);
-  if (inMem && isValidAudioPayload(inMem.bytes)) {
-    try {
-      const encryptedBytes = await storeEncryptedAudio(cleanId, inMem.bytes, inMem.mimeType);
-      return {
-        ok: true,
-        encryptedBytes,
-        mimeType: inMem.mimeType,
-        provider: 'inapp_stream_memory',
-      };
-    } catch {
-      // continue to in-app stream capture
-    }
-  }
-
-  // 2. Direct In-App Stream Capture (executes in frontend webview context with browser TLS and cookies)
-  try {
-    const inApp = await captureTrackAudioInApp(cleanId, preset, customProxyUrl);
-    if (inApp.ok && inApp.bytes && isValidAudioPayload(inApp.bytes)) {
-      const resolvedMime = inApp.mimeType || 'audio/mp4';
-      const encryptedBytes = await storeEncryptedAudio(cleanId, inApp.bytes, resolvedMime);
-      return {
-        ok: true,
-        encryptedBytes,
-        mimeType: resolvedMime,
-        provider: inApp.provider || 'inapp_stream_capture',
-      };
-    }
-  } catch {
-    // continue to desktop native / proxy fallback
-  }
-
-  // 3. Desktop Tauri native download fallback (if available)
   if (isTauriRuntime()) {
     try {
       const res = await invoke<{
@@ -388,35 +348,33 @@ export async function downloadAndCacheTrackAudio(
         mimeType: res.mime_type || 'audio/mp4',
         provider: res.provider,
       };
-    } catch {
-      // Continue to stream proxy fallback
+    } catch (nativeErr) {
+      return {
+        ok: false,
+        error: nativeErr instanceof Error ? nativeErr.message : String(nativeErr),
+      };
     }
   }
 
-  // 4. Web preview fallback via stream proxy (accepts WebM or M4A)
+  // Web preview fallback via stream proxy (accepts WebM or M4A)
   const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
-  if (blobRes.ok && blobRes.buffer) {
-    const bytes = new Uint8Array(blobRes.buffer);
-    if (isValidAudioPayload(bytes)) {
-      const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
-      const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
-      return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
-    }
+  if (!blobRes.ok || !blobRes.buffer) {
+    return {
+      ok: false,
+      error: blobRes.error || 'Audio stream unavailable for offline download',
+    };
   }
-
-  return {
-    ok: false,
-    error: 'Audio stream could not be captured. Play the song once in the player to capture it live for offline mode.',
-  };
+  const bytes = new Uint8Array(blobRes.buffer);
+  if (!isValidAudioPayload(bytes)) {
+    return {
+      ok: false,
+      error: 'Audio stream response was not a valid audio container',
+    };
+  }
+  const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
+  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
 }
-
-export {
-  getCapturedTrackAudio,
-  setCapturedTrackAudio,
-  hasCapturedTrackAudio,
-  clearCapturedTrackAudio,
-  captureTrackAudioInApp,
-};
 
 export async function readEncryptedAudio(
   trackId: string

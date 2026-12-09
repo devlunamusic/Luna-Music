@@ -1,11 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getStreamInfo } from '../lib/apiClient';
-import {
-  captureTrackAudioInApp,
-  isValidAudioPayload,
-  readEncryptedAudio,
-  sniffAudioMime,
-} from '../lib/vaultBridge';
+import { isValidAudioPayload, readEncryptedAudio, sniffAudioMime } from '../lib/vaultBridge';
 import type { AppSettings, Track } from '../types/music';
 
 declare global {
@@ -1352,13 +1347,6 @@ export function useAudioPlayer(
           applyHtml5ResumeSeek(deck.audio, resumeAt);
           await deck.audio.play();
           if (seq !== playSeqRef.current) return;
-
-          // In-App Stream Capture: pre-capture active stream to memory in background
-          void captureTrackAudioInApp(
-            track.id,
-            settingsRef.current.instancePreset,
-            settingsRef.current.proxyServerUrl
-          ).catch(() => {});
 
           if (resumeAt > 0 && Math.abs((deck.audio.currentTime || 0) - resumeAt) > 1.5) {
             try {

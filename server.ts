@@ -879,6 +879,37 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
       },
     },
     {
+      name: 'ytm_ios',
+      id: '5',
+      version: '20.11.6',
+      ua: 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
+      useMusicHost: true,
+      client: {
+        clientName: 'IOS',
+        clientVersion: '20.11.6',
+        deviceMake: 'Apple',
+        deviceModel: 'iPhone16,2',
+        osName: 'iPhone',
+        osVersion: '18.3.2.22D82',
+      },
+    },
+    {
+      name: 'ytm_android',
+      id: '3',
+      version: '20.10.38',
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+      useMusicHost: true,
+      client: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        deviceMake: 'Google',
+        deviceModel: 'Pixel 8',
+        osName: 'Android',
+        osVersion: '14',
+        androidSdkVersion: 34,
+      },
+    },
+    {
       name: 'innertube_android',
       id: '3',
       version: '20.10.38',
@@ -912,17 +943,26 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
   try {
     const resolved = await Promise.any(
       innertubeClients.map(async (ic) => {
+        const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
+        const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
+        const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
+
         let clientVisitorData = '';
         try {
+          const vdHeaders: Record<string, string> = {
+            'Content-Type': 'application/json',
+            'User-Agent': ic.ua,
+            'X-Goog-Api-Format-Version': '2',
+          };
+          if (useMusicHost) {
+            vdHeaders['Origin'] = 'https://music.youtube.com';
+            vdHeaders['Referer'] = 'https://music.youtube.com/';
+          }
           const vdResp = await fetch(
-            `https://youtubei.googleapis.com/youtubei/v1/visitor_id?key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`,
+            `${apiOrigin}/youtubei/v1/visitor_id?${keyQuery}`,
             {
               method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'User-Agent': ic.ua,
-                'X-Goog-Api-Format-Version': '2',
-              },
+              headers: vdHeaders,
               body: JSON.stringify({
                 context: { client: { ...ic.client, hl: 'en', gl: 'US' } },
               }),
@@ -944,10 +984,14 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
           'X-YouTube-Client-Name': ic.id,
           'X-YouTube-Client-Version': ic.version,
         };
+        if (useMusicHost) {
+          headers['Origin'] = 'https://music.youtube.com';
+          headers['Referer'] = 'https://music.youtube.com/';
+        }
         if (clientVisitorData) headers['X-Goog-Visitor-Id'] = clientVisitorData;
 
         const resp = await fetch(
-          `https://youtubei.googleapis.com/youtubei/v1/player?key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`,
+          `${apiOrigin}/youtubei/v1/player?${keyQuery}`,
           {
             method: 'POST',
             headers,
@@ -982,9 +1026,10 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
             return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
           })
           .sort((a, b) => {
-            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+            const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
+            const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
+            if (isMp4A !== isMp4B) return isMp4B ? 1 : -1;
+            return (b.bitrate || 0) - (a.bitrate || 0);
           });
 
         const best = audio[0];
