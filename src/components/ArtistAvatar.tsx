@@ -6,6 +6,7 @@ import {
   readCachedArtistImageUrl,
   saveCachedArtistImageUrl,
 } from '../lib/vaultBridge';
+import { cleanArtistLookupName } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 
 interface ArtistAvatarProps {
@@ -21,10 +22,7 @@ export function ArtistAvatar({
   className = 'w-5 h-5 rounded-full',
   monochrome = false,
 }: ArtistAvatarProps) {
-  const cleanArtist = artist
-    .split(/[,&]/)[0]
-    .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-    .trim();
+  const cleanArtist = cleanArtistLookupName(artist);
 
   const artistCacheKey = deriveArtistCacheKey(cleanArtist) || undefined;
   const [avatarUrl, setAvatarUrl] = useState<string>(() => {
@@ -54,6 +52,9 @@ export function ArtistAvatar({
       return;
     }
 
+    // Clear previous track's artist image immediately while resolving the new artist
+    setAvatarUrl('');
+
     let active = true;
     void (async () => {
       const offlineImg = await readCachedArtistImageUrl(cleanArtist);
@@ -68,12 +69,16 @@ export function ArtistAvatar({
       }
       try {
         const data = await getArtistImage(cleanArtist);
-        if (!active || !data.url) return;
+        if (!active) return;
+        if (!data.url) {
+          setAvatarUrl('');
+          return;
+        }
         artistCache.set(cleanArtist, data.url);
         setAvatarUrl(data.url);
         void saveCachedArtistImageUrl(cleanArtist, data.url);
       } catch {
-        // ignore network lookup failure
+        if (active) setAvatarUrl('');
       }
     })();
 
@@ -90,6 +95,7 @@ export function ArtistAvatar({
       alt={artist}
       className={className}
       monochrome={monochrome}
+      variant="avatar"
     />
   );
 }

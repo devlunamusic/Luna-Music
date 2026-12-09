@@ -8,7 +8,12 @@ import type {
   PlaylistSummary,
   Track,
 } from '../types/music';
-import { stripTopicSuffix, upgradeAvatarUrl, upgradeThumbnailUrl } from '../utils/format';
+import {
+  cleanArtistLookupName,
+  stripTopicSuffix,
+  upgradeAvatarUrl,
+  upgradeThumbnailUrl,
+} from '../utils/format';
 import {
   fetchArtistDetailsNative,
   fetchHomeFeedNative,
@@ -946,10 +951,7 @@ export async function getArtistImage(
   artist: string,
   customProxyUrl?: string
 ): Promise<{ url: string }> {
-  const clean = artist
-    .split(/[,&]/)[0]
-    .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-    .trim();
+  const clean = cleanArtistLookupName(artist);
 
   if (!clean || /^(unknown artist|various artists|artist)$/i.test(clean)) {
     return { url: '' };

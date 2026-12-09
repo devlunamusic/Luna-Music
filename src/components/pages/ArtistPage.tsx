@@ -18,7 +18,9 @@ import type {
   Track,
   UserPlaylist,
 } from '../../types/music';
-import { stripTopicSuffix } from '../../utils/format';
+import { deriveArtistCacheKey } from '../../lib/vaultBridge';
+import { cleanArtistLookupName, stripTopicSuffix } from '../../utils/format';
+import { ArtistAvatar } from '../ArtistAvatar';
 import { ArtworkImage } from '../ArtworkImage';
 
 interface ArtistPageProps {
@@ -167,14 +169,18 @@ export function ArtistPage({
                 {details?.thumbnail ? (
                   <ArtworkImage
                     src={details.thumbnail}
+                    cacheKey={deriveArtistCacheKey(cleanArtistLookupName(displayTitle)) || undefined}
                     alt={displayTitle}
                     className="w-full h-full object-cover"
                     monochrome={monochromeArtwork}
+                    variant="avatar"
                   />
                 ) : (
-                  <div className="w-full h-full flex items-center justify-center text-zinc-500">
-                    <UserIcon className="w-12 h-12" />
-                  </div>
+                  <ArtistAvatar
+                    artist={displayTitle}
+                    className="w-full h-full object-cover"
+                    monochrome={monochromeArtwork}
+                  />
                 )}
               </div>
 
@@ -563,12 +569,21 @@ export function ArtistPage({
                       className="group w-[140px] shrink-0 p-2 rounded-xl hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col items-center text-center gap-2"
                     >
                       <div className="w-[112px] h-[112px] rounded-full overflow-hidden bg-[#1D1D1D] border border-white/5">
-                        <ArtworkImage
-                          src={ra.thumbnail}
-                          alt={cleanRaName}
-                          className="w-full h-full object-cover"
-                          monochrome={monochromeArtwork}
-                        />
+                        {ra.thumbnail ? (
+                          <ArtworkImage
+                            src={ra.thumbnail}
+                            alt={cleanRaName}
+                            className="w-full h-full object-cover"
+                            monochrome={monochromeArtwork}
+                            variant="avatar"
+                          />
+                        ) : (
+                          <ArtistAvatar
+                            artist={cleanRaName}
+                            className="w-full h-full object-cover"
+                            monochrome={monochromeArtwork}
+                          />
+                        )}
                       </div>
                       <div className="w-full min-w-0">
                         <p className="text-[13px] font-medium text-white truncate">{cleanRaName}</p>

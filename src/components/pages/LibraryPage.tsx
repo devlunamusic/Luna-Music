@@ -589,6 +589,7 @@ export function LibraryPage({
                             alt={artist.name}
                             className="w-full h-full object-cover rounded-full"
                             monochrome={monochromeArtwork}
+                            variant="avatar"
                           />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center bg-zinc-800 text-zinc-400">

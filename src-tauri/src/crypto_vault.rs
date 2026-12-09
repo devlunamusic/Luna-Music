@@ -3650,47 +3650,20 @@ pub async fn vault_fetch_artist_image(
     let client = build_http_client(12)?;
     let mut candidate_urls: Vec<String> = Vec::new();
 
-    // 1. Deezer Artist Search API (high-resolution official artist portraits)
-    if let Ok(dz_url) = reqwest::Url::parse_with_params(
-        "https://api.deezer.com/search/artist",
-        &[("q", clean_artist), ("limit", "5")],
-    ) {
-        if let Ok(resp) = client
-            .get(dz_url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(items) = json.get("data").and_then(|v| v.as_array()) {
-                        let target_lower = clean_artist.to_ascii_lowercase();
-                        let best = items
-                            .iter()
-                            .find(|it| {
-                                it.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .map(|s| s.trim().to_ascii_lowercase() == target_lower)
-                                    .unwrap_or(false)
-                            })
-                            .or_else(|| items.first());
-                        if let Some(hit) = best {
-                            for field in ["picture_xl", "picture_big", "picture_medium", "picture"] {
-                                if let Some(u) = hit.get(field).and_then(|v| v.as_str()) {
-                                    if u.starts_with("https://") && !u.contains("/artist//") {
-                                        candidate_urls.push(u.to_string());
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+    // 1. YouTube Music Innertube Artist Search (direct verified artist portrait)
+    let (_, _, ytm_artists) = execute_ytm_search_json(&client, clean_artist, "artists").await;
+    let target_lower = clean_artist.to_ascii_lowercase();
+    let best_ytm = ytm_artists
+        .iter()
+        .find(|a| strip_topic_suffix(&a.name).to_ascii_lowercase() == target_lower)
+        .or_else(|| ytm_artists.first());
+    if let Some(a) = best_ytm {
+        if !a.thumbnail.is_empty() {
+            candidate_urls.push(normalize_avatar_url(&a.thumbnail));
         }
     }
 
-    // 2. YouTube Music Innertube Artist Search (direct)
+    // 2. Fallback: raw YouTube Music Innertube image URLs if artist parser found none
     if candidate_urls.is_empty() {
         let body = serde_json::json!({
             "context": {
@@ -6743,19 +6716,23 @@ pub async fn vault_fetch_artist_details(
                 if !desc.is_empty() && description.is_empty() {
                     *description = desc;
                 }
-                let thumb_node = h
+                let banner_node = h
                     .get("thumbnail")
-                    .or_else(|| h.get("foregroundThumbnail"))
                     .or_else(|| h.get("banner"))
+                    .or_else(|| h.get("foregroundThumbnail"))
                     .or_else(|| h.get("avatar"));
-                let art = pick_largest_thumb_from_node(thumb_node, None);
-                if !art.is_empty() {
-                    if banner_url.is_empty() {
-                        *banner_url = art.clone();
-                    }
-                    if thumbnail.is_empty() {
-                        *thumbnail = normalize_avatar_url(&art);
-                    }
+                let banner_art = pick_largest_thumb_from_node(banner_node, None);
+                if !banner_art.is_empty() && banner_url.is_empty() {
+                    *banner_url = banner_art;
+                }
+                let avatar_node = h
+                    .get("avatar")
+                    .or_else(|| h.get("foregroundThumbnail"))
+                    .or_else(|| h.get("thumbnail"))
+                    .or_else(|| h.get("banner"));
+                let avatar_art = pick_largest_thumb_from_node(avatar_node, None);
+                if !avatar_art.is_empty() && thumbnail.is_empty() {
+                    *thumbnail = normalize_avatar_url(&avatar_art);
                 }
                 let sub_btn = h
                     .get("subscriptionButton")
@@ -6981,49 +6958,6 @@ pub async fn vault_fetch_artist_details(
     } else {
         "Artist"
     });
-
-    // Fetch crisp Deezer artist portrait if available
-    let dz_query = final_name
-        .split([',', '&'])
-        .next()
-        .unwrap_or(&final_name)
-        .trim();
-    if !dz_query.is_empty() {
-        if let Ok(resp) = client
-            .get("https://api.deezer.com/search/artist")
-            .query(&[("q", dz_query), ("limit", "5")])
-            .header("Accept", "application/json")
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(dz) = resp.json::<serde_json::Value>().await {
-                    if let Some(items) = dz.get("data").and_then(|v| v.as_array()) {
-                        let target_lower = dz_query.to_ascii_lowercase();
-                        let best = items
-                            .iter()
-                            .find(|it| {
-                                it.get("name")
-                                    .and_then(|n| n.as_str())
-                                    .map(|s| s.trim().to_ascii_lowercase() == target_lower)
-                                    .unwrap_or(false)
-                            })
-                            .or_else(|| items.first());
-                        if let Some(item) = best {
-                            for field in ["picture_xl", "picture_big", "picture_medium", "picture"] {
-                                if let Some(u) = item.get(field).and_then(|v| v.as_str()) {
-                                    if u.starts_with("https://") && !u.contains("/artist//") {
-                                        thumbnail = u.to_string();
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     if thumbnail.is_empty() {
         if let Some(first) = top_tracks.first() {

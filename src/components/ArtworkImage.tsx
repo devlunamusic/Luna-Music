@@ -1,4 +1,4 @@
-import { Disc3 } from 'lucide-react';
+import { Disc3, User } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
   deriveArtworkCacheKey,
@@ -8,6 +8,7 @@ import {
 import {
   extractYouTubeIdFromThumbnail,
   unwrapImageProxyUrl,
+  upgradeAvatarUrl,
   upgradeThumbnailUrl,
 } from '../utils/format';
 
@@ -18,11 +19,16 @@ interface ArtworkImageProps {
   cacheKey?: string;
   className?: string;
   monochrome?: boolean;
+  variant?: 'artwork' | 'avatar';
 }
 
 const YT_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
-function buildThumbnailCandidates(src?: string, trackId?: string): string[] {
+function buildThumbnailCandidates(
+  src?: string,
+  trackId?: string,
+  variant: 'artwork' | 'avatar' = 'artwork'
+): string[] {
   const candidates: string[] = [];
   const pushUnique = (url?: string) => {
     const clean = url?.trim();
@@ -30,6 +36,14 @@ function buildThumbnailCandidates(src?: string, trackId?: string): string[] {
       candidates.push(clean);
     }
   };
+
+  if (variant === 'avatar') {
+    if (src) {
+      pushUnique(upgradeAvatarUrl(src));
+      pushUnique(unwrapImageProxyUrl(src));
+    }
+    return candidates;
+  }
 
   if (src) {
     pushUnique(upgradeThumbnailUrl(src, trackId));
@@ -58,15 +72,20 @@ export function ArtworkImage({
   cacheKey,
   className = 'w-10 h-10',
   monochrome = false,
+  variant = 'artwork',
 }: ArtworkImageProps) {
+  const isAvatar = variant === 'avatar';
   const fallbackYtKey =
-    !src && trackId && YT_VIDEO_ID_RE.test(trackId) ? `yt_${trackId}` : '';
+    !isAvatar && !src && trackId && YT_VIDEO_ID_RE.test(trackId) ? `yt_${trackId}` : '';
 
   const resolvedKey = useMemo(
     () => cacheKey || deriveArtworkCacheKey(src) || fallbackYtKey,
     [cacheKey, fallbackYtKey, src]
   );
-  const candidates = useMemo(() => buildThumbnailCandidates(src, trackId), [src, trackId]);
+  const candidates = useMemo(
+    () => buildThumbnailCandidates(src, trackId, variant),
+    [src, trackId, variant]
+  );
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [cachedSrc, setCachedSrc] = useState<string | null>(() =>
     resolvedKey ? getArtworkFromMemory(resolvedKey) : null
@@ -102,7 +121,10 @@ export function ArtworkImage({
   }, [resolvedKey, displaySrc]);
 
   const advanceFallback = () => {
-    if (cachedSrc) return;
+    if (cachedSrc) {
+      setCachedSrc(null);
+      return;
+    }
     setLetterboxZoom(false);
     setCandidateIndex((prev) => prev + 1);
   };
@@ -113,7 +135,11 @@ export function ArtworkImage({
         className={`${className} bg-zinc-900 border border-zinc-800 flex items-center justify-center shrink-0 overflow-hidden`}
         aria-label={alt}
       >
-        <Disc3 className="w-1/2 h-1/2 text-zinc-500" strokeWidth={1.5} />
+        {isAvatar ? (
+          <User className="w-1/2 h-1/2 text-zinc-500" strokeWidth={1.5} />
+        ) : (
+          <Disc3 className="w-1/2 h-1/2 text-zinc-500" strokeWidth={1.5} />
+        )}
       </div>
     );
   }
@@ -137,7 +163,8 @@ export function ArtworkImage({
             return;
           }
           const isYtThumb =
-            activeRemoteSrc.includes('ytimg.com/vi/') || resolvedKey.startsWith('yt_');
+            !isAvatar &&
+            (activeRemoteSrc.includes('ytimg.com/vi/') || resolvedKey.startsWith('yt_'));
           if (
             isYtThumb &&
             naturalWidth > naturalHeight &&

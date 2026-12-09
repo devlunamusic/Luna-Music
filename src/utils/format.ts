@@ -127,3 +127,32 @@ export function stripTopicSuffix(raw?: string | null): string {
   return raw.replace(/\s*[-–—]\s*Topic$/i, '').trim();
 }
 
+const SINGLE_ARTIST_NAME_PATTERNS: RegExp[] = [
+  /^tyler,\s*the\s+creator$/i,
+  /^above\s+&\s+beyond$/i,
+  /^simon\s+&\s+garfunkel$/i,
+  /^hall\s+&\s+oates$/i,
+  /^mumford\s+&\s+sons$/i,
+  /^earth,\s*wind\s*&\s*fire$/i,
+  /^chase\s+&\s+status$/i,
+  /^tegan\s+&\s+sara$/i,
+  /^brooks\s+&\s+dunn$/i,
+  /^angus\s+&\s+julia\s+stone$/i,
+  /^hootie\s+&\s+the\s+blowfish$/i,
+  /^peter,\s*paul\s+and\s+mary$/i,
+  /^florence\s+\+\s+the\s+machine$/i,
+];
+
+export function cleanArtistLookupName(raw?: string | null): string {
+  const stripped = stripTopicSuffix(raw);
+  if (!stripped) return '';
+  if (SINGLE_ARTIST_NAME_PATTERNS.some((re) => re.test(stripped))) {
+    return stripped;
+  }
+  return (
+    stripped
+      .split(/[,&]/)[0]
+      .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+      .trim() || stripped
+  );
+}

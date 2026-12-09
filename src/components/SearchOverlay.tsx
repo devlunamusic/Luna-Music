@@ -217,6 +217,7 @@ export function SearchOverlay({
                         alt={artist.name}
                         className="w-10 h-10 object-cover"
                         monochrome={monochromeArtwork}
+                        variant="avatar"
                       />
                     ) : (
                       <div className="w-full h-full flex items-center justify-center text-zinc-400">

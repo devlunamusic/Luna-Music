@@ -92,7 +92,7 @@ const OUTRO_SILENCE_RMS = 0.013;
 const AUTO_CROSSFADE_MS = 2000;
 const MANUAL_CROSSFADE_MS = 1100;
 
-const FADE_DURATION_MS = 1000;
+const FADE_DURATION_MS = 700;
 const ECHO_TAIL_MS = 2500;
 
 const ECHO_PROFILES = {
@@ -2269,7 +2269,7 @@ export function useAudioPlayer(
         if (activeDeck.webAudioConnected && ctx && dry && send && delay && filter && fb && wet) {
           cancelStopEcho(true);
           const cfg = getEchoProfile(settingsRef.current.echoStyle);
-          const fadeSec = FADE_DURATION_MS / 1000; // 1.0s fade-out
+          const fadeSec = FADE_DURATION_MS / 1000; // 0.7s fade-out
           const tailSec = cfg.tailMs / 1000; // 2.5s echo tail
           const now = ctx.currentTime;
 
@@ -2286,7 +2286,7 @@ export function useAudioPlayer(
             fb.gain.cancelScheduledValues(now);
             wet.gain.cancelScheduledValues(now);
 
-            // 1.0s smooth fade-out while feeding a 2.5s decaying echo tail
+            // 0.7s smooth fade-out while feeding a 2.5s decaying echo tail
             dry.gain.setValueAtTime(1, now);
             dry.gain.linearRampToValueAtTime(0, now + fadeSec);
 

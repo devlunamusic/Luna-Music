@@ -156,6 +156,16 @@ function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
   return unwrapped;
 }
 
+function cleanArtistAvatarUrl(rawUrl: string): string {
+  const unwrapped = unwrapImageProxyUrl(rawUrl);
+  if (!unwrapped) return '';
+  if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
+    const clean = unwrapped.replace(/=[^/?#]+$/, '');
+    return `${clean}=s800-c-k-c0x00ffffff-no-rj`;
+  }
+  return unwrapped;
+}
+
 function pickLargestThumbnail(thumbContainer: unknown, fallbackVideoId?: string): string {
   let url = '';
   if (thumbContainer && typeof thumbContainer === 'object') {
@@ -543,7 +553,7 @@ async function executeYtMusicSearch(
         .replace(/^Artist\s*[•·-]\s*/i, '')
         .replace(/^Artist$/i, '')
         .trim();
-      const thumb = pickLargestThumbnail(item.thumbnail);
+      const thumb = cleanArtistAvatarUrl(pickLargestThumbnail(item.thumbnail));
       if (name && !seenArtists.has(browseId)) {
         seenArtists.add(browseId);
         artists.push({
@@ -2515,14 +2525,34 @@ async function createApp() {
 
   const artistAvatarCache = new Map<string, string>();
 
-  function cleanArtistAvatarUrl(rawUrl: string): string {
-    const unwrapped = unwrapImageProxyUrl(rawUrl);
-    if (!unwrapped) return '';
-    if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-      const clean = unwrapped.replace(/=[^/?#]+$/, '');
-      return `${clean}=s800-c-k-c0x00ffffff-no-rj`;
+  const SINGLE_ARTIST_NAME_PATTERNS: RegExp[] = [
+    /^tyler,\s*the\s+creator$/i,
+    /^above\s+&\s+beyond$/i,
+    /^simon\s+&\s+garfunkel$/i,
+    /^hall\s+&\s+oates$/i,
+    /^mumford\s+&\s+sons$/i,
+    /^earth,\s*wind\s*&\s*fire$/i,
+    /^chase\s+&\s+status$/i,
+    /^tegan\s+&\s+sara$/i,
+    /^brooks\s+&\s+dunn$/i,
+    /^angus\s+&\s+julia\s+stone$/i,
+    /^hootie\s+&\s+the\s+blowfish$/i,
+    /^peter,\s*paul\s+and\s+mary$/i,
+    /^florence\s+\+\s+the\s+machine$/i,
+  ];
+
+  function extractPrimaryLookupArtist(raw: string): string {
+    const stripped = stripTopicSuffix(raw);
+    if (!stripped) return '';
+    if (SINGLE_ARTIST_NAME_PATTERNS.some((re) => re.test(stripped))) {
+      return stripped;
     }
-    return unwrapped;
+    return (
+      stripped
+        .split(/[,&]/)[0]
+        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+        .trim() || stripped
+    );
   }
 
   app.get('/api/artist-image', async (req, res) => {
@@ -2531,43 +2561,11 @@ async function createApp() {
       return res.json({ url: '' });
     }
 
-    const cleanArtist = rawArtist
-      .split(/[,&]/)[0]
-      .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-      .trim() || rawArtist;
+    const cleanArtist = extractPrimaryLookupArtist(rawArtist) || rawArtist;
 
     const cacheKey = cleanArtist.toLowerCase();
     if (artistAvatarCache.has(cacheKey)) {
       return res.json({ url: artistAvatarCache.get(cacheKey), cached: true, source: 'cache' });
-    }
-
-    // 0. Deezer Artist Search API (crisp official artist portraits)
-    try {
-      const dzResp = await fetch(
-        `https://api.deezer.com/search/artist?q=${encodeURIComponent(cleanArtist)}&limit=5`,
-        { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
-      );
-      if (dzResp.ok) {
-        const dzJson = (await dzResp.json()) as {
-          data?: Array<{
-            name?: string;
-            picture_xl?: string;
-            picture_big?: string;
-            picture_medium?: string;
-            picture?: string;
-          }>;
-        };
-        const items = dzJson.data || [];
-        const best =
-          items.find((it) => it.name?.trim().toLowerCase() === cleanArtist.toLowerCase()) || items[0];
-        const pic = best?.picture_xl || best?.picture_big || best?.picture_medium || best?.picture;
-        if (pic && pic.startsWith('https://') && !pic.includes('/artist//')) {
-          artistAvatarCache.set(cacheKey, pic);
-          return res.json({ url: pic, source: 'deezer' });
-        }
-      }
-    } catch {
-      // continue to NewPipe / YTMusic
     }
 
     const configuredBase = getConfiguredNewpipeBase();
@@ -2581,7 +2579,25 @@ async function createApp() {
       { url: 'https://pipedapi.kavin.rocks', withKey: true },
     ];
 
-    // 1. Try NewPipe / Piped channels search with API Key
+    // 1. Try YouTube Music official artist search first (crisp verified artist portrait)
+    try {
+      const ytm = await executeYtMusicSearch(cleanArtist, 'artists');
+      const targetLower = cleanArtist.toLowerCase();
+      const best =
+        ytm.artists.find((a) => stripTopicSuffix(a.name).toLowerCase() === targetLower) ||
+        ytm.artists[0];
+      if (best?.thumbnail) {
+        const finalUrl = cleanArtistAvatarUrl(best.thumbnail);
+        if (finalUrl) {
+          artistAvatarCache.set(cacheKey, finalUrl);
+          return res.json({ url: finalUrl, source: 'ytmusic_artist' });
+        }
+      }
+    } catch {
+      // continue to NewPipe / Piped
+    }
+
+    // 2. Try NewPipe / Piped channels search with API Key
     for (const node of newpipeNodes) {
       try {
         const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
@@ -2602,7 +2618,7 @@ async function createApp() {
           };
           const items = json.items || [];
           const best =
-            items.find((it) => it.name?.toLowerCase() === cleanArtist.toLowerCase()) ||
+            items.find((it) => stripTopicSuffix(it.name).toLowerCase() === cleanArtist.toLowerCase()) ||
             items.find((it) => it.verified) ||
             items[0];
 
@@ -2618,7 +2634,7 @@ async function createApp() {
       }
     }
 
-    // 2. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key
+    // 3. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key
     for (const node of newpipeNodes) {
       try {
         const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
@@ -2646,43 +2662,6 @@ async function createApp() {
       } catch {
         // try next node
       }
-    }
-
-    // 3. Fallback: YouTube Music Innertube search for artist channel thumbnail
-    try {
-      const resp = await fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        },
-        body: JSON.stringify({
-          context: {
-            client: {
-              clientName: 'WEB_REMIX',
-              clientVersion: '1.20241120.01.00',
-              hl: 'en',
-              gl: 'US',
-            },
-          },
-          query: cleanArtist,
-          params: 'EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D',
-        }),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as Record<string, unknown>;
-        const raw = JSON.stringify(data);
-        const thumbs = raw.match(/"url":"(https:\/\/[^"]+ggpht\.com\/[^"]+|https:\/\/[^"]+googleusercontent\.com\/[^"]+)"/g);
-        if (thumbs && thumbs.length > 0) {
-          const matchedUrl = thumbs[0].replace(/^"url":"|"$/g, '');
-          const finalUrl = cleanArtistAvatarUrl(matchedUrl);
-          artistAvatarCache.set(cacheKey, finalUrl);
-          return res.json({ url: finalUrl, source: 'ytmusic_artist' });
-        }
-      }
-    } catch {
-      // ignore
     }
 
     res.json({ url: '' });
@@ -2882,10 +2861,13 @@ async function createApp() {
           }
           const desc = extractText(h.description).trim();
           if (desc && !description) description = desc;
-          const banner = pickLargestThumbnail(h.thumbnail || h.foregroundThumbnail || h.banner || h.avatar);
+          const banner = pickLargestThumbnail(h.thumbnail || h.banner || h.foregroundThumbnail || h.avatar);
+          const avatarPick = pickLargestThumbnail(h.avatar || h.foregroundThumbnail || h.thumbnail || h.banner);
           if (banner) {
             bannerUrl = bannerUrl || banner;
-            thumbnail = thumbnail || cleanArtistAvatarUrl(banner);
+          }
+          if (avatarPick) {
+            thumbnail = thumbnail || cleanArtistAvatarUrl(avatarPick);
           }
           const subBtn = (h.subscriptionButton as Record<string, unknown> | undefined)
             ?.subscribeButtonRenderer as Record<string, unknown> | undefined;
@@ -3159,57 +3141,13 @@ async function createApp() {
         cleanName ||
         'Artist';
 
-      // 4. Synchronize portrait thumbnail with /api/artist-image (cached / Deezer first, YTMusic/NewPipe fallback)
-      const portraitKey = finalArtistName
-        .split(/[,&]/)[0]
-        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-        .trim()
-        .toLowerCase();
-
-      if (portraitKey && artistAvatarCache.has(portraitKey)) {
-        thumbnail = artistAvatarCache.get(portraitKey) || thumbnail;
-      } else if (finalArtistName) {
-        try {
-          const dzQuery =
-            finalArtistName
-              .split(/[,&]/)[0]
-              .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-              .trim() || finalArtistName;
-          const dzResp = await fetch(
-            `https://api.deezer.com/search/artist?q=${encodeURIComponent(dzQuery)}&limit=5`,
-            { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(4000) }
-          );
-          if (dzResp.ok) {
-            const dzJson = (await dzResp.json()) as {
-              data?: Array<{
-                name?: string;
-                picture_xl?: string;
-                picture_big?: string;
-                picture_medium?: string;
-                picture?: string;
-              }>;
-            };
-            const items = dzJson.data || [];
-            const best =
-              items.find((it) => it.name?.trim().toLowerCase() === dzQuery.toLowerCase()) || items[0];
-            const pic = best?.picture_xl || best?.picture_big || best?.picture_medium || best?.picture;
-            if (pic && pic.startsWith('https://') && !pic.includes('/artist//')) {
-              thumbnail = pic;
-              if (portraitKey) {
-                artistAvatarCache.set(portraitKey, pic);
-              }
-            }
-          }
-        } catch {
-          // keep YTMusic / NewPipe portrait fallback
-        }
-      }
+      const portraitKey = extractPrimaryLookupArtist(finalArtistName).toLowerCase();
 
       if (!thumbnail && topTracks[0]?.thumbnail) {
         thumbnail = topTracks[0].thumbnail;
       }
       if (thumbnail && portraitKey && !artistAvatarCache.has(portraitKey)) {
-        artistAvatarCache.set(portraitKey, thumbnail);
+        artistAvatarCache.set(portraitKey, cleanArtistAvatarUrl(thumbnail));
       }
 
       res.json({
