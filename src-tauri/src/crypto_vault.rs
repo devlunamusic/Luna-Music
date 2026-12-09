@@ -19,6 +19,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 const KEYRING_SERVICE: &str = "luna-music-vault";
 const KEYRING_ACCOUNT: &str = "aes256-master-key";
@@ -28,13 +29,8 @@ const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024; // 8 MB safety cap
 
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
-static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (String, u64)>>> =
-    OnceLock::new();
-static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
-    OnceLock::new();
-static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> = OnceLock::new();
 static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+static DENO_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -298,6 +294,16 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(timeout_secs))
         .pool_max_idle_per_host(8)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))
+}
+
+fn build_binary_download_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(180))
+        .pool_max_idle_per_host(4)
+        .user_agent("LunaMusic/1.0")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
 }
@@ -1453,423 +1459,6 @@ async fn download_audio_url(
     .await
 }
 
-#[derive(Clone)]
-struct InnertubeCandidate {
-    url: String,
-    mime_type: String,
-    bitrate: i64,
-    itag: i64,
-    content_length: Option<u64>,
-}
-
-fn pick_innertube_audio_candidates(
-    json: &serde_json::Value,
-    quality: &str,
-) -> Vec<InnertubeCandidate> {
-    let mut candidates: Vec<InnertubeCandidate> = Vec::new();
-
-    if let Some(formats) = json
-        .pointer("/streamingData/adaptiveFormats")
-        .and_then(|v| v.as_array())
-    {
-        for fmt in formats {
-            let url = match fmt.get("url").and_then(|v| v.as_str()) {
-                Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
-                _ => continue,
-            };
-            let mime_full = fmt
-                .get("mimeType")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !mime_full.starts_with("audio/") {
-                continue;
-            }
-            let itag = fmt.get("itag").and_then(|v| v.as_i64()).unwrap_or(0);
-            let is_m4a = mime_full.starts_with("audio/mp4")
-                || mime_full.starts_with("audio/m4a")
-                || mime_full.contains("mp4a")
-                || matches!(itag, 141 | 140 | 139);
-            if !is_m4a {
-                continue;
-            }
-            let bitrate = fmt
-                .get("bitrate")
-                .and_then(|v| v.as_i64())
-                .or_else(|| fmt.get("averageBitrate").and_then(|v| v.as_i64()))
-                .unwrap_or(128000);
-            let content_length = fmt
-                .get("contentLength")
-                .and_then(|v| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64()))
-                .filter(|&n| n > 0);
-            candidates.push(InnertubeCandidate {
-                url,
-                mime_type: "audio/mp4".to_string(),
-                bitrate,
-                itag,
-                content_length,
-            });
-        }
-    }
-
-    let preferred_itags: &[i64] = match quality {
-        "saver" => &[139, 140, 141],
-        "balanced" => &[140, 139, 141],
-        _ => &[141, 140, 139],
-    };
-
-    candidates.sort_by(|a, b| {
-        let a_rank = preferred_itags.iter().position(|&x| x == a.itag).unwrap_or(99);
-        let b_rank = preferred_itags.iter().position(|&x| x == b.itag).unwrap_or(99);
-        a_rank.cmp(&b_rank).then_with(|| match quality {
-            "saver" => a.bitrate.cmp(&b.bitrate),
-            "balanced" => (a.bitrate - 135000).abs().cmp(&(b.bitrate - 135000).abs()),
-            _ => b.bitrate.cmp(&a.bitrate),
-        })
-    });
-
-    candidates
-}
-
-async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> String {
-    let cache = INNERTUBE_API_KEY_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
-    let now = now_millis();
-    {
-        let guard = cache.read().await;
-        if let Some((ref key, expires_at)) = *guard {
-            if expires_at > now && !key.is_empty() {
-                return key.clone();
-            }
-        }
-    }
-
-    let embed_url = format!("https://www.youtube.com/embed/{track_id}");
-    if let Ok(Ok(resp)) = tokio::time::timeout(
-        Duration::from_millis(2500),
-        client
-            .get(&embed_url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-            )
-            .send(),
-    )
-    .await
-    {
-        if resp.status().is_success() {
-            if let Ok(html) = resp.text().await {
-                if let Some(pos) = html.find("\"INNERTUBE_API_KEY\":\"") {
-                    let rest = &html[pos + "\"INNERTUBE_API_KEY\":\"".len()..];
-                    if let Some(end) = rest.find('"') {
-                        let key = &rest[..end];
-                        if key.len() >= 20
-                            && key.len() <= 80
-                            && key.chars().all(|c| c.is_ascii_graphic())
-                        {
-                            let mut guard = cache.write().await;
-                            *guard = Some((
-                                key.to_string(),
-                                now_millis().saturating_add(6 * 60 * 60 * 1000),
-                            ));
-                            return key.to_string();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    DEFAULT_INNERTUBE_API_KEY.to_string()
-}
-
-#[derive(Clone, Copy)]
-struct InnertubeClientProfile {
-    key: &'static str,
-    name: &'static str,
-    version: &'static str,
-    id: &'static str,
-    user_agent: &'static str,
-    include_ua_in_context: bool,
-    attach_web_origin: bool,
-    device_make: Option<&'static str>,
-    device_model: Option<&'static str>,
-    os_name: Option<&'static str>,
-    os_version: Option<&'static str>,
-    android_sdk: Option<u32>,
-}
-
-fn build_innertube_client_obj(
-    prof: InnertubeClientProfile,
-    visitor_data: Option<&str>,
-    include_ua: bool,
-) -> serde_json::Value {
-    let mut client_obj = serde_json::json!({
-        "clientName": prof.name,
-        "clientVersion": prof.version,
-        "hl": "en",
-        "gl": "US"
-    });
-    if let Some(map) = client_obj.as_object_mut() {
-        if include_ua && prof.include_ua_in_context {
-            map.insert("userAgent".into(), serde_json::json!(prof.user_agent));
-        }
-        if let Some(vd) = visitor_data {
-            map.insert("visitorData".into(), serde_json::json!(vd));
-        }
-        if let Some(v) = prof.device_make {
-            map.insert("deviceMake".into(), serde_json::json!(v));
-        }
-        if let Some(v) = prof.device_model {
-            map.insert("deviceModel".into(), serde_json::json!(v));
-        }
-        if let Some(v) = prof.os_name {
-            map.insert("osName".into(), serde_json::json!(v));
-        }
-        if let Some(v) = prof.os_version {
-            map.insert("osVersion".into(), serde_json::json!(v));
-        }
-        if let Some(v) = prof.android_sdk {
-            map.insert("androidSdkVersion".into(), serde_json::json!(v));
-        }
-    }
-    client_obj
-}
-
-async fn fetch_youtube_visitor_data_for_profile(
-    client: &reqwest::Client,
-    api_key: &str,
-    prof: InnertubeClientProfile,
-    force_refresh: bool,
-) -> Option<String> {
-    let cache = VISITOR_DATA_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-    let now = now_millis();
-    if !force_refresh {
-        let guard = cache.read().await;
-        if let Some((ref vd, expires_at)) = guard.get(prof.key) {
-            if *expires_at > now && !vd.is_empty() {
-                return Some(vd.clone());
-            }
-        }
-    }
-
-    let endpoint = format!(
-        "https://youtubei.googleapis.com/youtubei/v1/visitor_id?key={api_key}&prettyPrint=false"
-    );
-    let body = serde_json::json!({
-        "context": {
-            "client": build_innertube_client_obj(prof, None, false)
-        }
-    });
-    let resp = tokio::time::timeout(
-        Duration::from_millis(3000),
-        client
-            .post(&endpoint)
-            .header("User-Agent", prof.user_agent)
-            .header("Content-Type", "application/json")
-            .header("X-Goog-Api-Format-Version", "2")
-            .json(&body)
-            .send(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let vd = json
-        .pointer("/responseContext/visitorData")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())?;
-
-    let mut guard = cache.write().await;
-    guard.insert(prof.key, (vd.clone(), now_millis().saturating_add(15 * 60 * 1000)));
-    Some(vd)
-}
-
-async fn fetch_innertube_player_candidates(
-    api_client: &reqwest::Client,
-    api_key: &str,
-    track_id: &str,
-    quality: &str,
-    visitor_data: Option<&str>,
-    prof: InnertubeClientProfile,
-) -> (Option<String>, Option<(&'static str, &'static str, Vec<InnertubeCandidate>)>) {
-    let client_obj = build_innertube_client_obj(prof, visitor_data, true);
-    let body = serde_json::json!({
-        "videoId": track_id,
-        "contentCheckOk": true,
-        "racyCheckOk": true,
-        "context": {
-            "client": client_obj
-        }
-    });
-
-    let endpoint = format!(
-        "https://youtubei.googleapis.com/youtubei/v1/player?key={api_key}&prettyPrint=false"
-    );
-    let mut req = api_client
-        .post(&endpoint)
-        .header("User-Agent", prof.user_agent)
-        .header("Content-Type", "application/json")
-        .header("X-Goog-Api-Format-Version", "2")
-        .header("X-YouTube-Client-Name", prof.id)
-        .header("X-YouTube-Client-Version", prof.version);
-    if let Some(vd) = visitor_data {
-        req = req.header("X-Goog-Visitor-Id", vd);
-    }
-
-    let resp = match req.json(&body).send().await {
-        Ok(r) => r,
-        Err(e) => return (Some(format!("player request failed ({e})")), None),
-    };
-    let http_status = resp.status();
-    if !http_status.is_success() {
-        return (Some(format!("HTTP {http_status}")), None);
-    }
-    let body_text = match resp.text().await {
-        Ok(t) => t,
-        Err(e) => return (Some(format!("player body read failed ({e})")), None),
-    };
-    let json = match serde_json::from_str::<serde_json::Value>(&body_text) {
-        Ok(v) => v,
-        Err(e) => return (Some(format!("invalid JSON response ({e})")), None),
-    };
-    let status = json
-        .pointer("/playabilityStatus/status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if status != "OK" {
-        let reason = json
-            .pointer("/playabilityStatus/reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let msg = if reason.is_empty() {
-            status.to_string()
-        } else {
-            format!("{status} ({reason})")
-        };
-        return (Some(msg), None);
-    }
-    let candidates = pick_innertube_audio_candidates(&json, quality);
-    if candidates.is_empty() {
-        (Some("no M4A streams".to_string()), None)
-    } else {
-        (None, Some((prof.key, prof.user_agent, candidates)))
-    }
-}
-
-async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
-    let p_vr_165 = InnertubeClientProfile {
-        key: "android_vr_165",
-        name: "ANDROID_VR",
-        version: "1.65.10",
-        id: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        include_ua_in_context: true,
-        attach_web_origin: false,
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: Some("Android"),
-        os_version: Some("12L"),
-        android_sdk: Some(32),
-    };
-    let p_vr_160 = InnertubeClientProfile {
-        key: "android_vr_160",
-        name: "ANDROID_VR",
-        version: "1.60.19",
-        id: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        include_ua_in_context: true,
-        attach_web_origin: false,
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: Some("Android"),
-        os_version: Some("12L"),
-        android_sdk: Some(32),
-    };
-    let p_vr_143 = InnertubeClientProfile {
-        key: "android_vr_143",
-        name: "ANDROID_VR",
-        version: "1.43.32",
-        id: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        include_ua_in_context: true,
-        attach_web_origin: false,
-        device_make: Some("Oculus"),
-        device_model: Some("Quest 3"),
-        os_name: Some("Android"),
-        os_version: Some("12"),
-        android_sdk: Some(32),
-    };
-    let p_ios = InnertubeClientProfile {
-        key: "ios",
-        name: "IOS",
-        version: "20.11.6",
-        id: "5",
-        user_agent: "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
-        include_ua_in_context: false,
-        attach_web_origin: false,
-        device_make: Some("Apple"),
-        device_model: Some("iPhone16,2"),
-        os_name: Some("iPhone"),
-        os_version: Some("18.3.2.22D82"),
-        android_sdk: None,
-    };
-    let p_android = InnertubeClientProfile {
-        key: "android",
-        name: "ANDROID",
-        version: "20.10.38",
-        id: "3",
-        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-        include_ua_in_context: false,
-        attach_web_origin: false,
-        device_make: Some("Google"),
-        device_model: Some("Pixel 8"),
-        os_name: Some("Android"),
-        os_version: Some("14"),
-        android_sdk: Some(34),
-    };
-    let p_visionos = InnertubeClientProfile {
-        key: "visionos",
-        name: "VISIONOS",
-        version: "1.02",
-        id: "101",
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-        include_ua_in_context: true,
-        attach_web_origin: false,
-        device_make: Some("Apple"),
-        device_model: Some("RealityDevice17,1"),
-        os_name: Some("visionOS"),
-        os_version: Some("26.5.23O471"),
-        android_sdk: None,
-    };
-
-    let mut base = vec![
-        p_vr_165,
-        p_vr_160,
-        p_vr_143,
-        p_ios,
-        p_android,
-        p_visionos,
-    ];
-    if let Some(lock) = LAST_WORKING_INNERTUBE.get() {
-        if let Some(last_key) = *lock.read().await {
-            if let Some(pos) = base.iter().position(|p| p.key == last_key) {
-                let preferred = base.remove(pos);
-                base.insert(0, preferred);
-            }
-        }
-    }
-    base
-}
-
-async fn set_last_working_innertube(key: &'static str) {
-    let lock = LAST_WORKING_INNERTUBE.get_or_init(|| tokio::sync::RwLock::new(None));
-    let mut guard = lock.write().await;
-    *guard = Some(key);
-}
-
 fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
     match preset {
         "piped_kavin" => vec![
@@ -2046,11 +1635,11 @@ fn new_silent_std_command(bin: &Path) -> std::process::Command {
     std::process::Command::new(bin)
 }
 
-fn is_valid_ytdlp_binary(path: &Path) -> bool {
+fn is_valid_exe_binary(path: &Path, min_bytes: u64) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() || meta.len() < 1_000_000 {
+    if !meta.is_file() || meta.len() < min_bytes {
         return false;
     }
     #[cfg(target_os = "windows")]
@@ -2070,11 +1659,11 @@ fn is_valid_ytdlp_binary(path: &Path) -> bool {
     }
 }
 
-fn find_ytdlp_on_path(bin_name: &str) -> Option<PathBuf> {
+fn find_binary_on_path(bin_name: &str, min_bytes: u64) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin_name);
-        if is_valid_ytdlp_binary(&candidate) {
+        if is_valid_exe_binary(&candidate, min_bytes) {
             return Some(candidate);
         }
     }
@@ -2091,18 +1680,15 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
     fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed creating bin dir: {e}"))?;
     let local_bin = bin_dir.join(bin_name);
 
-    if is_valid_ytdlp_binary(&local_bin) {
+    if is_valid_exe_binary(&local_bin, 1_000_000) {
         return Ok(local_bin);
     }
 
     let lock = YTDLP_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
     let _guard = lock.lock().await;
 
-    if is_valid_ytdlp_binary(&local_bin) {
+    if is_valid_exe_binary(&local_bin, 1_000_000) {
         return Ok(local_bin);
-    }
-    if let Some(sys_bin) = find_ytdlp_on_path(bin_name) {
-        return Ok(sys_bin);
     }
 
     let release_url = if cfg!(target_os = "windows") {
@@ -2113,43 +1699,168 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
     };
 
-    let resp = client
+    match client
         .get(release_url)
         .header("Accept", "application/octet-stream")
         .send()
         .await
-        .map_err(|e| format!("Failed downloading yt-dlp helper: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("yt-dlp release download HTTP {}", resp.status()));
-    }
-
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading yt-dlp helper bytes: {e}"))?;
-    if bytes.len() < 1_000_000 {
-        return Err("Downloaded yt-dlp binary failed size check".into());
-    }
-    #[cfg(target_os = "windows")]
-    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
-        return Err("Downloaded yt-dlp.exe is not a valid Windows executable".into());
-    }
-
-    let tmp_path = bin_dir.join(format!("{bin_name}.tmp"));
-    fs::write(&tmp_path, &bytes).map_err(|e| format!("Failed writing yt-dlp helper: {e}"))?;
-
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(bytes) = resp.bytes().await {
+                let valid_size = bytes.len() >= 1_000_000;
+                #[cfg(target_os = "windows")]
+                let valid_header = bytes.len() >= 2 && &bytes[..2] == b"MZ";
+                #[cfg(not(target_os = "windows"))]
+                let valid_header = true;
+
+                if valid_size && valid_header {
+                    let tmp_path = bin_dir.join(format!("{bin_name}.tmp"));
+                    if fs::write(&tmp_path, &bytes).is_ok() {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &tmp_path,
+                                fs::Permissions::from_mode(0o755),
+                            );
+                        }
+                        if fs::rename(&tmp_path, &local_bin).is_ok() {
+                            return Ok(local_bin);
+                        }
+                        let _ = fs::remove_file(&tmp_path);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 
-    if let Err(e) = fs::rename(&tmp_path, &local_bin) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed finalizing yt-dlp helper: {e}"));
+    if let Some(sys_bin) = find_binary_on_path(bin_name, 1_000_000) {
+        return Ok(sys_bin);
     }
 
-    Ok(local_bin)
+    Err("Could not download yt-dlp helper from GitHub releases".into())
+}
+
+async fn ensure_js_runtime(client: &reqwest::Client) -> Option<(&'static str, PathBuf)> {
+    let deno_name = if cfg!(target_os = "windows") {
+        "deno.exe"
+    } else {
+        "deno"
+    };
+    let node_name = if cfg!(target_os = "windows") {
+        "node.exe"
+    } else {
+        "node"
+    };
+
+    let bin_dir = app_root_dir().ok()?.join("bin");
+    let _ = fs::create_dir_all(&bin_dir);
+    let local_deno = bin_dir.join(deno_name);
+
+    if is_valid_exe_binary(&local_deno, 10_000_000) {
+        return Some(("deno", local_deno));
+    }
+    if let Some(sys_deno) = find_binary_on_path(deno_name, 10_000_000) {
+        return Some(("deno", sys_deno));
+    }
+
+    let lock = DENO_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    if is_valid_exe_binary(&local_deno, 10_000_000) {
+        return Some(("deno", local_deno));
+    }
+
+    let deno_zip_url = if cfg!(target_os = "windows") {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip"
+        } else {
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip"
+        }
+    } else {
+        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+    };
+
+    if let Ok(resp) = client
+        .get(deno_zip_url)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                if bytes.len() >= 10_000_000 {
+                    let zip_tmp = bin_dir.join("deno.zip.tmp");
+                    if fs::write(&zip_tmp, &bytes).is_ok() {
+                        let mut tar_cmd = new_silent_std_command(Path::new("tar"));
+                        tar_cmd
+                            .arg("-xf")
+                            .arg(&zip_tmp)
+                            .arg("-C")
+                            .arg(&bin_dir)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null());
+                        let mut tokio_tar = tokio::process::Command::from(tar_cmd);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(30),
+                            tokio_tar.status(),
+                        )
+                        .await;
+
+                        #[cfg(target_os = "windows")]
+                        if !is_valid_exe_binary(&local_deno, 10_000_000) {
+                            let zip_ps = zip_tmp.to_string_lossy().replace('\'', "''");
+                            let dir_ps = bin_dir.to_string_lossy().replace('\'', "''");
+                            let mut ps_cmd = new_silent_std_command(Path::new("powershell"));
+                            ps_cmd
+                                .args([
+                                    "-NoProfile",
+                                    "-NonInteractive",
+                                    "-Command",
+                                    &format!(
+                                        "Expand-Archive -LiteralPath '{zip_ps}' -DestinationPath '{dir_ps}' -Force"
+                                    ),
+                                ])
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null());
+                            let mut tokio_ps = tokio::process::Command::from(ps_cmd);
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(30),
+                                tokio_ps.status(),
+                            )
+                            .await;
+                        }
+
+                        let _ = fs::remove_file(&zip_tmp);
+
+                        #[cfg(unix)]
+                        if local_deno.is_file() {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(
+                                &local_deno,
+                                fs::Permissions::from_mode(0o755),
+                            );
+                        }
+
+                        if is_valid_exe_binary(&local_deno, 10_000_000) {
+                            return Some(("deno", local_deno));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(sys_node) = find_binary_on_path(node_name, 10_000_000) {
+        return Some(("node", sys_node));
+    }
+
+    None
 }
 
 struct StagingDirGuard(PathBuf);
@@ -2161,8 +1872,166 @@ impl Drop for StagingDirGuard {
 }
 
 pub async fn prewarm_ytdlp_if_missing() {
-    if let Ok(client) = build_http_client(60) {
-        let _ = ensure_ytdlp_binary(&client).await;
+    let Ok(client) = build_binary_download_client() else {
+        return;
+    };
+    let (yt_res, _) = tokio::join!(ensure_ytdlp_binary(&client), ensure_js_runtime(&client));
+    if let Ok(bin_path) = yt_res {
+        // Refresh managed binary if older than 7 days and warm PyInstaller / Defender cache
+        let should_update = fs::metadata(&bin_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(7 * 24 * 60 * 60));
+
+        let mut warm_cmd = new_silent_std_command(&bin_path);
+        warm_cmd
+            .arg(if should_update { "--update" } else { "--version" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut tokio_warm = tokio::process::Command::from(warm_cmd);
+        let _ = tokio::time::timeout(Duration::from_secs(45), tokio_warm.status()).await;
+    }
+}
+
+struct YtdlpAttemptOutcome {
+    success: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+    logs: Vec<String>,
+}
+
+async fn run_ytdlp_streaming(
+    bin_path: &Path,
+    args: &[String],
+    timeout_secs: u64,
+) -> Result<YtdlpAttemptOutcome, String> {
+    let mut std_cmd = new_silent_std_command(bin_path);
+    std_cmd
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+
+    let logs = Arc::new(tokio::sync::Mutex::new(VecDeque::<String>::with_capacity(60)));
+
+    let stdout_task = child.stdout.take().map(|out| {
+        let buf = logs.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim().to_string();
+                if !t.is_empty() {
+                    let mut g = buf.lock().await;
+                    if g.len() >= 60 {
+                        g.pop_front();
+                    }
+                    g.push_back(t);
+                }
+            }
+        })
+    });
+
+    let stderr_task = child.stderr.take().map(|err| {
+        let buf = logs.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let t = line.trim().to_string();
+                if !t.is_empty() {
+                    let mut g = buf.lock().await;
+                    if g.len() >= 60 {
+                        g.pop_front();
+                    }
+                    g.push_back(t);
+                }
+            }
+        })
+    });
+
+    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
+    let (success, timed_out, exit_code) = match wait_res {
+        Ok(Ok(status)) => (status.success(), false, status.code()),
+        Ok(Err(e)) => {
+            let _ = child.kill().await;
+            return Err(format!("yt-dlp wait failed: {e}"));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            (false, true, None)
+        }
+    };
+
+    if let Some(t) = stdout_task {
+        let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+    }
+    if let Some(t) = stderr_task {
+        let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
+    }
+
+    let captured: Vec<String> = logs.lock().await.iter().cloned().collect();
+    Ok(YtdlpAttemptOutcome {
+        success,
+        timed_out,
+        exit_code,
+        logs: captured,
+    })
+}
+
+fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
+    let err_lines: Vec<String> = outcome
+        .logs
+        .iter()
+        .filter(|l| l.contains("ERROR:") || l.contains("WARNING:") || l.contains("403") || l.contains("Sign in"))
+        .rev()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !err_lines.is_empty() {
+        return if outcome.timed_out {
+            format!("yt-dlp ({label}) timed out: {}", err_lines.join(" | "))
+        } else {
+            format!("yt-dlp ({label}): {}", err_lines.join(" | "))
+        };
+    }
+
+    let tail: Vec<String> = outcome
+        .logs
+        .iter()
+        .rev()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+
+    if !tail.is_empty() {
+        return if outcome.timed_out {
+            format!("yt-dlp ({label}) timed out at: {}", tail.join(" | "))
+        } else {
+            format!("yt-dlp ({label}): {}", tail.join(" | "))
+        };
+    }
+
+    if outcome.timed_out {
+        format!("yt-dlp ({label}) timed out downloading M4A audio")
+    } else if let Some(code) = outcome.exit_code {
+        format!("yt-dlp ({label}) exited with code {code} without a complete M4A file")
+    } else {
+        format!("yt-dlp ({label}) failed without a complete M4A file")
     }
 }
 
@@ -2171,13 +2040,17 @@ async fn try_ytdlp_download(
     track_id: &str,
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let bin_path = ensure_ytdlp_binary(setup_client).await?;
+    let (bin_res, js_runtime) = tokio::join!(
+        ensure_ytdlp_binary(setup_client),
+        ensure_js_runtime(setup_client),
+    );
+    let bin_path = bin_res?;
 
     // Strictly 1 single audio-only M4A format across all tracks (never muxing, never webm/opus, never video)
     let format_selector = match quality {
-        "saver" => "bestaudio[ext=m4a][abr<=96]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
-        "balanced" => "bestaudio[ext=m4a][abr<=160]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
-        _ => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        "saver" => "bestaudio[ext=m4a][abr<=96][protocol!*=m3u8]/bestaudio[ext=m4a][abr<=96]/bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        "balanced" => "bestaudio[ext=m4a][abr<=160][protocol!*=m3u8]/bestaudio[ext=m4a][abr<=160]/bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        _ => "bestaudio[ext=m4a][protocol!*=m3u8]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
     };
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -2221,185 +2094,109 @@ async fn try_ytdlp_download(
         None
     };
 
-    let run_ytdlp_attempt = |args: Vec<String>, timeout_secs: u64| {
-        let bin = bin_path.clone();
-        async move {
-            let mut std_cmd = new_silent_std_command(&bin);
-            std_cmd
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let mut cmd = tokio::process::Command::from(std_cmd);
-            cmd.kill_on_drop(true);
-            tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
-        }
-    };
-
-    let mut validated_bytes: Option<Vec<u8>> = None;
-
-    // Attempt 1: yt-dlp auto-selected client with 4 concurrent fragment workers
-    let att1 = run_ytdlp_attempt(
-        vec![
+    let build_args = |extra: &[&str]| -> Vec<String> {
+        let mut args: Vec<String> = vec![
             "--no-playlist".into(),
-            "--no-warnings".into(),
-            "--no-progress".into(),
+            "--newline".into(),
             "--no-mtime".into(),
+            "-4".into(),
+            "--socket-timeout".into(),
+            "15".into(),
+            "--retries".into(),
+            "3".into(),
+            "--fragment-retries".into(),
+            "3".into(),
             "-N".into(),
             "4".into(),
-            "--socket-timeout".into(),
-            "10".into(),
-            "--retries".into(),
-            "2".into(),
-            "--fragment-retries".into(),
-            "2".into(),
-            "-f".into(),
-            format_selector.into(),
-            "-o".into(),
-            out_str.clone(),
-            watch_url.clone(),
-        ],
-        45,
-    )
-    .await;
+            "--max-filesize".into(),
+            "80M".into(),
+        ];
+        if let Some((kind, ref rt_path)) = js_runtime {
+            args.push("--js-runtimes".into());
+            args.push(format!("{kind}:{}", rt_path.to_string_lossy()));
+            args.push("--remote-components".into());
+            args.push("ejs:github".into());
+        }
+        for e in extra {
+            args.push((*e).to_string());
+        }
+        args.push("-f".into());
+        args.push(format_selector.into());
+        args.push("-o".into());
+        args.push(out_str.clone());
+        args.push(watch_url.clone());
+        args
+    };
 
-    if let Ok(Ok(ref out)) = att1 {
-        if out.status.success() {
-            if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                if let Ok(bytes) = fs::read(&target_file) {
-                    if is_complete_m4a_container(&bytes) {
-                        validated_bytes = Some(bytes);
-                    }
+    let mut attempt_errors: Vec<String> = Vec::new();
+    let mut needs_cookies = false;
+
+    // Attempt 1: Standard yt-dlp extraction with Deno/EJS over IPv4 (no android_vr spoofing)
+    let args1 = build_args(&[]);
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 95).await?;
+    if att1.success {
+        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+            if let Ok(bytes) = fs::read(&target_file) {
+                if is_complete_m4a_container(&bytes) {
+                    return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
                 }
             }
         }
     }
-    let mut last_output = Some(att1);
+    let joined1 = att1.logs.join(" ");
+    if joined1.contains("Sign in") || joined1.contains("bot") || joined1.contains("403") {
+        needs_cookies = true;
+    }
+    attempt_errors.push(format_ytdlp_failure(&att1, "default"));
 
-    // Attempt 2: Explicit alternate YouTube player clients
-    if validated_bytes.is_none() {
-        clear_staging(&tmp_dir);
-        let att2 = run_ytdlp_attempt(
-            vec![
-                "--no-playlist".into(),
-                "--no-warnings".into(),
-                "--no-progress".into(),
-                "--no-mtime".into(),
-                "-N".into(),
-                "4".into(),
-                "--socket-timeout".into(),
-                "10".into(),
-                "--retries".into(),
-                "2".into(),
-                "--fragment-retries".into(),
-                "2".into(),
-                "--extractor-args".into(),
-                "youtube:player_client=tv,web_embedded,mweb,android_vr".into(),
-                "-f".into(),
-                format_selector.into(),
-                "-o".into(),
-                out_str.clone(),
-                watch_url.clone(),
-            ],
-            35,
-        )
-        .await;
+    // Attempt 2: Non-VR alternate player clients (tv_simply, web_embedded, mweb, android_sdkless)
+    clear_staging(&tmp_dir);
+    let args2 = build_args(&[
+        "--extractor-args",
+        "youtube:player_client=tv_simply,web_embedded,mweb,android_sdkless",
+    ]);
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 75).await?;
+    if att2.success {
+        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+            if let Ok(bytes) = fs::read(&target_file) {
+                if is_complete_m4a_container(&bytes) {
+                    return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
+                }
+            }
+        }
+    }
+    let joined2 = att2.logs.join(" ");
+    if joined2.contains("Sign in") || joined2.contains("bot") || joined2.contains("403") {
+        needs_cookies = true;
+    }
+    attempt_errors.push(format_ytdlp_failure(&att2, "fallback"));
 
-        if let Ok(Ok(ref out)) = att2 {
-            if out.status.success() {
+    // Attempt 3: Windows browser cookies only when bot-check/403 was explicitly reported
+    #[cfg(target_os = "windows")]
+    if needs_cookies {
+        for browser in ["firefox", "edge"] {
+            clear_staging(&tmp_dir);
+            let args3 = build_args(&["--cookies-from-browser", browser]);
+            let att3 = run_ytdlp_streaming(&bin_path, &args3, 45).await?;
+            if att3.success {
                 if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                     if let Ok(bytes) = fs::read(&target_file) {
                         if is_complete_m4a_container(&bytes) {
-                            validated_bytes = Some(bytes);
-                        }
-                    }
-                }
-            }
-        }
-        last_output = Some(att2);
-    }
-
-    // Attempt 3: Windows browser cookies fallback if bot-check or 403 occurs
-    #[cfg(target_os = "windows")]
-    if validated_bytes.is_none() {
-        for browser in ["firefox", "edge", "chrome"] {
-            clear_staging(&tmp_dir);
-            let att3 = run_ytdlp_attempt(
-                vec![
-                    "--no-playlist".into(),
-                    "--no-warnings".into(),
-                    "--no-progress".into(),
-                    "--no-mtime".into(),
-                    "-N".into(),
-                    "4".into(),
-                    "--socket-timeout".into(),
-                    "10".into(),
-                    "--retries".into(),
-                    "2".into(),
-                    "--fragment-retries".into(),
-                    "2".into(),
-                    "--cookies-from-browser".into(),
-                    browser.into(),
-                    "-f".into(),
-                    format_selector.into(),
-                    "-o".into(),
-                    out_str.clone(),
-                    watch_url.clone(),
-                ],
-                30,
-            )
-            .await;
-
-            if let Ok(Ok(ref out)) = att3 {
-                if out.status.success() {
-                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                        if let Ok(bytes) = fs::read(&target_file) {
-                            if is_complete_m4a_container(&bytes) {
-                                validated_bytes = Some(bytes);
-                                break;
-                            }
+                            return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
                         }
                     }
                 }
             }
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = needs_cookies;
 
-    if let Some(bytes) = validated_bytes {
-        return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
-    }
-
-    let err_msg = match last_output {
-        Some(Ok(Ok(out))) => {
-            let stderr_text = String::from_utf8_lossy(&out.stderr);
-            let excerpt: String = stderr_text
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .rev()
-                .take(2)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ");
-            if excerpt.is_empty() {
-                format!("yt-dlp exited with {} without a complete M4A file", out.status)
-            } else {
-                format!("yt-dlp failed: {excerpt}")
-            }
-        }
-        Some(Ok(Err(e))) => format!("Failed spawning yt-dlp: {e}"),
-        Some(Err(_)) | None => "yt-dlp timed out downloading M4A audio".to_string(),
-    };
-    Err(err_msg)
+    Err(attempt_errors.join(" | "))
 }
 
 struct RaceCandidate {
     provider: String,
-    prof_key: Option<&'static str>,
-    ua: Option<&'static str>,
-    attach_web_origin: Option<bool>,
     urls: Vec<(String, String, Option<u64>)>,
 }
 
@@ -2407,13 +2204,13 @@ async fn race_download_candidates(
     dl_client: &reqwest::Client,
     racers: Vec<RaceCandidate>,
     max_wait_secs: u64,
-) -> Result<(Vec<u8>, String, Option<&'static str>), Vec<String>> {
+) -> Result<(Vec<u8>, String), Vec<String>> {
     if racers.is_empty() {
         return Err(Vec::new());
     }
     let total = racers.len();
     let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, Option<&'static str>), String>>(total);
+        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String), String>>(total);
     let mut handles = Vec::with_capacity(total);
 
     for racer in racers {
@@ -2432,9 +2229,9 @@ async fn race_download_candidates(
                         &url,
                         false,
                         Some(&mime),
-                        racer.ua,
+                        None,
                         content_len,
-                        racer.attach_web_origin,
+                        None,
                         true,
                     ),
                 )
@@ -2442,7 +2239,7 @@ async fn race_download_candidates(
                 {
                     Ok(Ok((bytes, _resolved_mime))) => {
                         let _ = tx_clone
-                            .send(Ok((bytes, racer.provider.clone(), racer.prof_key)))
+                            .send(Ok((bytes, racer.provider.clone())))
                             .await;
                         return;
                     }
@@ -2493,47 +2290,6 @@ async fn race_download_candidates(
     Err(failures)
 }
 
-async fn resolve_innertube_profile(
-    api_client: &reqwest::Client,
-    api_key: &str,
-    id: &str,
-    quality_val: &str,
-    prof: InnertubeClientProfile,
-) -> (Option<String>, Option<(&'static str, &'static str, Vec<InnertubeCandidate>)>) {
-    let visitor_data =
-        fetch_youtube_visitor_data_for_profile(api_client, api_key, prof, false).await;
-    let (mut status_err, mut resolved) = fetch_innertube_player_candidates(
-        api_client,
-        api_key,
-        id,
-        quality_val,
-        visitor_data.as_deref(),
-        prof,
-    )
-    .await;
-
-    if status_err
-        .as_deref()
-        .is_some_and(|s| s.starts_with("LOGIN_REQUIRED"))
-    {
-        let fresh_vd =
-            fetch_youtube_visitor_data_for_profile(api_client, api_key, prof, true).await;
-        let retry = fetch_innertube_player_candidates(
-            api_client,
-            api_key,
-            id,
-            quality_val,
-            fresh_vd.as_deref(),
-            prof,
-        )
-        .await;
-        status_err = retry.0;
-        resolved = retry.1;
-    }
-
-    (status_err, resolved)
-}
-
 async fn try_invidious_fallback_download(
     api_client: &reqwest::Client,
     dl_client: &reqwest::Client,
@@ -2550,9 +2306,6 @@ async fn try_invidious_fallback_download(
         .flatten()
         .map(|(node, candidates)| RaceCandidate {
             provider: node.to_string(),
-            prof_key: None,
-            ua: None,
-            attach_web_origin: None,
             urls: candidates
                 .into_iter()
                 .take(2)
@@ -2562,7 +2315,7 @@ async fn try_invidious_fallback_download(
         .collect();
 
     match race_download_candidates(dl_client, racers, 22).await {
-        Ok((bytes, provider, _)) => Some((bytes, "audio/mp4".to_string(), provider)),
+        Ok((bytes, provider)) => Some((bytes, "audio/mp4".to_string(), provider)),
         Err(_) => None,
     }
 }
@@ -2739,10 +2492,9 @@ pub async fn vault_download_liked_audio(
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let skip_mirrors_flag = skip_mirrors.unwrap_or(false);
-    let api_client = build_http_client(15)?;
     let dl_client = build_http_client(35)?;
 
-    // 1. User-configured custom NewPipe/proxy server (if provided)
+    // 1. User-configured custom proxy server (if provided)
     if let Some(proxy_raw) = custom_proxy_url {
         let trimmed = proxy_raw.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -2771,9 +2523,9 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2. Primary yt-dlp single-format M4A downloader (consistent M4A container for all tracks)
+    // 2. Primary yt-dlp + Deno single-format M4A downloader (no android_vr spoofing)
     let mut failures: Vec<String> = Vec::new();
-    let ytdlp_setup_client = build_http_client(60)?;
+    let ytdlp_setup_client = build_binary_download_client()?;
     match try_ytdlp_download(&ytdlp_setup_client, id, &quality_val).await {
         Ok((bytes, mime, provider)) => {
             let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
@@ -2788,109 +2540,7 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 3. Fallback: Direct NewPipe / Innertube M4A profiles (per-client visitorData + youtubei.googleapis.com)
-    let api_key = fetch_innertube_api_key(&api_client, id).await;
-    let ordered = ordered_innertube_profiles().await;
-    let mut prof_iter = ordered.into_iter();
-
-    if let Some(primary_prof) = prof_iter.next() {
-        if let Ok((status_err, resolved)) = tokio::time::timeout(
-            Duration::from_secs(12),
-            resolve_innertube_profile(&api_client, &api_key, id, &quality_val, primary_prof),
-        )
-        .await
-        {
-            if let Some((prof_key, ua, candidates)) = resolved {
-                let racer = RaceCandidate {
-                    provider: format!("newpipe_{prof_key}"),
-                    prof_key: Some(primary_prof.key),
-                    ua: Some(ua),
-                    attach_web_origin: Some(primary_prof.attach_web_origin),
-                    urls: candidates
-                        .into_iter()
-                        .take(3)
-                        .map(|c| (c.url, c.mime_type, c.content_length))
-                        .collect(),
-                };
-                match race_download_candidates(&dl_client, vec![racer], 24).await {
-                    Ok((bytes, provider, _)) => {
-                        set_last_working_innertube(primary_prof.key).await;
-                        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
-                        return Ok(DownloadAudioResult {
-                            encrypted_bytes,
-                            mime_type: "audio/mp4".to_string(),
-                            provider,
-                        });
-                    }
-                    Err(errs) => failures.extend(errs),
-                }
-            } else if let Some(err_msg) = status_err {
-                failures.push(format!("{}: {err_msg}", primary_prof.key));
-            }
-        } else {
-            failures.push(format!("{}: profile timed out", primary_prof.key));
-        }
-    }
-
-    // 2B. Probe remaining Innertube profiles in pairs of 2 (avoiding 12-request HTTP/2 burst timeouts) and race each winning pair
-    let remaining_profiles: Vec<InnertubeClientProfile> = prof_iter.collect();
-    for pair in remaining_profiles.chunks(2) {
-        let mut pair_handles = Vec::with_capacity(pair.len());
-        for &prof in pair {
-            let client_c = api_client.clone();
-            let key_c = api_key.clone();
-            let id_c = id.to_string();
-            let qual_c = quality_val.clone();
-            pair_handles.push(tokio::spawn(async move {
-                let res = tokio::time::timeout(
-                    Duration::from_secs(12),
-                    resolve_innertube_profile(&client_c, &key_c, &id_c, &qual_c, prof),
-                )
-                .await;
-                (prof, res)
-            }));
-        }
-
-        let mut racers: Vec<RaceCandidate> = Vec::new();
-        for handle in pair_handles {
-            if let Ok((prof, Ok((status_err, resolved)))) = handle.await {
-                if let Some((prof_key, ua, candidates)) = resolved {
-                    racers.push(RaceCandidate {
-                        provider: format!("newpipe_{prof_key}"),
-                        prof_key: Some(prof.key),
-                        ua: Some(ua),
-                        attach_web_origin: Some(prof.attach_web_origin),
-                        urls: candidates
-                            .into_iter()
-                            .take(3)
-                            .map(|c| (c.url, c.mime_type, c.content_length))
-                            .collect(),
-                    });
-                } else if let Some(err_msg) = status_err {
-                    failures.push(format!("{}: {err_msg}", prof.key));
-                }
-            }
-        }
-
-        if !racers.is_empty() {
-            match race_download_candidates(&dl_client, racers, 25).await {
-                Ok((bytes, provider, prof_key_opt)) => {
-                    if let Some(pk) = prof_key_opt {
-                        set_last_working_innertube(pk).await;
-                    }
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
-                    return Ok(DownloadAudioResult {
-                        encrypted_bytes,
-                        mime_type: "audio/mp4".to_string(),
-                        provider,
-                    });
-                }
-                Err(errs) => failures.extend(errs),
-            }
-        }
-    }
-
-    // 3. Fallback Piped & Invidious mirrors raced concurrently
+    // 3. Fallback Piped & Invidious mirrors raced concurrently (without Innertube android_vr spoofing)
     if !skip_mirrors_flag {
         let mirror_client = build_http_client(8)?;
         let piped_results = probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val).await;
@@ -2898,9 +2548,6 @@ pub async fn vault_download_liked_audio(
             .into_iter()
             .map(|(node, candidates)| RaceCandidate {
                 provider: node.to_string(),
-                prof_key: None,
-                ua: None,
-                attach_web_origin: None,
                 urls: candidates
                     .into_iter()
                     .take(2)
@@ -2911,7 +2558,7 @@ pub async fn vault_download_liked_audio(
 
         if !piped_racers.is_empty() {
             match race_download_candidates(&dl_client, piped_racers, 25).await {
-                Ok((bytes, provider, _)) => {
+                Ok((bytes, provider)) => {
                     let encrypted_bytes = save_encrypted_audio_files(id, &bytes, "audio/mp4")?;
                     return Ok(DownloadAudioResult {
                         encrypted_bytes,
@@ -2936,7 +2583,7 @@ pub async fn vault_download_liked_audio(
     }
 
     let detail = if failures.is_empty() {
-        "M4A audio stream unavailable from NewPipe/Innertube".to_string()
+        "M4A audio stream unavailable from yt-dlp".to_string()
     } else {
         failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
     };
