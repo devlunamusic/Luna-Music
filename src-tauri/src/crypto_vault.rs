@@ -12,6 +12,7 @@ use std::{
     io::Cursor,
     net::IpAddr,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
@@ -32,6 +33,7 @@ static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (S
 static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
     OnceLock::new();
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> = OnceLock::new();
+static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
 fn strip_topic_suffix(raw: &str) -> String {
@@ -2030,6 +2032,369 @@ async fn probe_all_piped_nodes(
     [p0, p1, p2].into_iter().flatten().collect()
 }
 
+#[cfg(target_os = "windows")]
+fn new_silent_std_command(bin: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let mut cmd = std::process::Command::new(bin);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(not(target_os = "windows"))]
+fn new_silent_std_command(bin: &Path) -> std::process::Command {
+    std::process::Command::new(bin)
+}
+
+fn is_valid_ytdlp_binary(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1_000_000 {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(mut f) = fs::File::open(path) {
+            use std::io::Read;
+            let mut magic = [0u8; 2];
+            if f.read_exact(&mut magic).is_ok() {
+                return &magic == b"MZ";
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+fn find_ytdlp_on_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(bin_name);
+        if is_valid_ytdlp_binary(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String> {
+    let bin_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let bin_dir = app_root_dir()?.join("bin");
+    fs::create_dir_all(&bin_dir).map_err(|e| format!("Failed creating bin dir: {e}"))?;
+    let local_bin = bin_dir.join(bin_name);
+
+    if is_valid_ytdlp_binary(&local_bin) {
+        return Ok(local_bin);
+    }
+
+    let lock = YTDLP_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+
+    if is_valid_ytdlp_binary(&local_bin) {
+        return Ok(local_bin);
+    }
+    if let Some(sys_bin) = find_ytdlp_on_path(bin_name) {
+        return Ok(sys_bin);
+    }
+
+    let release_url = if cfg!(target_os = "windows") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+    } else {
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+    };
+
+    let resp = client
+        .get(release_url)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .map_err(|e| format!("Failed downloading yt-dlp helper: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("yt-dlp release download HTTP {}", resp.status()));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading yt-dlp helper bytes: {e}"))?;
+    if bytes.len() < 1_000_000 {
+        return Err("Downloaded yt-dlp binary failed size check".into());
+    }
+    #[cfg(target_os = "windows")]
+    if bytes.len() < 2 || &bytes[..2] != b"MZ" {
+        return Err("Downloaded yt-dlp.exe is not a valid Windows executable".into());
+    }
+
+    let tmp_path = bin_dir.join(format!("{bin_name}.tmp"));
+    fs::write(&tmp_path, &bytes).map_err(|e| format!("Failed writing yt-dlp helper: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, &local_bin) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed finalizing yt-dlp helper: {e}"));
+    }
+
+    Ok(local_bin)
+}
+
+struct StagingDirGuard(PathBuf);
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub async fn prewarm_ytdlp_if_missing() {
+    if let Ok(client) = build_http_client(60) {
+        let _ = ensure_ytdlp_binary(&client).await;
+    }
+}
+
+async fn try_ytdlp_download(
+    setup_client: &reqwest::Client,
+    track_id: &str,
+    quality: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    let bin_path = ensure_ytdlp_binary(setup_client).await?;
+
+    // Strictly 1 single audio-only M4A format across all tracks (never muxing, never webm/opus, never video)
+    let format_selector = match quality {
+        "saver" => "bestaudio[ext=m4a][abr<=96]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        "balanced" => "bestaudio[ext=m4a][abr<=160]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+        _ => "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]",
+    };
+    let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
+
+    let tmp_dir = cache_sub_dir("tmp")?.join(format!("{track_id}_{}", now_millis()));
+    fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    let _staging_guard = StagingDirGuard(tmp_dir.clone());
+    let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
+    let out_str = out_template.to_string_lossy().to_string();
+
+    let clear_staging = |dir: &Path| {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    };
+
+    let find_complete_staged_file = |dir: &Path| -> Option<PathBuf> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".temp") {
+                    continue;
+                }
+                if let Ok(meta) = p.metadata() {
+                    if meta.len() >= 16384 {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let run_ytdlp_attempt = |args: Vec<String>, timeout_secs: u64| {
+        let bin = bin_path.clone();
+        async move {
+            let mut std_cmd = new_silent_std_command(&bin);
+            std_cmd
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut cmd = tokio::process::Command::from(std_cmd);
+            cmd.kill_on_drop(true);
+            tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await
+        }
+    };
+
+    let mut validated_bytes: Option<Vec<u8>> = None;
+
+    // Attempt 1: yt-dlp auto-selected client with 4 concurrent fragment workers
+    let att1 = run_ytdlp_attempt(
+        vec![
+            "--no-playlist".into(),
+            "--no-warnings".into(),
+            "--no-progress".into(),
+            "--no-mtime".into(),
+            "-N".into(),
+            "4".into(),
+            "--socket-timeout".into(),
+            "10".into(),
+            "--retries".into(),
+            "2".into(),
+            "--fragment-retries".into(),
+            "2".into(),
+            "-f".into(),
+            format_selector.into(),
+            "-o".into(),
+            out_str.clone(),
+            watch_url.clone(),
+        ],
+        45,
+    )
+    .await;
+
+    if let Ok(Ok(ref out)) = att1 {
+        if out.status.success() {
+            if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                if let Ok(bytes) = fs::read(&target_file) {
+                    if is_complete_m4a_container(&bytes) {
+                        validated_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    let mut last_output = Some(att1);
+
+    // Attempt 2: Explicit alternate YouTube player clients
+    if validated_bytes.is_none() {
+        clear_staging(&tmp_dir);
+        let att2 = run_ytdlp_attempt(
+            vec![
+                "--no-playlist".into(),
+                "--no-warnings".into(),
+                "--no-progress".into(),
+                "--no-mtime".into(),
+                "-N".into(),
+                "4".into(),
+                "--socket-timeout".into(),
+                "10".into(),
+                "--retries".into(),
+                "2".into(),
+                "--fragment-retries".into(),
+                "2".into(),
+                "--extractor-args".into(),
+                "youtube:player_client=tv,web_embedded,mweb,android_vr".into(),
+                "-f".into(),
+                format_selector.into(),
+                "-o".into(),
+                out_str.clone(),
+                watch_url.clone(),
+            ],
+            35,
+        )
+        .await;
+
+        if let Ok(Ok(ref out)) = att2 {
+            if out.status.success() {
+                if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                    if let Ok(bytes) = fs::read(&target_file) {
+                        if is_complete_m4a_container(&bytes) {
+                            validated_bytes = Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        last_output = Some(att2);
+    }
+
+    // Attempt 3: Windows browser cookies fallback if bot-check or 403 occurs
+    #[cfg(target_os = "windows")]
+    if validated_bytes.is_none() {
+        for browser in ["firefox", "edge", "chrome"] {
+            clear_staging(&tmp_dir);
+            let att3 = run_ytdlp_attempt(
+                vec![
+                    "--no-playlist".into(),
+                    "--no-warnings".into(),
+                    "--no-progress".into(),
+                    "--no-mtime".into(),
+                    "-N".into(),
+                    "4".into(),
+                    "--socket-timeout".into(),
+                    "10".into(),
+                    "--retries".into(),
+                    "2".into(),
+                    "--fragment-retries".into(),
+                    "2".into(),
+                    "--cookies-from-browser".into(),
+                    browser.into(),
+                    "-f".into(),
+                    format_selector.into(),
+                    "-o".into(),
+                    out_str.clone(),
+                    watch_url.clone(),
+                ],
+                30,
+            )
+            .await;
+
+            if let Ok(Ok(ref out)) = att3 {
+                if out.status.success() {
+                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                        if let Ok(bytes) = fs::read(&target_file) {
+                            if is_complete_m4a_container(&bytes) {
+                                validated_bytes = Some(bytes);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(bytes) = validated_bytes {
+        return Ok((bytes, "audio/mp4".to_string(), "yt-dlp".to_string()));
+    }
+
+    let err_msg = match last_output {
+        Some(Ok(Ok(out))) => {
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            let excerpt: String = stderr_text
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(2)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            if excerpt.is_empty() {
+                format!("yt-dlp exited with {} without a complete M4A file", out.status)
+            } else {
+                format!("yt-dlp failed: {excerpt}")
+            }
+        }
+        Some(Ok(Err(e))) => format!("Failed spawning yt-dlp: {e}"),
+        Some(Err(_)) | None => "yt-dlp timed out downloading M4A audio".to_string(),
+    };
+    Err(err_msg)
+}
+
 struct RaceCandidate {
     provider: String,
     prof_key: Option<&'static str>,
@@ -2406,10 +2771,26 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2A. Try the primary Innertube client cleanly first (ordered_innertube_profiles already puts LAST_WORKING_INNERTUBE first)
+    // 2. Primary yt-dlp single-format M4A downloader (consistent M4A container for all tracks)
+    let mut failures: Vec<String> = Vec::new();
+    let ytdlp_setup_client = build_http_client(60)?;
+    match try_ytdlp_download(&ytdlp_setup_client, id, &quality_val).await {
+        Ok((bytes, mime, provider)) => {
+            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+            return Ok(DownloadAudioResult {
+                encrypted_bytes,
+                mime_type: "audio/mp4".to_string(),
+                provider,
+            });
+        }
+        Err(ytdlp_err) => {
+            failures.push(ytdlp_err);
+        }
+    }
+
+    // 3. Fallback: Direct NewPipe / Innertube M4A profiles (per-client visitorData + youtubei.googleapis.com)
     let api_key = fetch_innertube_api_key(&api_client, id).await;
     let ordered = ordered_innertube_profiles().await;
-    let mut failures: Vec<String> = Vec::new();
     let mut prof_iter = ordered.into_iter();
 
     if let Some(primary_prof) = prof_iter.next() {
