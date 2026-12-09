@@ -773,23 +773,23 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
     }
   }
 
-  // Try direct Innertube player clients (works from desktop / residential IPs)
-  let visitorData = '';
+  // Try direct Innertube player clients via youtubei.googleapis.com with per-client visitorData
+  let innertubeApiKey = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
   try {
-    const vdResp = await fetch('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: 'https://www.youtube.com' },
-      body: JSON.stringify({
-        context: { client: { clientName: 'WEB', clientVersion: '2.20250219.01.00', hl: 'en', gl: 'US' } },
-      }),
-      signal: AbortSignal.timeout(3500),
+    const embedResp = await fetch(`https://www.youtube.com/embed/${videoId}`, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(3000),
     });
-    if (vdResp.ok) {
-      const vdJson = (await vdResp.json()) as { responseContext?: { visitorData?: string } };
-      visitorData = vdJson.responseContext?.visitorData || '';
+    if (embedResp.ok) {
+      const html = await embedResp.text();
+      const keyMatch = html.match(/"INNERTUBE_API_KEY":"([^"]+)"/);
+      if (keyMatch?.[1]) innertubeApiKey = keyMatch[1];
     }
   } catch {
-    // optional
+    // fallback to public default key
   }
 
   const innertubeClients = [
@@ -801,6 +801,21 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
       client: {
         clientName: 'ANDROID_VR',
         clientVersion: '1.65.10',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12L',
+        androidSdkVersion: 32,
+      },
+    },
+    {
+      name: 'innertube_android_vr_160',
+      id: '28',
+      version: '1.60.19',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.60.19',
         deviceMake: 'Oculus',
         deviceModel: 'Quest 3',
         osName: 'Android',
@@ -824,20 +839,6 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
       },
     },
     {
-      name: 'innertube_visionos',
-      id: '101',
-      version: '1.02',
-      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-      client: {
-        clientName: 'VISIONOS',
-        clientVersion: '1.02',
-        deviceMake: 'Apple',
-        deviceModel: 'RealityDevice17,1',
-        osName: 'visionOS',
-        osVersion: '26.5.23O471',
-      },
-    },
-    {
       name: 'innertube_ios',
       id: '5',
       version: '20.11.6',
@@ -854,11 +855,11 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
     {
       name: 'innertube_android',
       id: '3',
-      version: '21.03.36',
-      ua: 'com.google.android.youtube/21.03.36 (Linux; U; Android 14) gzip',
+      version: '20.10.38',
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
       client: {
         clientName: 'ANDROID',
-        clientVersion: '21.03.36',
+        clientVersion: '20.10.38',
         deviceMake: 'Google',
         deviceModel: 'Pixel 8',
         osName: 'Android',
@@ -866,30 +867,80 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
         androidSdkVersion: 34,
       },
     },
+    {
+      name: 'innertube_visionos',
+      id: '101',
+      version: '1.02',
+      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      client: {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471',
+      },
+    },
   ];
 
   try {
     const resolved = await Promise.any(
       innertubeClients.map(async (ic) => {
+        let clientVisitorData = '';
+        try {
+          const vdResp = await fetch(
+            `https://youtubei.googleapis.com/youtubei/v1/visitor_id?key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': ic.ua,
+                'X-Goog-Api-Format-Version': '2',
+              },
+              body: JSON.stringify({
+                context: { client: { ...ic.client, hl: 'en', gl: 'US' } },
+              }),
+              signal: AbortSignal.timeout(3000),
+            }
+          );
+          if (vdResp.ok) {
+            const vdJson = (await vdResp.json()) as { responseContext?: { visitorData?: string } };
+            clientVisitorData = vdJson.responseContext?.visitorData || '';
+          }
+        } catch {
+          // optional
+        }
+
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
           'User-Agent': ic.ua,
+          'X-Goog-Api-Format-Version': '2',
           'X-YouTube-Client-Name': ic.id,
           'X-YouTube-Client-Version': ic.version,
         };
-        if (visitorData) headers['X-Goog-Visitor-Id'] = visitorData;
+        if (clientVisitorData) headers['X-Goog-Visitor-Id'] = clientVisitorData;
 
-        const resp = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            context: { client: { ...ic.client, hl: 'en', gl: 'US', ...(visitorData ? { visitorData } : {}) } },
-            videoId,
-            contentCheckOk: true,
-            racyCheckOk: true,
-          }),
-          signal: AbortSignal.timeout(5000),
-        });
+        const resp = await fetch(
+          `https://youtubei.googleapis.com/youtubei/v1/player?key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              context: {
+                client: {
+                  ...ic.client,
+                  hl: 'en',
+                  gl: 'US',
+                  ...(clientVisitorData ? { visitorData: clientVisitorData } : {}),
+                },
+              },
+              videoId,
+              contentCheckOk: true,
+              racyCheckOk: true,
+            }),
+            signal: AbortSignal.timeout(5000),
+          }
+        );
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
           playabilityStatus?: { status?: string };
@@ -916,13 +967,13 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
           durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: best.url,
-          mimeType: best.mimeType || 'audio/mp4',
+          mimeType: 'audio/mp4',
           bitrate: best.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: ic.name,
           candidates: audio.slice(0, 4).map((f) => ({
             url: f.url!,
-            mimeType: f.mimeType || 'audio/mp4',
+            mimeType: 'audio/mp4',
             bitrate: f.bitrate || 128000,
             userAgent: ic.ua,
           })),

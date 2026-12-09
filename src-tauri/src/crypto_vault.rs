@@ -27,8 +27,12 @@ const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024; // 8 MB safety cap
 
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
-static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> = OnceLock::new();
+static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (String, u64)>>> =
+    OnceLock::new();
+static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
+    OnceLock::new();
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> = OnceLock::new();
+const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -1510,52 +1514,55 @@ fn pick_innertube_audio_candidates(
     candidates
 }
 
-async fn fetch_youtube_visitor_data(client: &reqwest::Client) -> Option<String> {
-    let cache = VISITOR_DATA_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> String {
+    let cache = INNERTUBE_API_KEY_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
     let now = now_millis();
     {
         let guard = cache.read().await;
-        if let Some((ref vd, expires_at)) = *guard {
-            if expires_at > now && !vd.is_empty() {
-                return Some(vd.clone());
+        if let Some((ref key, expires_at)) = *guard {
+            if expires_at > now && !key.is_empty() {
+                return key.clone();
             }
         }
     }
 
-    let body = serde_json::json!({
-        "context": {
-            "client": {
-                "clientName": "WEB",
-                "clientVersion": "2.20250925.01.00",
-                "hl": "en",
-                "gl": "US"
-            }
-        }
-    });
-    let resp = tokio::time::timeout(
-        Duration::from_millis(2500),
+    let embed_url = format!("https://www.youtube.com/embed/{track_id}");
+    if let Ok(Ok(resp)) = tokio::time::timeout(
+        Duration::from_millis(3000),
         client
-            .post("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .header("Origin", "https://www.youtube.com")
-            .json(&body)
+            .get(&embed_url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+            )
             .send(),
     )
     .await
-    .ok()?
-    .ok()?;
-    if !resp.status().is_success() {
-        return None;
+    {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                if let Some(pos) = html.find("\"INNERTUBE_API_KEY\":\"") {
+                    let rest = &html[pos + "\"INNERTUBE_API_KEY\":\"".len()..];
+                    if let Some(end) = rest.find('"') {
+                        let key = &rest[..end];
+                        if key.len() >= 20
+                            && key.len() <= 80
+                            && key.chars().all(|c| c.is_ascii_graphic())
+                        {
+                            let mut guard = cache.write().await;
+                            *guard = Some((
+                                key.to_string(),
+                                now_millis().saturating_add(6 * 60 * 60 * 1000),
+                            ));
+                            return key.to_string();
+                        }
+                    }
+                }
+            }
+        }
     }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let vd = json
-        .pointer("/responseContext/visitorData")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())?;
 
-    let mut guard = cache.write().await;
-    *guard = Some((vd.clone(), now_millis().saturating_add(15 * 60 * 1000)));
-    Some(vd)
+    DEFAULT_INNERTUBE_API_KEY.to_string()
 }
 
 #[derive(Clone, Copy)]
@@ -1567,7 +1574,6 @@ struct InnertubeClientProfile {
     user_agent: &'static str,
     include_ua_in_context: bool,
     attach_web_origin: bool,
-    third_party_embed: bool,
     device_make: Option<&'static str>,
     device_model: Option<&'static str>,
     os_name: Option<&'static str>,
@@ -1575,13 +1581,11 @@ struct InnertubeClientProfile {
     android_sdk: Option<u32>,
 }
 
-async fn fetch_innertube_player_candidates(
-    api_client: &reqwest::Client,
-    track_id: &str,
-    quality: &str,
-    visitor_data: Option<&str>,
+fn build_innertube_client_obj(
     prof: InnertubeClientProfile,
-) -> (bool, Option<(&'static str, &'static str, Vec<InnertubeCandidate>)>) {
+    visitor_data: Option<&str>,
+    include_ua: bool,
+) -> serde_json::Value {
     let mut client_obj = serde_json::json!({
         "clientName": prof.name,
         "clientVersion": prof.version,
@@ -1589,7 +1593,7 @@ async fn fetch_innertube_player_candidates(
         "gl": "US"
     });
     if let Some(map) = client_obj.as_object_mut() {
-        if prof.include_ua_in_context {
+        if include_ua && prof.include_ua_in_context {
             map.insert("userAgent".into(), serde_json::json!(prof.user_agent));
         }
         if let Some(vd) = visitor_data {
@@ -1611,83 +1615,124 @@ async fn fetch_innertube_player_candidates(
             map.insert("androidSdkVersion".into(), serde_json::json!(v));
         }
     }
+    client_obj
+}
 
-    let mut context_obj = serde_json::json!({
-        "client": client_obj
-    });
-    if prof.third_party_embed {
-        if let Some(ctx_map) = context_obj.as_object_mut() {
-            ctx_map.insert(
-                "thirdParty".into(),
-                serde_json::json!({ "embedUrl": "https://www.youtube.com/" }),
-            );
+async fn fetch_youtube_visitor_data_for_profile(
+    client: &reqwest::Client,
+    api_key: &str,
+    prof: InnertubeClientProfile,
+    force_refresh: bool,
+) -> Option<String> {
+    let cache = VISITOR_DATA_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let now = now_millis();
+    if !force_refresh {
+        let guard = cache.read().await;
+        if let Some((ref vd, expires_at)) = guard.get(prof.key) {
+            if *expires_at > now && !vd.is_empty() {
+                return Some(vd.clone());
+            }
         }
     }
 
-    let mut body = serde_json::json!({
+    let endpoint = format!(
+        "https://youtubei.googleapis.com/youtubei/v1/visitor_id?key={api_key}&prettyPrint=false"
+    );
+    let body = serde_json::json!({
+        "context": {
+            "client": build_innertube_client_obj(prof, None, false)
+        }
+    });
+    let resp = tokio::time::timeout(
+        Duration::from_millis(3000),
+        client
+            .post(&endpoint)
+            .header("User-Agent", prof.user_agent)
+            .header("Content-Type", "application/json")
+            .header("X-Goog-Api-Format-Version", "2")
+            .json(&body)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let vd = json
+        .pointer("/responseContext/visitorData")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())?;
+
+    let mut guard = cache.write().await;
+    guard.insert(prof.key, (vd.clone(), now_millis().saturating_add(15 * 60 * 1000)));
+    Some(vd)
+}
+
+async fn fetch_innertube_player_candidates(
+    api_client: &reqwest::Client,
+    api_key: &str,
+    track_id: &str,
+    quality: &str,
+    visitor_data: Option<&str>,
+    prof: InnertubeClientProfile,
+) -> (Option<String>, Option<(&'static str, &'static str, Vec<InnertubeCandidate>)>) {
+    let client_obj = build_innertube_client_obj(prof, visitor_data, true);
+    let body = serde_json::json!({
         "videoId": track_id,
         "contentCheckOk": true,
         "racyCheckOk": true,
-        "context": context_obj
-    });
-    if prof.third_party_embed {
-        if let Some(body_map) = body.as_object_mut() {
-            body_map.insert(
-                "playbackContext".into(),
-                serde_json::json!({
-                    "contentPlaybackContext": {
-                        "html5Preference": "HTML5_PREF_WANTS"
-                    }
-                }),
-            );
+        "context": {
+            "client": client_obj
         }
-    }
+    });
 
+    let endpoint = format!(
+        "https://youtubei.googleapis.com/youtubei/v1/player?key={api_key}&prettyPrint=false"
+    );
     let mut req = api_client
-        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .post(&endpoint)
         .header("User-Agent", prof.user_agent)
-        .header("Origin", "https://www.youtube.com")
         .header("Content-Type", "application/json")
+        .header("X-Goog-Api-Format-Version", "2")
         .header("X-YouTube-Client-Name", prof.id)
         .header("X-YouTube-Client-Version", prof.version);
-    if prof.attach_web_origin {
-        req = req.header("Referer", "https://www.youtube.com/");
-    }
     if let Some(vd) = visitor_data {
         req = req.header("X-Goog-Visitor-Id", vd);
     }
 
     let Ok(resp) = req.json(&body).send().await else {
-        return (false, None);
+        return (Some("player request failed".to_string()), None);
     };
-    if !resp.status().is_success() {
-        return (false, None);
+    let http_status = resp.status();
+    if !http_status.is_success() {
+        return (Some(format!("HTTP {http_status}")), None);
     }
     let Ok(json) = resp.json::<serde_json::Value>().await else {
-        return (false, None);
+        return (Some("invalid JSON response".to_string()), None);
     };
     let status = json
         .pointer("/playabilityStatus/status")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    if status == "LOGIN_REQUIRED" {
-        return (true, None);
-    }
     if status != "OK" {
-        return (false, None);
+        let reason = json
+            .pointer("/playabilityStatus/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let msg = if reason.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status} ({reason})")
+        };
+        return (Some(msg), None);
     }
     let candidates = pick_innertube_audio_candidates(&json, quality);
     if candidates.is_empty() {
-        (false, None)
+        (Some("no M4A streams".to_string()), None)
     } else {
-        (false, Some((prof.key, prof.user_agent, candidates)))
-    }
-}
-
-async fn clear_youtube_visitor_data_cache() {
-    if let Some(cache) = VISITOR_DATA_CACHE.get() {
-        let mut guard = cache.write().await;
-        *guard = None;
+        (None, Some((prof.key, prof.user_agent, candidates)))
     }
 }
 
@@ -1700,7 +1745,20 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         include_ua_in_context: true,
         attach_web_origin: false,
-        third_party_embed: false,
+        device_make: Some("Oculus"),
+        device_model: Some("Quest 3"),
+        os_name: Some("Android"),
+        os_version: Some("12L"),
+        android_sdk: Some(32),
+    };
+    let p_vr_160 = InnertubeClientProfile {
+        key: "android_vr_160",
+        name: "ANDROID_VR",
+        version: "1.60.19",
+        id: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        include_ua_in_context: true,
+        attach_web_origin: false,
         device_make: Some("Oculus"),
         device_model: Some("Quest 3"),
         os_name: Some("Android"),
@@ -1715,72 +1773,11 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip",
         include_ua_in_context: true,
         attach_web_origin: false,
-        third_party_embed: false,
         device_make: Some("Oculus"),
         device_model: Some("Quest 3"),
         os_name: Some("Android"),
         os_version: Some("12"),
         android_sdk: Some(32),
-    };
-    let p_tv_embed = InnertubeClientProfile {
-        key: "tvhtml5_embedded",
-        name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version: "2.0",
-        id: "85",
-        user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
-        include_ua_in_context: false,
-        attach_web_origin: true,
-        third_party_embed: true,
-        device_make: None,
-        device_model: None,
-        os_name: None,
-        os_version: None,
-        android_sdk: None,
-    };
-    let p_web_embed = InnertubeClientProfile {
-        key: "web_embedded",
-        name: "WEB_EMBEDDED_PLAYER",
-        version: "1.20260206.01.00",
-        id: "56",
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-        include_ua_in_context: false,
-        attach_web_origin: true,
-        third_party_embed: true,
-        device_make: None,
-        device_model: None,
-        os_name: None,
-        os_version: None,
-        android_sdk: None,
-    };
-    let p_android_ts = InnertubeClientProfile {
-        key: "android_testsuite",
-        name: "ANDROID_TESTSUITE",
-        version: "1.9",
-        id: "30",
-        user_agent: "com.google.android.youtube/1.9 (Linux; U; Android 13; en_US; Pixel 7) gzip",
-        include_ua_in_context: false,
-        attach_web_origin: false,
-        third_party_embed: false,
-        device_make: Some("Google"),
-        device_model: Some("Pixel 7"),
-        os_name: Some("Android"),
-        os_version: Some("13"),
-        android_sdk: Some(33),
-    };
-    let p_visionos = InnertubeClientProfile {
-        key: "visionos",
-        name: "VISIONOS",
-        version: "1.02",
-        id: "101",
-        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
-        include_ua_in_context: true,
-        attach_web_origin: true,
-        third_party_embed: false,
-        device_make: Some("Apple"),
-        device_model: Some("RealityDevice17,1"),
-        os_name: Some("visionOS"),
-        os_version: Some("26.5.23O471"),
-        android_sdk: None,
     };
     let p_ios = InnertubeClientProfile {
         key: "ios",
@@ -1790,7 +1787,6 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
         user_agent: "com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
         include_ua_in_context: false,
         attach_web_origin: false,
-        third_party_embed: false,
         device_make: Some("Apple"),
         device_model: Some("iPhone16,2"),
         os_name: Some("iPhone"),
@@ -1800,28 +1796,39 @@ async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
     let p_android = InnertubeClientProfile {
         key: "android",
         name: "ANDROID",
-        version: "21.03.36",
+        version: "20.10.38",
         id: "3",
-        user_agent: "com.google.android.youtube/21.03.36 (Linux; U; Android 14) gzip",
+        user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
         include_ua_in_context: false,
         attach_web_origin: false,
-        third_party_embed: false,
         device_make: Some("Google"),
         device_model: Some("Pixel 8"),
         os_name: Some("Android"),
         os_version: Some("14"),
         android_sdk: Some(34),
     };
+    let p_visionos = InnertubeClientProfile {
+        key: "visionos",
+        name: "VISIONOS",
+        version: "1.02",
+        id: "101",
+        user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        include_ua_in_context: true,
+        attach_web_origin: false,
+        device_make: Some("Apple"),
+        device_model: Some("RealityDevice17,1"),
+        os_name: Some("visionOS"),
+        os_version: Some("26.5.23O471"),
+        android_sdk: None,
+    };
 
     let mut base = vec![
         p_vr_165,
+        p_vr_160,
         p_vr_143,
-        p_tv_embed,
-        p_web_embed,
-        p_android_ts,
-        p_visionos,
         p_ios,
         p_android,
+        p_visionos,
     ];
     if let Some(lock) = LAST_WORKING_INNERTUBE.get() {
         if let Some(last_key) = *lock.read().await {
@@ -1845,16 +1852,16 @@ fn piped_nodes_for_preset(preset: &str) -> Vec<&'static str> {
         "piped_kavin" => vec![
             "https://pipedapi.kavin.rocks",
             "https://api.piped.private.coffee",
-            "https://pipedapi.adminforge.de",
+            "https://pipedapi.ducks.party",
         ],
         "piped_adminforge" => vec![
-            "https://pipedapi.adminforge.de",
+            "https://pipedapi.ducks.party",
             "https://api.piped.private.coffee",
             "https://pipedapi.kavin.rocks",
         ],
         _ => vec![
             "https://api.piped.private.coffee",
-            "https://pipedapi.adminforge.de",
+            "https://pipedapi.ducks.party",
             "https://pipedapi.kavin.rocks",
         ],
     }
@@ -1991,7 +1998,7 @@ async fn probe_all_piped_nodes(
 ) -> Vec<(&'static str, Vec<(String, String)>)> {
     let nodes = piped_nodes_for_preset(preset);
     let n0 = nodes.first().copied().unwrap_or("https://api.piped.private.coffee");
-    let n1 = nodes.get(1).copied().unwrap_or("https://pipedapi.adminforge.de");
+    let n1 = nodes.get(1).copied().unwrap_or("https://pipedapi.ducks.party");
     let n2 = nodes.get(2).copied().unwrap_or("https://pipedapi.kavin.rocks");
 
     let (p0, p1, p2) = tokio::join!(
@@ -2085,6 +2092,7 @@ fn is_allowed_http_proxy_host(host: &str) -> bool {
         || h == "google.com"
         || h.ends_with(".google.com")
         || h == "api.piped.private.coffee"
+        || h == "pipedapi.ducks.party"
         || h == "pipedapi.adminforge.de"
         || h == "pipedapi.kavin.rocks"
         || h == "inv.nadeko.net"
@@ -2267,14 +2275,17 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2. Direct NewPipe / Innertube M4A profiles (sticky last-working profile)
-    let mut visitor_data = fetch_youtube_visitor_data(&api_client).await;
+    // 2. Direct NewPipe / Innertube M4A profiles (per-client visitorData + youtubei.googleapis.com)
+    let api_key = fetch_innertube_api_key(&api_client, id).await;
     let ordered = ordered_innertube_profiles().await;
     let mut failures: Vec<String> = Vec::new();
 
     for prof in ordered {
-        let (mut login_req, mut resolved) = fetch_innertube_player_candidates(
+        let visitor_data =
+            fetch_youtube_visitor_data_for_profile(&api_client, &api_key, prof, false).await;
+        let (mut status_err, mut resolved) = fetch_innertube_player_candidates(
             &api_client,
+            &api_key,
             id,
             &quality_val,
             visitor_data.as_deref(),
@@ -2282,12 +2293,22 @@ pub async fn vault_download_liked_audio(
         )
         .await;
 
-        if login_req && visitor_data.is_some() {
-            clear_youtube_visitor_data_cache().await;
-            visitor_data = None;
-            let retry =
-                fetch_innertube_player_candidates(&api_client, id, &quality_val, None, prof).await;
-            login_req = retry.0;
+        if status_err
+            .as_deref()
+            .is_some_and(|s| s.starts_with("LOGIN_REQUIRED"))
+        {
+            let fresh_vd =
+                fetch_youtube_visitor_data_for_profile(&api_client, &api_key, prof, true).await;
+            let retry = fetch_innertube_player_candidates(
+                &api_client,
+                &api_key,
+                id,
+                &quality_val,
+                fresh_vd.as_deref(),
+                prof,
+            )
+            .await;
+            status_err = retry.0;
             resolved = retry.1;
         }
 
@@ -2322,8 +2343,8 @@ pub async fn vault_download_liked_audio(
                     }
                 }
             }
-        } else if login_req {
-            failures.push(format!("{}: LOGIN_REQUIRED", prof.key));
+        } else if let Some(err_msg) = status_err {
+            failures.push(format!("{}: {err_msg}", prof.key));
         }
     }
 
@@ -2348,10 +2369,11 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    let detail = failures
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "M4A audio stream unavailable from NewPipe/Innertube".to_string());
+    let detail = if failures.is_empty() {
+        "M4A audio stream unavailable from NewPipe/Innertube".to_string()
+    } else {
+        failures.into_iter().take(4).collect::<Vec<_>>().join(" | ")
+    };
     Err(detail)
 }
 
