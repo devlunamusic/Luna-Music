@@ -50,6 +50,77 @@ fn strip_topic_suffix(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn clean_artist_lookup_name(raw: &str) -> String {
+    let stripped = strip_topic_suffix(raw);
+    if stripped.is_empty() {
+        return String::new();
+    }
+    let normalized_ws: String = stripped
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let single_artist_exceptions = [
+        "tyler, the creator",
+        "tyler,the creator",
+        "above & beyond",
+        "simon & garfunkel",
+        "hall & oates",
+        "mumford & sons",
+        "earth, wind & fire",
+        "earth,wind & fire",
+        "chase & status",
+        "tegan & sara",
+        "brooks & dunn",
+        "angus & julia stone",
+        "hootie & the blowfish",
+        "peter, paul and mary",
+        "peter,paul and mary",
+        "florence + the machine",
+    ];
+    if single_artist_exceptions.contains(&normalized_ws.as_str()) {
+        return stripped;
+    }
+    let first_part = stripped.split([',', '&']).next().unwrap_or(&stripped).trim();
+    let lower = first_part.to_ascii_lowercase();
+    let mut cut = first_part.len();
+    for pat in [" feat. ", " ft. ", " featuring "] {
+        if let Some(pos) = lower.find(pat) {
+            cut = cut.min(pos);
+        }
+    }
+    let s = first_part[..cut].trim();
+    if s.is_empty() {
+        stripped
+    } else {
+        s.to_string()
+    }
+}
+
+fn pick_best_ytm_artist<'a>(
+    artists: &'a [ArtistSummaryResult],
+    target_name: &str,
+) -> Option<&'a ArtistSummaryResult> {
+    let target_lower = strip_topic_suffix(target_name).to_ascii_lowercase();
+    artists
+        .iter()
+        .enumerate()
+        .min_by_key(|(idx, a)| {
+            let is_profile = a
+                .subscriber_text
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("profile");
+            let name_lower = strip_topic_suffix(&a.name).to_ascii_lowercase();
+            let not_exact = target_lower.is_empty() || name_lower != target_lower;
+            let no_thumb = a.thumbnail.trim().is_empty();
+            (is_profile, not_exact, no_thumb, *idx)
+        })
+        .map(|(_, a)| a)
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VaultStats {
     pub runtime: String,
@@ -3422,6 +3493,24 @@ pub async fn vault_remove_track_artwork(
 }
 
 #[tauri::command]
+pub async fn vault_remove_artist_image(cache_key: String) -> Result<(), String> {
+    let clean_key = validate_id(&cache_key)?;
+    if let Ok(artists_dir) = cache_sub_dir("artists") {
+        if let Ok(bin_path) = confined_path(&artists_dir, &format!("artist_{clean_key}.bin")) {
+            if bin_path.is_file() {
+                let _ = fs::remove_file(bin_path);
+            }
+        }
+        if let Ok(mime_path) = confined_path(&artists_dir, &format!("artist_{clean_key}.mime")) {
+            if mime_path.is_file() {
+                let _ = fs::remove_file(mime_path);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn vault_remove_track_lyrics(track_id: String) -> Result<(), String> {
     let id = validate_id(&track_id)?.to_string();
     if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
@@ -3608,36 +3697,13 @@ pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadA
     download_and_save_artwork(&client, &url, &bin_path, &mime_path).await
 }
 
-fn collect_ytmusic_image_urls(val: &serde_json::Value, out: &mut Vec<String>) {
-    match val {
-        serde_json::Value::Object(map) => {
-            if let Some(url_str) = map.get("url").and_then(|v| v.as_str()) {
-                if url_str.starts_with("https://")
-                    && (url_str.contains("ggpht.com") || url_str.contains("googleusercontent.com"))
-                {
-                    out.push(url_str.to_string());
-                }
-            }
-            for child in map.values() {
-                collect_ytmusic_image_urls(child, out);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                collect_ytmusic_image_urls(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 #[tauri::command]
 pub async fn vault_fetch_artist_image(
     artist: String,
     cache_key: String,
 ) -> Result<Option<ReadArtworkResult>, String> {
     let key = validate_id(&cache_key)?;
-    let clean_artist = artist.trim();
+    let clean_artist = clean_artist_lookup_name(&artist);
     if clean_artist.is_empty() {
         return Ok(None);
     }
@@ -3650,54 +3716,17 @@ pub async fn vault_fetch_artist_image(
     let client = build_http_client(12)?;
     let mut candidate_urls: Vec<String> = Vec::new();
 
-    // 1. YouTube Music Innertube Artist Search (direct verified artist portrait)
-    let (_, _, ytm_artists) = execute_ytm_search_json(&client, clean_artist, "artists").await;
-    let target_lower = clean_artist.to_ascii_lowercase();
-    let best_ytm = ytm_artists
-        .iter()
-        .find(|a| strip_topic_suffix(&a.name).to_ascii_lowercase() == target_lower)
-        .or_else(|| ytm_artists.first());
-    if let Some(a) = best_ytm {
+    // 1. YouTube Music Innertube Artist Search (canonical verified artist portrait)
+    let (_, _, ytm_artists) = execute_ytm_search_json(&client, &clean_artist, "artists").await;
+    if let Some(a) = pick_best_ytm_artist(&ytm_artists, &clean_artist) {
         if !a.thumbnail.is_empty() {
             candidate_urls.push(normalize_avatar_url(&a.thumbnail));
         }
     }
 
-    // 2. Fallback: raw YouTube Music Innertube image URLs if artist parser found none
+    // 2. Fallback: Public Piped channel search with ?host= unwrapping
     if candidate_urls.is_empty() {
-        let body = serde_json::json!({
-            "context": {
-                "client": {
-                    "clientName": "WEB_REMIX",
-                    "clientVersion": "1.20241120.01.00",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            },
-            "query": clean_artist,
-            "params": "EgWKAQIgAWoKEAMQBBAJEAoQBQ=="
-        });
-        if let Ok(resp) = client
-            .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .json(&body)
-            .send()
-            .await
-        {
-            if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    let mut found = Vec::new();
-                    collect_ytmusic_image_urls(&json, &mut found);
-                    for raw_url in found.into_iter().take(3) {
-                        candidate_urls.push(normalize_avatar_url(&raw_url));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Public Piped channel search with ?host= unwrapping
-    if candidate_urls.is_empty() {
+        let target_lower = clean_artist.to_ascii_lowercase();
         for node in [
             "https://api.piped.private.coffee",
             "https://pipedapi.adminforge.de",
@@ -3705,7 +3734,7 @@ pub async fn vault_fetch_artist_image(
         ] {
             if let Ok(search_url) = reqwest::Url::parse_with_params(
                 &format!("{node}/search"),
-                &[("q", clean_artist), ("filter", "channels")],
+                &[("q", clean_artist.as_str()), ("filter", "channels")],
             ) {
                 if let Ok(resp) = client
                     .get(search_url)
@@ -3716,7 +3745,23 @@ pub async fn vault_fetch_artist_image(
                     if resp.status().is_success() {
                         if let Ok(json) = resp.json::<serde_json::Value>().await {
                             if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
-                                if let Some(first) = items.first() {
+                                let best_item = items
+                                    .iter()
+                                    .find(|it| {
+                                        it.get("name")
+                                            .and_then(|v| v.as_str())
+                                            .map(|n| strip_topic_suffix(n).to_ascii_lowercase() == target_lower)
+                                            .unwrap_or(false)
+                                    })
+                                    .or_else(|| {
+                                        items.iter().find(|it| {
+                                            it.get("verified")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false)
+                                        })
+                                    })
+                                    .or_else(|| items.first());
+                                if let Some(first) = best_item {
                                     if let Some(raw) = first
                                         .get("avatarUrl")
                                         .or_else(|| first.get("thumbnail"))
@@ -6451,6 +6496,20 @@ pub async fn vault_fetch_search(
                 artists.push(a);
             }
         }
+        let q_lower = trimmed.to_ascii_lowercase();
+        artists.sort_by_key(|a| {
+            let is_profile = a
+                .subscriber_text
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("profile");
+            let name_lower = strip_topic_suffix(&a.name).to_ascii_lowercase();
+            let not_exact = name_lower != q_lower;
+            let not_starts = !name_lower.starts_with(&q_lower);
+            (is_profile, not_exact, not_starts)
+        });
     } else {
         let (t, p, a) = execute_ytm_search_json(&client, trimmed, &filter_val).await;
         tracks = t;
@@ -6495,19 +6554,7 @@ pub async fn vault_fetch_artist_details(
         return Err("Artist id or name is required".into());
     }
 
-    let stripped_name = strip_topic_suffix(&raw_name);
-    let first_part = stripped_name.split(',').next().unwrap_or(&stripped_name).trim();
-    let clean_name = {
-        let lower = first_part.to_ascii_lowercase();
-        let mut cut = first_part.len();
-        for pat in [" feat. ", " ft. ", " featuring "] {
-            if let Some(pos) = lower.find(pat) {
-                cut = cut.min(pos);
-            }
-        }
-        let s = first_part[..cut].trim();
-        if s.is_empty() { stripped_name.clone() } else { s.to_string() }
-    };
+    let clean_name = clean_artist_lookup_name(&raw_name);
 
     let client = build_http_client(12)?;
 
@@ -6640,18 +6687,13 @@ pub async fn vault_fetch_artist_details(
 
     if channel_id.is_empty() && !clean_name.is_empty() {
         let (_, _, ytm_artists) = execute_ytm_search_json(&client, &clean_name, "artists").await;
-        let target_lower = clean_name.to_ascii_lowercase();
-        let best = ytm_artists
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase() == target_lower)
-            .or_else(|| ytm_artists.first());
-        if let Some(a) = best {
+        if let Some(a) = pick_best_ytm_artist(&ytm_artists, &clean_name) {
             channel_id = a.id.clone();
             if !a.name.is_empty() {
                 resolved_name = strip_topic_suffix(&a.name);
             }
             if !a.thumbnail.is_empty() {
-                thumbnail = a.thumbnail.clone();
+                thumbnail = normalize_avatar_url(&a.thumbnail);
             }
             if let Some(ref st) = a.subscriber_text {
                 subscriber_text = st.clone();
@@ -6874,19 +6916,14 @@ pub async fn vault_fetch_artist_details(
     // resolve the official YouTube Music artist channel by name and browse it too.
     if albums.is_empty() && playlists.is_empty() && related_artists.is_empty() && !resolved_name.is_empty() {
         let (_, _, ytm_artists) = execute_ytm_search_json(&client, &resolved_name, "artists").await;
-        let target_lower = resolved_name.to_ascii_lowercase();
-        let best = ytm_artists
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase() == target_lower)
-            .or_else(|| ytm_artists.first());
-        if let Some(a) = best {
+        if let Some(a) = pick_best_ytm_artist(&ytm_artists, &resolved_name) {
             if a.id != channel_id {
                 channel_id = a.id.clone();
                 if !a.name.is_empty() {
                     resolved_name = strip_topic_suffix(&a.name);
                 }
-                if thumbnail.is_empty() && !a.thumbnail.is_empty() {
-                    thumbnail = a.thumbnail.clone();
+                if !a.thumbnail.is_empty() {
+                    thumbnail = normalize_avatar_url(&a.thumbnail);
                 }
                 if subscriber_text.is_empty() {
                     if let Some(ref st) = a.subscriber_text {

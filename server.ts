@@ -2555,6 +2555,34 @@ async function createApp() {
     );
   }
 
+  function pickBestYtmArtist(
+    artists: NormalizedArtist[],
+    targetName: string,
+    targetChannelId?: string
+  ): NormalizedArtist | undefined {
+    if (!artists.length) return undefined;
+    if (targetChannelId) {
+      const byId = artists.find((a) => a.id === targetChannelId && Boolean(a.thumbnail));
+      if (byId) return byId;
+    }
+    const targetLower = targetName.trim().toLowerCase();
+    const ranked = [...artists].sort((a, b) => {
+      const aIsProfile = (a.subscriberText || '').toLowerCase().startsWith('profile');
+      const bIsProfile = (b.subscriberText || '').toLowerCase().startsWith('profile');
+      if (aIsProfile !== bIsProfile) return aIsProfile ? 1 : -1;
+      const aName = stripTopicSuffix(a.name).toLowerCase();
+      const bName = stripTopicSuffix(b.name).toLowerCase();
+      const aExact = Boolean(targetLower) && aName === targetLower;
+      const bExact = Boolean(targetLower) && bName === targetLower;
+      if (aExact !== bExact) return aExact ? -1 : 1;
+      const aHasThumb = Boolean(a.thumbnail);
+      const bHasThumb = Boolean(b.thumbnail);
+      if (aHasThumb !== bHasThumb) return aHasThumb ? -1 : 1;
+      return 0;
+    });
+    return ranked[0];
+  }
+
   app.get('/api/artist-image', async (req, res) => {
     const rawArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
     if (!rawArtist || /^(unknown artist|various artists|artist)$/i.test(rawArtist)) {
@@ -2565,7 +2593,12 @@ async function createApp() {
 
     const cacheKey = cleanArtist.toLowerCase();
     if (artistAvatarCache.has(cacheKey)) {
-      return res.json({ url: artistAvatarCache.get(cacheKey), cached: true, source: 'cache' });
+      return res.json({
+        url: artistAvatarCache.get(cacheKey),
+        cached: true,
+        source: 'cache',
+        authoritative: true,
+      });
     }
 
     const configuredBase = getConfiguredNewpipeBase();
@@ -2582,15 +2615,12 @@ async function createApp() {
     // 1. Try YouTube Music official artist search first (crisp verified artist portrait)
     try {
       const ytm = await executeYtMusicSearch(cleanArtist, 'artists');
-      const targetLower = cleanArtist.toLowerCase();
-      const best =
-        ytm.artists.find((a) => stripTopicSuffix(a.name).toLowerCase() === targetLower) ||
-        ytm.artists[0];
+      const best = pickBestYtmArtist(ytm.artists, cleanArtist);
       if (best?.thumbnail) {
         const finalUrl = cleanArtistAvatarUrl(best.thumbnail);
         if (finalUrl) {
           artistAvatarCache.set(cacheKey, finalUrl);
-          return res.json({ url: finalUrl, source: 'ytmusic_artist' });
+          return res.json({ url: finalUrl, source: 'ytmusic_artist', authoritative: true });
         }
       }
     } catch {
@@ -2626,7 +2656,7 @@ async function createApp() {
           if (rawUrl && typeof rawUrl === 'string' && rawUrl.startsWith('http')) {
             const finalUrl = cleanArtistAvatarUrl(rawUrl);
             artistAvatarCache.set(cacheKey, finalUrl);
-            return res.json({ url: finalUrl, source: 'newpipe', provider: node.url });
+            return res.json({ url: finalUrl, source: 'newpipe', provider: node.url, authoritative: true });
           }
         }
       } catch {
@@ -2634,7 +2664,7 @@ async function createApp() {
       }
     }
 
-    // 3. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key
+    // 3. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key (non-authoritative fallback)
     for (const node of newpipeNodes) {
       try {
         const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
@@ -2655,8 +2685,12 @@ async function createApp() {
           );
           if (match?.uploaderAvatar) {
             const finalUrl = cleanArtistAvatarUrl(match.uploaderAvatar);
-            artistAvatarCache.set(cacheKey, finalUrl);
-            return res.json({ url: finalUrl, source: 'newpipe_song_avatar', provider: node.url });
+            return res.json({
+              url: finalUrl,
+              source: 'newpipe_song_avatar',
+              provider: node.url,
+              authoritative: false,
+            });
           }
         }
       } catch {
@@ -2676,12 +2710,7 @@ async function createApp() {
       return res.status(400).json({ error: 'Artist id or name is required.' });
     }
 
-    const baseName = stripTopicSuffix(rawName);
-    const cleanName =
-      baseName
-        .split(',')[0]
-        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-        .trim() || baseName;
+    const cleanName = extractPrimaryLookupArtist(rawName) || stripTopicSuffix(rawName);
 
     const configuredBase = getConfiguredNewpipeBase();
     const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
@@ -2759,8 +2788,7 @@ async function createApp() {
         ]);
 
         const ytmArtists = ytmArtistSearch.status === 'fulfilled' ? ytmArtistSearch.value.artists : [];
-        const ytmBest =
-          ytmArtists.find((a) => stripTopicSuffix(a.name).toLowerCase() === cleanName.toLowerCase()) || ytmArtists[0];
+        const ytmBest = pickBestYtmArtist(ytmArtists, cleanName);
         const npBest = newpipeChannelLookup.status === 'fulfilled' ? newpipeChannelLookup.value : null;
 
         if (ytmBest) {
@@ -2957,19 +2985,12 @@ async function createApp() {
         return pageSongsBrowseId;
       };
 
-      // Extract & merge NewPipe /channel/:id profile + streams first so Topic channel name is known if needed
+      // Extract & merge NewPipe /channel/:id text/streams first (defer avatarUrl/bannerUrl until after YTMusic artist portrait extraction)
       const npCh = npChannelData.status === 'fulfilled' ? npChannelData.value : null;
       if (npCh?.data) {
         if (npCh.source === 'configured_newpipe') sourceLabel = 'newpipe';
         if (npCh.data.name && (!resolvedName || resolvedName === cleanName)) {
           resolvedName = stripTopicSuffix(npCh.data.name) || npCh.data.name;
-        }
-        if (npCh.data.avatarUrl) {
-          const cleanAv = cleanArtistAvatarUrl(npCh.data.avatarUrl);
-          if (!thumbnail) thumbnail = cleanAv;
-        }
-        if (npCh.data.bannerUrl && !bannerUrl) {
-          bannerUrl = upgradeThumbnailUrl(npCh.data.bannerUrl);
         }
         if (npCh.data.description && !description) {
           description = npCh.data.description;
@@ -2995,7 +3016,7 @@ async function createApp() {
         }
       }
 
-      // Extract from YouTube Music artist browse payload
+      // Extract from YouTube Music artist browse payload (canonical artist portrait & carousels)
       let songsBrowseId = '';
       const ytmPage = ytmBrowseData.status === 'fulfilled' ? ytmBrowseData.value : null;
       if (ytmPage) {
@@ -3007,14 +3028,11 @@ async function createApp() {
       if (albums.length === 0 && playlists.length === 0 && relatedArtists.length === 0 && resolvedName) {
         try {
           const ytmSearch = await executeYtMusicSearch(resolvedName, 'artists');
-          const targetLower = resolvedName.toLowerCase();
-          const best =
-            ytmSearch.artists.find((a) => stripTopicSuffix(a.name).toLowerCase() === targetLower) ||
-            ytmSearch.artists[0];
+          const best = pickBestYtmArtist(ytmSearch.artists, resolvedName);
           if (best && best.id !== channelId) {
             channelId = best.id;
             resolvedName = stripTopicSuffix(best.name) || resolvedName;
-            if (!thumbnail && best.thumbnail) thumbnail = best.thumbnail;
+            if (best.thumbnail) thumbnail = cleanArtistAvatarUrl(best.thumbnail);
             if (!subscriberText && best.subscriberText) subscriberText = best.subscriberText;
             const officialPage = await fetchYtMusicBrowse(channelId).catch(() => null);
             if (officialPage) {
@@ -3026,6 +3044,16 @@ async function createApp() {
           }
         } catch {
           // ignore
+        }
+      }
+
+      // Fall back to Piped channel avatarUrl/bannerUrl ONLY when YouTube Music provided none
+      if (npCh?.data) {
+        if (!thumbnail && npCh.data.avatarUrl) {
+          thumbnail = cleanArtistAvatarUrl(npCh.data.avatarUrl);
+        }
+        if (!bannerUrl && npCh.data.bannerUrl) {
+          bannerUrl = upgradeThumbnailUrl(npCh.data.bannerUrl);
         }
       }
 

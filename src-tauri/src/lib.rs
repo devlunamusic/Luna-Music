@@ -42,6 +42,7 @@ pub fn run() {
             crypto_vault::vault_remove_audio,
             crypto_vault::vault_remove_track_audio,
             crypto_vault::vault_remove_track_artwork,
+            crypto_vault::vault_remove_artist_image,
             crypto_vault::vault_remove_track_lyrics,
             crypto_vault::vault_remove_track_assets,
             crypto_vault::vault_cache_artwork,

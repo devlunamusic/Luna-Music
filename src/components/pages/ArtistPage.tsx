@@ -18,8 +18,7 @@ import type {
   Track,
   UserPlaylist,
 } from '../../types/music';
-import { deriveArtistCacheKey } from '../../lib/vaultBridge';
-import { cleanArtistLookupName, stripTopicSuffix } from '../../utils/format';
+import { stripTopicSuffix } from '../../utils/format';
 import { ArtistAvatar } from '../ArtistAvatar';
 import { ArtworkImage } from '../ArtworkImage';
 
@@ -166,22 +165,17 @@ export function ArtistPage({
           ) : (
             <div className="flex flex-col sm:flex-row sm:items-start gap-5">
               <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-full overflow-hidden bg-[#1D1D1D] border border-white/10 shadow-2xl shrink-0">
-                {details?.thumbnail ? (
-                  <ArtworkImage
-                    src={details.thumbnail}
-                    cacheKey={deriveArtistCacheKey(cleanArtistLookupName(displayTitle)) || undefined}
-                    alt={displayTitle}
-                    className="w-full h-full object-cover"
-                    monochrome={monochromeArtwork}
-                    variant="avatar"
-                  />
-                ) : (
-                  <ArtistAvatar
-                    artist={displayTitle}
-                    className="w-full h-full object-cover"
-                    monochrome={monochromeArtwork}
-                  />
-                )}
+                <ArtistAvatar
+                  artist={displayTitle}
+                  preferredSrc={
+                    details?.thumbnail && !details.thumbnail.includes('ytimg.com/vi')
+                      ? details.thumbnail
+                      : undefined
+                  }
+                  fallbackSrc={details?.thumbnail || undefined}
+                  className="w-full h-full object-cover"
+                  monochrome={monochromeArtwork}
+                />
               </div>
 
               <div className="min-w-0 flex-1 flex flex-col gap-1.5 pt-1">
@@ -569,21 +563,12 @@ export function ArtistPage({
                       className="group w-[140px] shrink-0 p-2 rounded-xl hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col items-center text-center gap-2"
                     >
                       <div className="w-[112px] h-[112px] rounded-full overflow-hidden bg-[#1D1D1D] border border-white/5">
-                        {ra.thumbnail ? (
-                          <ArtworkImage
-                            src={ra.thumbnail}
-                            alt={cleanRaName}
-                            className="w-full h-full object-cover"
-                            monochrome={monochromeArtwork}
-                            variant="avatar"
-                          />
-                        ) : (
-                          <ArtistAvatar
-                            artist={cleanRaName}
-                            className="w-full h-full object-cover"
-                            monochrome={monochromeArtwork}
-                          />
-                        )}
+                        <ArtistAvatar
+                          artist={cleanRaName}
+                          preferredSrc={ra.thumbnail || undefined}
+                          className="w-full h-full object-cover"
+                          monochrome={monochromeArtwork}
+                        />
                       </div>
                       <div className="w-full min-w-0">
                         <p className="text-[13px] font-medium text-white truncate">{cleanRaName}</p>

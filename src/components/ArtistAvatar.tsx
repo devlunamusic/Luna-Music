@@ -6,90 +6,139 @@ import {
   readCachedArtistImageUrl,
   saveCachedArtistImageUrl,
 } from '../lib/vaultBridge';
-import { cleanArtistLookupName } from '../utils/format';
+import { cleanArtistLookupName, upgradeAvatarUrl } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 
 interface ArtistAvatarProps {
   artist: string;
+  preferredSrc?: string;
+  fallbackSrc?: string;
   className?: string;
   monochrome?: boolean;
 }
 
-const artistCache = new Map<string, string>();
+interface CachedArtistEntry {
+  url: string;
+  authoritative: boolean;
+}
+
+const artistCache = new Map<string, CachedArtistEntry>();
+
+export function evictArtistAvatarCache(artistName: string): void {
+  const clean = cleanArtistLookupName(artistName).toLowerCase();
+  if (clean) {
+    artistCache.delete(clean);
+  }
+}
 
 export function ArtistAvatar({
   artist,
+  preferredSrc,
+  fallbackSrc,
   className = 'w-5 h-5 rounded-full',
   monochrome = false,
 }: ArtistAvatarProps) {
   const cleanArtist = cleanArtistLookupName(artist);
-
   const artistCacheKey = deriveArtistCacheKey(cleanArtist) || undefined;
+  const normalizedPreferred = preferredSrc ? upgradeAvatarUrl(preferredSrc) : '';
+  const normalizedFallback = fallbackSrc ? upgradeAvatarUrl(fallbackSrc) : '';
+  const cacheIdentity = cleanArtist.toLowerCase();
+
   const [avatarUrl, setAvatarUrl] = useState<string>(() => {
     if (artistCacheKey) {
       const mem = getArtworkFromMemory(artistCacheKey);
       if (mem) return mem;
     }
-    return artistCache.get(cleanArtist) || '';
+    const existing = cacheIdentity ? artistCache.get(cacheIdentity) : undefined;
+    if (existing?.url) return existing.url;
+    if (normalizedPreferred) return normalizedPreferred;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false && normalizedFallback) {
+      return normalizedFallback;
+    }
+    return '';
   });
 
   useEffect(() => {
     if (!cleanArtist || /^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
-      setAvatarUrl('');
+      setAvatarUrl(normalizedFallback || '');
       return;
     }
 
     if (artistCacheKey) {
       const mem = getArtworkFromMemory(artistCacheKey);
       if (mem) {
+        artistCache.set(cacheIdentity, { url: mem, authoritative: true });
         setAvatarUrl(mem);
         return;
       }
     }
 
-    if (artistCache.has(cleanArtist)) {
-      setAvatarUrl(artistCache.get(cleanArtist)!);
+    const existing = artistCache.get(cacheIdentity);
+    if (existing?.url && existing.authoritative) {
+      setAvatarUrl(existing.url);
       return;
     }
 
-    // Clear previous track's artist image immediately while resolving the new artist
-    setAvatarUrl('');
+    if (normalizedPreferred) {
+      artistCache.set(cacheIdentity, { url: normalizedPreferred, authoritative: true });
+      setAvatarUrl(normalizedPreferred);
+    } else if (existing?.url) {
+      setAvatarUrl(existing.url);
+    } else {
+      setAvatarUrl('');
+    }
 
     let active = true;
     void (async () => {
       const offlineImg = await readCachedArtistImageUrl(cleanArtist);
       if (!active) return;
       if (offlineImg) {
-        artistCache.set(cleanArtist, offlineImg);
+        artistCache.set(cacheIdentity, { url: offlineImg, authoritative: true });
         setAvatarUrl(offlineImg);
         return;
       }
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+
+      if (normalizedPreferred) {
+        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+          void saveCachedArtistImageUrl(cleanArtist, normalizedPreferred);
+        }
         return;
       }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (normalizedFallback) setAvatarUrl(normalizedFallback);
+        return;
+      }
+
       try {
         const data = await getArtistImage(cleanArtist);
         if (!active) return;
         if (!data.url) {
-          setAvatarUrl('');
+          if (normalizedFallback) setAvatarUrl(normalizedFallback);
+          else setAvatarUrl('');
           return;
         }
-        artistCache.set(cleanArtist, data.url);
+        const authoritative = data.authoritative !== false;
+        artistCache.set(cacheIdentity, { url: data.url, authoritative });
         setAvatarUrl(data.url);
-        void saveCachedArtistImageUrl(cleanArtist, data.url);
+        if (authoritative) {
+          void saveCachedArtistImageUrl(cleanArtist, data.url);
+        }
       } catch {
-        if (active) setAvatarUrl('');
+        if (active) {
+          setAvatarUrl(normalizedFallback || '');
+        }
       }
     })();
 
     return () => {
       active = false;
     };
-  }, [artistCacheKey, cleanArtist]);
+  }, [artistCacheKey, cacheIdentity, cleanArtist, normalizedFallback, normalizedPreferred]);
 
   return (
     <ArtworkImage
-      key={artistCacheKey || cleanArtist || 'unknown-artist'}
+      key={artistCacheKey || cacheIdentity || 'unknown-artist'}
       src={avatarUrl || undefined}
       cacheKey={artistCacheKey}
       alt={artist}

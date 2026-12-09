@@ -1,5 +1,6 @@
 import { AlertCircle, ChevronLeft, ChevronRight, Minus, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { evictArtistAvatarCache } from './components/ArtistAvatar';
 import { ArtworkImage } from './components/ArtworkImage';
 import { AuthModal } from './components/AuthModal';
 import { FullPlayer } from './components/FullPlayer';
@@ -52,6 +53,7 @@ import {
   syncLocalUserDataToCloud,
 } from './lib/userDataService';
 import {
+  cacheTrackArtistImage,
   cacheTrackArtwork,
   downloadAndCacheTrackAudio,
   getCachedAssetsForTracks,
@@ -63,11 +65,11 @@ import {
   loadEncryptedState,
   purgeAllEncryptedCache,
   removeEncryptedAudio,
+  removeTrackArtistImageOnly,
   removeTrackAudioOnly,
   removeTrackArtworkOnly,
   removeTrackCacheAssets,
   removeTrackLyricsOnly,
-  saveCachedArtistImageUrl,
   saveCachedTrackLyrics,
   saveEncryptedState,
   saveTrackMetadataToCache,
@@ -91,7 +93,6 @@ import {
 import {
   getApiStatus,
   getArtistDetails,
-  getArtistImage,
   getHomeFeed,
   getPersonalizedTopTracks,
   getPlaylistDetails,
@@ -99,7 +100,7 @@ import {
   parseYouTubePlaylistId,
   prefetchLyricsForTrack,
 } from './lib/apiClient';
-import { stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
+import { cleanArtistLookupName, stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
 import {
   isTrackAudioCached,
   isTrackFullyDownloaded,
@@ -170,9 +171,11 @@ function normalizeLikedEntry(entry: LikedTrackEntry): LikedTrackEntry {
     encryptedBytes: 0,
     hasAudio: false,
     hasArtwork: false,
+    hasArtistImage: false,
     hasLyrics: false,
     cachingAudio: false,
     cachingArtwork: false,
+    cachingArtistImage: false,
     cachingLyrics: false,
   };
 }
@@ -522,6 +525,7 @@ function buildCachedTrackEntries(
       mimeType: info.mimeType || 'audio/mp4',
       hasAudio: true,
       hasArtwork: Boolean(assets?.hasArtwork),
+      hasArtistImage: Boolean(assets?.hasArtistImage),
       hasLyrics: Boolean(assets?.hasLyrics),
     });
   }
@@ -545,9 +549,11 @@ function reconcileDownloadEntries(
     const assets = assetMap.get(entry.track.id);
     const hasAudio = Boolean(cached || assets?.hasAudio);
     const hasArtwork = Boolean(assets?.hasArtwork);
+    const hasArtistImage = Boolean(assets?.hasArtistImage);
     const hasLyrics = Boolean(assets?.hasLyrics);
     const cachingAudio = preserveActive ? Boolean(entry.cachingAudio) : false;
     const cachingArtwork = preserveActive ? Boolean(entry.cachingArtwork) : false;
+    const cachingArtistImage = preserveActive ? Boolean(entry.cachingArtistImage) : false;
     const cachingLyrics = preserveActive ? Boolean(entry.cachingLyrics) : false;
 
     if (cached && !cached.track) {
@@ -569,9 +575,11 @@ function reconcileDownloadEntries(
       mimeType: cached?.mimeType ?? entry.mimeType,
       hasAudio,
       hasArtwork,
+      hasArtistImage,
       hasLyrics,
       cachingAudio,
       cachingArtwork,
+      cachingArtistImage,
       cachingLyrics,
       cacheNote: hasAudio && hasArtwork && hasLyrics ? undefined : entry.cacheNote,
     });
@@ -1026,9 +1034,11 @@ export default function App() {
                 encryptedBytes: 0,
                 hasAudio: false,
                 hasArtwork: false,
+                hasArtistImage: false,
                 hasLyrics: false,
                 cachingAudio: false,
                 cachingArtwork: false,
+                cachingArtistImage: false,
                 cachingLyrics: false,
               }))
             : [];
@@ -1285,6 +1295,7 @@ export default function App() {
       ...e,
       cachingAudio: false,
       cachingArtwork: false,
+      cachingArtistImage: false,
       cachingLyrics: false,
       cacheStatus: e.cacheStatus === 'encrypting' ? (e.hasAudio ? 'audio_encrypted' : 'metadata_encrypted') : e.cacheStatus,
     }));
@@ -1738,6 +1749,7 @@ export default function App() {
 
   const activeAudioIdsRef = useRef<Set<string>>(new Set());
   const activeArtworkIdsRef = useRef<Set<string>>(new Set());
+  const activeArtistImageIdsRef = useRef<Set<string>>(new Set());
   const activeLyricsIdsRef = useRef<Set<string>>(new Set());
   const [bulkDownloading, setBulkDownloading] = useState(false);
   const [downloadsPaused, setDownloadsPaused] = useState(false);
@@ -1753,6 +1765,7 @@ export default function App() {
           (e.cacheStatus === 'encrypting' ||
             e.cachingAudio ||
             e.cachingArtwork ||
+            e.cachingArtistImage ||
             e.cachingLyrics)
       ),
     [downloadedEntries]
@@ -1778,6 +1791,7 @@ export default function App() {
           encryptedBytes: 0,
           hasAudio: false,
           hasArtwork: false,
+          hasArtistImage: false,
           hasLyrics: false,
         };
         return [updater(initial), ...prev];
@@ -1880,20 +1894,6 @@ export default function App() {
 
       void saveTrackMetadataToCache(track).catch(() => {});
 
-      const cleanArtist = track.artist
-        .split(/[,&]/)[0]
-        .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-        .trim();
-      if (cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
-        void getArtistImage(cleanArtist, settings.proxyServerUrl)
-          .then((res) => {
-            if (res.url) {
-              return saveCachedArtistImageUrl(cleanArtist, res.url);
-            }
-          })
-          .catch(() => {});
-      }
-
       let success = false;
       try {
         success = await cacheTrackArtwork(track);
@@ -1922,7 +1922,53 @@ export default function App() {
       }
       return success;
     },
-    [refreshVaultStats, settings.proxyServerUrl, upsertDownloadEntry]
+    [refreshVaultStats, upsertDownloadEntry]
+  );
+
+  const cacheArtistImageOnlyToVault = useCallback(
+    async (track: Track): Promise<boolean> => {
+      const cleanArtist = cleanArtistLookupName(track.artist);
+      if (!cleanArtist || /^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
+        return false;
+      }
+      const lockKey = cleanArtist.toLowerCase();
+      if (activeArtistImageIdsRef.current.has(lockKey)) return false;
+      activeArtistImageIdsRef.current.add(lockKey);
+
+      setDownloadedEntries((prev) =>
+        prev.map((e) =>
+          e.track.id === track.id || cleanArtistLookupName(e.track.artist).toLowerCase() === lockKey
+            ? { ...e, cachingArtistImage: true }
+            : e
+        )
+      );
+
+      let success = false;
+      try {
+        success = await cacheTrackArtistImage(track, settings.proxyServerUrl);
+      } catch {
+        success = false;
+      } finally {
+        activeArtistImageIdsRef.current.delete(lockKey);
+      }
+
+      setDownloadedEntries((prev) =>
+        prev.map((e) =>
+          e.track.id === track.id || cleanArtistLookupName(e.track.artist).toLowerCase() === lockKey
+            ? {
+                ...e,
+                cachingArtistImage: false,
+                hasArtistImage: success || Boolean(e.hasArtistImage),
+              }
+            : e
+        )
+      );
+      if (success) {
+        void refreshVaultStats();
+      }
+      return success;
+    },
+    [refreshVaultStats, settings.proxyServerUrl]
   );
 
   const cacheLyricsOnlyToVault = useCallback(
@@ -1985,9 +2031,14 @@ export default function App() {
       const existing = downloadedEntriesRef.current.find((e) => e.track.id === track.id);
       const hasAudio = isTrackAudioCached(existing);
       const hasArtwork = Boolean(existing?.hasArtwork);
+      const hasArtistImage = Boolean(existing?.hasArtistImage);
       const hasLyrics = Boolean(existing?.hasLyrics);
+      const cleanArtist = cleanArtistLookupName(track.artist);
+      const canHaveArtistImage = Boolean(
+        cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)
+      );
 
-      if (hasAudio && hasArtwork && hasLyrics) {
+      if (hasAudio && hasArtwork && hasLyrics && (hasArtistImage || !canHaveArtistImage)) {
         setNotice(`"${track.title}" is already saved in Downloads.`);
         return;
       }
@@ -1995,12 +2046,14 @@ export default function App() {
       const tasks: Promise<boolean>[] = [];
       if (!hasAudio) tasks.push(cacheAudioOnlyToVault(track, showFailureNotice));
       if (!hasArtwork) tasks.push(cacheArtworkOnlyToVault(track));
+      if (!hasArtistImage && canHaveArtistImage) tasks.push(cacheArtistImageOnlyToVault(track));
       if (!hasLyrics) tasks.push(cacheLyricsOnlyToVault(track));
       if (tasks.length === 0) return;
 
       await Promise.all(tasks);
     },
     [
+      cacheArtistImageOnlyToVault,
       cacheArtworkOnlyToVault,
       cacheAudioOnlyToVault,
       cacheLyricsOnlyToVault,
@@ -3091,6 +3144,23 @@ export default function App() {
                           void refreshVaultStats();
                         });
                     }}
+                    onRemoveArtistImage={(t) => {
+                      const lockKey = cleanArtistLookupName(t.artist).toLowerCase();
+                      setDownloadedEntries((prev) =>
+                        prev.map((e) =>
+                          e.track.id === t.id ||
+                          (lockKey && cleanArtistLookupName(e.track.artist).toLowerCase() === lockKey)
+                            ? { ...e, hasArtistImage: false, cachingArtistImage: false }
+                            : e
+                        )
+                      );
+                      evictArtistAvatarCache(t.artist);
+                      void removeTrackArtistImageOnly(t.artist)
+                        .catch(() => {})
+                        .finally(() => {
+                          void refreshVaultStats();
+                        });
+                    }}
                     onRemoveLyrics={(t) => {
                       upsertDownloadEntry(t, (e) => ({
                         ...e,
@@ -3109,6 +3179,7 @@ export default function App() {
                     onCacheTrack={(t) => void cacheTrackAudioToVault(t)}
                     onCacheAudio={(t) => void cacheAudioOnlyToVault(t, true)}
                     onCacheArtwork={(t) => void cacheArtworkOnlyToVault(t)}
+                    onCacheArtistImage={(t) => void cacheArtistImageOnlyToVault(t)}
                     onCacheLyrics={(t) => void cacheLyricsOnlyToVault(t)}
                     onAddToQueue={handleAddTracksToQueue}
                     onGoSearch={() => setSearchOpen(true)}

@@ -7,9 +7,10 @@ import type {
   Track,
   VaultStats,
 } from '../types/music';
-import { getStreamAudioBlob } from './apiClient';
+import { getArtistImage, getStreamAudioBlob } from './apiClient';
 
 import {
+  cleanArtistLookupName,
   stripTopicSuffix,
   unwrapImageProxyUrl,
   upgradeAvatarUrl,
@@ -69,7 +70,7 @@ export function deriveArtworkCacheKey(src?: string): string | null {
 export function deriveArtistCacheKey(cleanArtist: string): string | null {
   const norm = cleanArtist.trim().toLowerCase();
   if (!norm) return null;
-  return `artist_${fnv1aHex(norm)}`;
+  return `artist_v2_${fnv1aHex(norm)}`;
 }
 
 function openVaultDb(): Promise<IDBDatabase> {
@@ -604,6 +605,31 @@ export async function removeTrackArtworkOnly(
   }
 }
 
+export async function removeTrackArtistImageOnly(artistName: string): Promise<void> {
+  const cleanArtist = cleanArtistLookupName(artistName);
+  const rawKey = deriveArtistCacheKey(cleanArtist);
+  if (!rawKey) return;
+  const key = sanitizeKeyFragment(rawKey);
+  artworkDataUrlMemory.delete(key);
+  artworkInFlight.delete(key);
+
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_remove_artist_image', { cacheKey: key });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  const db = await openVaultDb();
+  try {
+    await idbDelete(db, STORE_VAULT, `artist_${key}`);
+  } finally {
+    db.close();
+  }
+}
+
 export async function removeTrackLyricsOnly(trackId: string): Promise<void> {
   const cleanId = assertValidId(trackId);
   if (isTauriRuntime()) {
@@ -892,14 +918,15 @@ export async function saveCachedArtistImageUrl(
   cleanArtist: string,
   imageUrl: string,
   forceRefresh = false
-): Promise<void> {
+): Promise<boolean> {
   const key = deriveArtistCacheKey(cleanArtist);
-  if (!key || !imageUrl) return;
+  if (!key || !imageUrl) return false;
   if (imageUrl.startsWith('data:')) {
     artworkDataUrlMemory.set(key, imageUrl);
-    return;
+    return true;
   }
-  await cacheArtworkUrl(key, imageUrl, forceRefresh);
+  const saved = await cacheArtworkUrl(key, imageUrl, forceRefresh);
+  return Boolean(saved);
 }
 
 export async function readCachedArtistImageUrl(cleanArtist: string): Promise<string | null> {
@@ -1501,6 +1528,7 @@ export async function fetchArtistDetailsNative(
 export interface TrackAssetCacheFlags {
   hasAudio: boolean;
   hasArtwork: boolean;
+  hasArtistImage: boolean;
   hasLyrics: boolean;
 }
 
@@ -1585,6 +1613,29 @@ export async function cacheTrackArtwork(track: Track): Promise<boolean> {
   return false;
 }
 
+export async function cacheTrackArtistImage(
+  track: Track,
+  customProxyUrl?: string
+): Promise<boolean> {
+  const cleanArtist = cleanArtistLookupName(track.artist);
+  if (!cleanArtist || /^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
+    return false;
+  }
+  const key = deriveArtistCacheKey(cleanArtist);
+  if (!key) return false;
+
+  if (getArtworkFromMemory(key) || (await readCachedArtworkUrl(key))) {
+    return true;
+  }
+
+  const res = await getArtistImage(cleanArtist, customProxyUrl);
+  if (!res.url || res.authoritative === false) {
+    return false;
+  }
+
+  return await saveCachedArtistImageUrl(cleanArtist, res.url);
+}
+
 export async function getCachedAssetsForTracks(
   tracks: Track[]
 ): Promise<Map<string, TrackAssetCacheFlags>> {
@@ -1597,6 +1648,7 @@ export async function getCachedAssetsForTracks(
       const entries = await idbGetAllEntries(db, STORE_VAULT);
       const audioIds = new Set<string>();
       const artKeys = new Set<string>();
+      const artistKeys = new Set<string>();
       const lyricsIds = new Set<string>();
 
       for (const entry of entries) {
@@ -1609,6 +1661,11 @@ export async function getCachedAssetsForTracks(
           const rec = entry.value as { dataUrl?: string } | undefined;
           if (rec?.dataUrl) {
             artKeys.add(entry.key.slice('art_'.length));
+          }
+        } else if (entry.key.startsWith('artist_')) {
+          const rec = entry.value as { dataUrl?: string } | undefined;
+          if (rec?.dataUrl) {
+            artistKeys.add(entry.key.slice('artist_'.length));
           }
         } else if (entry.key.startsWith('state_lyrics_v4_')) {
           const rec = entry.value as EncryptedRecord | undefined;
@@ -1629,9 +1686,15 @@ export async function getCachedAssetsForTracks(
         const hasArtwork = keys.some(
           (k) => artKeys.has(k) || Boolean(artworkDataUrlMemory.get(k))
         );
+        const cleanArtist = cleanArtistLookupName(track.artist);
+        const artistKey = deriveArtistCacheKey(cleanArtist);
+        const hasArtistImage = Boolean(
+          artistKey && (artistKeys.has(artistKey) || artworkDataUrlMemory.get(artistKey))
+        );
         result.set(track.id, {
           hasAudio: audioIds.has(track.id),
           hasArtwork,
+          hasArtistImage,
           hasLyrics: lyricsIds.has(track.id),
         });
       }
@@ -1642,6 +1705,7 @@ export async function getCachedAssetsForTracks(
   }
 
   const audioMap = await listCachedAudioTracks();
+  const artistCheckCache = new Map<string, boolean>();
   const batchSize = 10;
   for (let i = 0; i < tracks.length; i += batchSize) {
     const slice = tracks.slice(i, i + batchSize);
@@ -1658,8 +1722,21 @@ export async function getCachedAssetsForTracks(
             }
           }
         }
+        const cleanArtist = cleanArtistLookupName(track.artist);
+        const artistKey = deriveArtistCacheKey(cleanArtist);
+        let hasArtistImage = false;
+        if (artistKey) {
+          if (artistCheckCache.has(artistKey)) {
+            hasArtistImage = Boolean(artistCheckCache.get(artistKey));
+          } else {
+            hasArtistImage = Boolean(
+              getArtworkFromMemory(artistKey) || (await readCachedArtworkUrl(artistKey))
+            );
+            artistCheckCache.set(artistKey, hasArtistImage);
+          }
+        }
         const hasLyrics = Boolean(await loadCachedTrackLyrics(track.id, 'lrclib'));
-        result.set(track.id, { hasAudio, hasArtwork, hasLyrics });
+        result.set(track.id, { hasAudio, hasArtwork, hasArtistImage, hasLyrics });
       })
     );
   }

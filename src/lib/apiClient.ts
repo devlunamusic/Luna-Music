@@ -519,7 +519,9 @@ export async function getArtistDetails(
 
   // 3. Browser direct Piped mirror fallback
   const fallbackName =
-    stripTopicSuffix((cleanParamName || params.id || 'Artist').split(',')[0]) || 'Artist';
+    cleanArtistLookupName(cleanParamName || params.id || 'Artist') ||
+    stripTopicSuffix(cleanParamName || params.id || 'Artist') ||
+    'Artist';
   const mirrors = [
     'https://api.piped.private.coffee',
     'https://pipedapi.adminforge.de',
@@ -950,7 +952,7 @@ export async function getLyrics(
 export async function getArtistImage(
   artist: string,
   customProxyUrl?: string
-): Promise<{ url: string }> {
+): Promise<{ url: string; authoritative?: boolean }> {
   const clean = cleanArtistLookupName(artist);
 
   if (!clean || /^(unknown artist|various artists|artist)$/i.test(clean)) {
@@ -961,13 +963,13 @@ export async function getArtistImage(
     return { url: '' };
   }
 
-  // 1. Desktop Tauri native resolver (Deezer + YouTube Music + Piped, zero CORS issues, saves to local cache/artwork)
+  // 1. Desktop Tauri native resolver (YouTube Music + Piped channels, zero CORS issues, saves to local cache/artists)
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
     try {
       const { fetchAndCacheArtistImage } = await import('./vaultBridge');
       const dataUrl = await fetchAndCacheArtistImage(clean);
       if (dataUrl) {
-        return { url: dataUrl };
+        return { url: dataUrl, authoritative: true };
       }
     } catch {
       // fall through
@@ -978,12 +980,15 @@ export async function getArtistImage(
   const base = getCleanBaseUrl(customProxyUrl);
   const targetUrl = `${base}/api/artist-image?artist=${encodeURIComponent(clean)}`;
 
-  const result = await safeFetchJson<{ url?: string }>(targetUrl);
+  const result = await safeFetchJson<{ url?: string; authoritative?: boolean }>(targetUrl);
   if (result.ok && result.data?.url) {
-    return { url: upgradeAvatarUrl(result.data.url) };
+    return {
+      url: upgradeAvatarUrl(result.data.url),
+      authoritative: result.data.authoritative !== false,
+    };
   }
 
-  // 3. Direct Piped mirrors (unwrapping ?host= before sizing)
+  // 3. Direct Piped mirrors (channel search - authoritative)
   const mirrors = [
     'https://api.piped.private.coffee',
     'https://pipedapi.adminforge.de',
@@ -1001,12 +1006,12 @@ export async function getArtistImage(
         };
         const items = json.items || [];
         const best =
-          items.find((it) => it.name?.toLowerCase() === clean.toLowerCase()) ||
+          items.find((it) => stripTopicSuffix(it.name).toLowerCase() === clean.toLowerCase()) ||
           items.find((it) => it.verified) ||
           items[0];
         const raw = best?.avatarUrl || best?.thumbnail;
         if (raw) {
-          return { url: upgradeAvatarUrl(raw) };
+          return { url: upgradeAvatarUrl(raw), authoritative: true };
         }
       }
     } catch {
@@ -1014,7 +1019,7 @@ export async function getArtistImage(
     }
   }
 
-  // 4. Piped music_songs uploaderAvatar fallback
+  // 4. Piped music_songs uploaderAvatar fallback (non-authoritative)
   for (const mirror of mirrors) {
     try {
       const resp = await fetch(`${mirror}/search?q=${encodeURIComponent(clean)}&filter=music_songs`, {
@@ -1027,7 +1032,7 @@ export async function getArtistImage(
         };
         const hit = (json.items || []).find((it) => Boolean(it.uploaderAvatar));
         if (hit?.uploaderAvatar) {
-          return { url: upgradeAvatarUrl(hit.uploaderAvatar) };
+          return { url: upgradeAvatarUrl(hit.uploaderAvatar), authoritative: false };
         }
       }
     } catch {
@@ -1035,7 +1040,7 @@ export async function getArtistImage(
     }
   }
 
-  // 5. Browser CORS-safe iTunes artwork fallback
+  // 5. Browser CORS-safe iTunes track artwork fallback (non-authoritative)
   try {
     const itunesResp = await fetch(
       `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=musicTrack&limit=1`,
@@ -1047,7 +1052,7 @@ export async function getArtistImage(
       };
       const art = itunesJson.results?.[0]?.artworkUrl100;
       if (art) {
-        return { url: art.replace(/100x100bb\./, '600x600bb.') };
+        return { url: art.replace(/100x100bb\./, '600x600bb.'), authoritative: false };
       }
     }
   } catch {

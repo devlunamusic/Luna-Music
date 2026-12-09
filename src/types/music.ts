@@ -85,9 +85,11 @@ export interface LikedTrackEntry {
   cacheNote?: string;
   hasAudio?: boolean;
   hasArtwork?: boolean;
+  hasArtistImage?: boolean;
   hasLyrics?: boolean;
   cachingAudio?: boolean;
   cachingArtwork?: boolean;
+  cachingArtistImage?: boolean;
   cachingLyrics?: boolean;
 }
 

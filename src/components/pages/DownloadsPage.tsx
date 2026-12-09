@@ -14,6 +14,7 @@ import {
   Search,
   Shuffle,
   Trash2,
+  User as UserIcon,
   WifiOff,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -22,8 +23,8 @@ import {
   isTrackFullyDownloaded,
   type LikedTrackEntry,
   type Track,
-  type UserPlaylist,
 } from '../../types/music';
+import { cleanArtistLookupName } from '../../utils/format';
 import { ArtworkImage } from '../ArtworkImage';
 
 interface DownloadsPageProps {
@@ -40,6 +41,7 @@ interface DownloadsPageProps {
   onRemoveDownload: (track: Track) => void;
   onRemoveAudio?: (track: Track) => void;
   onRemoveArtwork?: (track: Track) => void;
+  onRemoveArtistImage?: (track: Track) => void;
   onRemoveLyrics?: (track: Track) => void;
   onSyncUncached: () => void;
   isDownloadingOffline?: boolean;
@@ -47,6 +49,7 @@ interface DownloadsPageProps {
   onCacheTrack: (track: Track) => void;
   onCacheAudio: (track: Track) => void;
   onCacheArtwork: (track: Track) => void;
+  onCacheArtistImage?: (track: Track) => void;
   onCacheLyrics: (track: Track) => void;
   onAddToQueue: (tracks: Track[]) => void;
   onGoSearch: () => void;
@@ -79,6 +82,7 @@ export function DownloadsPage({
   onRemoveDownload,
   onRemoveAudio,
   onRemoveArtwork,
+  onRemoveArtistImage,
   onRemoveLyrics,
   onSyncUncached,
   isDownloadingOffline = false,
@@ -86,6 +90,7 @@ export function DownloadsPage({
   onCacheTrack,
   onCacheAudio,
   onCacheArtwork,
+  onCacheArtistImage,
   onCacheLyrics,
   onAddToQueue,
   onGoSearch,
@@ -379,19 +384,32 @@ export function DownloadsPage({
 
                 const hasAudio = isTrackAudioCached(entry);
                 const hasArtwork = Boolean(entry.hasArtwork);
+                const hasArtistImage = Boolean(entry.hasArtistImage);
                 const hasLyrics = Boolean(entry.hasLyrics);
                 const fullyDownloaded = isTrackFullyDownloaded(entry);
                 const cachingAudio = Boolean(
                   entry.cachingAudio || entry.cacheStatus === 'encrypting'
                 );
                 const cachingArtwork = Boolean(entry.cachingArtwork);
+                const cachingArtistImage = Boolean(entry.cachingArtistImage);
                 const cachingLyrics = Boolean(entry.cachingLyrics);
-                const isAnyCaching = cachingAudio || cachingArtwork || cachingLyrics;
+                const isAnyCaching =
+                  cachingAudio || cachingArtwork || cachingArtistImage || cachingLyrics;
+
+                const cleanArtist = cleanArtistLookupName(track.artist);
+                const canHaveArtistImage = Boolean(
+                  cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)
+                );
 
                 const missingParts: string[] = [];
                 if (!hasAudio) missingParts.push('track');
                 if (!hasArtwork) missingParts.push('artwork');
                 if (!hasLyrics) missingParts.push('lyrics');
+
+                const menuMissingParts = [...missingParts];
+                if (!hasArtistImage && canHaveArtistImage) {
+                  menuMissingParts.push('artist image');
+                }
 
                 return (
                   <div
@@ -590,6 +608,57 @@ export function DownloadsPage({
                             </div>
                           </div>
 
+                          {/* Artist Image Row */}
+                          <div className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 bg-white/[0.03] hover:bg-white/[0.06] transition-colors">
+                            <span className="flex items-center gap-2 min-w-0">
+                              <UserIcon className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                              <span className="truncate text-zinc-200">Artist image</span>
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {cachingArtistImage ? (
+                                <span className="flex items-center gap-1 text-[11px] text-zinc-400">
+                                  <RefreshCw className="w-3 h-3 animate-spin" />
+                                  <span>Downloading</span>
+                                </span>
+                              ) : hasArtistImage ? (
+                                <>
+                                  <span className="flex items-center gap-1 text-[11px] text-emerald-400">
+                                    <Check className="w-3 h-3" />
+                                    <span>Cached</span>
+                                  </span>
+                                  <button
+                                    type="button"
+                                    title="Delete cached artist image"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      onRemoveArtistImage?.(track);
+                                    }}
+                                    className="p-1 rounded text-zinc-400 hover:text-red-400 hover:bg-red-500/10 cursor-pointer transition-colors"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isOffline || !canHaveArtistImage}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!isOffline && canHaveArtistImage) {
+                                      onCacheArtistImage?.(track);
+                                    }
+                                  }}
+                                  className="flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-white/10 hover:bg-white/20 text-white cursor-pointer disabled:opacity-40 disabled:cursor-default transition-colors"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>
+                                    {isOffline ? 'Offline' : canHaveArtistImage ? 'Download' : 'Unavailable'}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
                           {/* Lyrics Row */}
                           <div className="w-full px-2.5 py-1.5 rounded-lg text-xs flex items-center justify-between gap-2 bg-white/[0.03] hover:bg-white/[0.06] transition-colors">
                             <span className="flex items-center gap-2 min-w-0">
@@ -637,7 +706,7 @@ export function DownloadsPage({
                             </div>
                           </div>
 
-                          {missingParts.length > 0 && !isAnyCaching && !isOffline && (
+                          {menuMissingParts.length > 0 && !isAnyCaching && !isOffline && (
                             <button
                               type="button"
                               onClick={() => onCacheTrack(track)}
@@ -645,9 +714,9 @@ export function DownloadsPage({
                             >
                               <Download className="w-3.5 h-3.5 text-zinc-400" />
                               <span>
-                                {missingParts.length > 1
+                                {menuMissingParts.length > 1
                                   ? 'Download all missing'
-                                  : `Download ${missingParts[0]}`}
+                                  : `Download ${menuMissingParts[0]}`}
                               </span>
                             </button>
                           )}

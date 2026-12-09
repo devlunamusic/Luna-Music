@@ -1,7 +1,8 @@
-import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, User as UserIcon, X } from 'lucide-react';
+import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { searchMusic } from '../lib/apiClient';
 import type { ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
+import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
 
 interface SearchOverlayProps {
@@ -211,19 +212,12 @@ export function SearchOverlay({
                   className="w-full flex items-center gap-3 px-2 py-1.5 rounded-lg hover:bg-[#2A2A2A] text-left cursor-pointer transition-colors"
                 >
                   <div className="w-10 h-10 rounded-full overflow-hidden bg-[#262626] shrink-0">
-                    {artist.thumbnail ? (
-                      <ArtworkImage
-                        src={artist.thumbnail}
-                        alt={artist.name}
-                        className="w-10 h-10 object-cover"
-                        monochrome={monochromeArtwork}
-                        variant="avatar"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-zinc-400">
-                        <UserIcon className="w-4 h-4" />
-                      </div>
-                    )}
+                    <ArtistAvatar
+                      artist={artist.name}
+                      preferredSrc={artist.thumbnail || undefined}
+                      className="w-10 h-10 object-cover"
+                      monochrome={monochromeArtwork}
+                    />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-[13px] font-medium text-white truncate">{artist.name}</p>

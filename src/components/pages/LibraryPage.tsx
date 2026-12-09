@@ -27,6 +27,7 @@ import {
   type VaultStats,
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
+import { ArtistAvatar } from '../ArtistAvatar';
 import { ArtworkImage } from '../ArtworkImage';
 
 interface LibraryPageProps {
@@ -99,6 +100,7 @@ export function LibraryPage({
   const [sortMode, setSortMode] = useState<SortMode>('recent');
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
+  const [showAllRecent, setShowAllRecent] = useState(false);
 
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -188,6 +190,15 @@ export function LibraryPage({
     }
     return list;
   }, [filterText, recentTracks, sortMode]);
+
+  const isFiltering = Boolean(filterText.trim());
+  const visibleRecentTracks = useMemo(
+    () =>
+      showAllRecent || isFiltering
+        ? filteredRecentTracks
+        : filteredRecentTracks.slice(0, 5),
+    [filteredRecentTracks, isFiltering, showAllRecent]
+  );
 
   const filteredArtists = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -583,19 +594,12 @@ export function LibraryPage({
                       className="group w-[112px] sm:w-[120px] shrink-0 flex flex-col items-center text-center p-2 rounded-xl hover:bg-white/[0.06] transition-all duration-200 cursor-pointer"
                     >
                       <div className="relative w-20 h-20 sm:w-24 sm:h-24 rounded-full overflow-hidden bg-white/10 mb-2 shadow-md group-hover:scale-105 transition-transform duration-200">
-                        {artist.thumbnail ? (
-                          <ArtworkImage
-                            src={artist.thumbnail}
-                            alt={artist.name}
-                            className="w-full h-full object-cover rounded-full"
-                            monochrome={monochromeArtwork}
-                            variant="avatar"
-                          />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center bg-zinc-800 text-zinc-400">
-                            <UserIcon className="w-8 h-8" />
-                          </div>
-                        )}
+                        <ArtistAvatar
+                          artist={artist.name}
+                          fallbackSrc={artist.thumbnail || undefined}
+                          className="w-full h-full object-cover rounded-full"
+                          monochrome={monochromeArtwork}
+                        />
                       </div>
                       <p className="text-xs font-medium text-white truncate max-w-full group-hover:text-[#E4F0CC] transition-colors">
                         {artist.name}
@@ -655,8 +659,9 @@ export function LibraryPage({
                 No tracks match &ldquo;{filterText}&rdquo;.
               </div>
             ) : (
+              <>
               <div className="flex flex-col gap-0.5">
-                {filteredRecentTracks.map((track) => {
+                {visibleRecentTracks.map((track) => {
                   const isCurrent = track.id === currentTrackId;
                   const isLiked = likedMap.has(track.id);
                   const downloadEntry = downloadedMap?.get(track.id);
@@ -852,6 +857,20 @@ export function LibraryPage({
                   );
                 })}
               </div>
+              {!isFiltering && filteredRecentTracks.length > 5 && (
+                <div className="pt-2 flex justify-start">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllRecent((prev) => !prev)}
+                    className="h-9 px-4 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.06] text-xs font-medium text-zinc-200 hover:text-white transition-colors cursor-pointer"
+                  >
+                    {showAllRecent
+                      ? 'Show less'
+                      : `See more (${filteredRecentTracks.length - 5})`}
+                  </button>
+                </div>
+              )}
+              </>
             )}
           </section>
         </div>
