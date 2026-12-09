@@ -92,25 +92,6 @@ const OUTRO_SILENCE_RMS = 0.013;
 const AUTO_CROSSFADE_MS = 2000;
 const MANUAL_CROSSFADE_MS = 1100;
 
-const FADE_DURATION_MS = 700;
-const ECHO_TAIL_MS = 2500;
-
-const ECHO_PROFILES = {
-  subtle: { delaySec: 0.22, feedback: 0.44, wetGain: 0.5, lowpassHz: 3600, tailMs: ECHO_TAIL_MS },
-  studio: { delaySec: 0.28, feedback: 0.58, wetGain: 0.65, lowpassHz: 3000, tailMs: ECHO_TAIL_MS },
-  deep: { delaySec: 0.36, feedback: 0.7, wetGain: 0.76, lowpassHz: 2400, tailMs: ECHO_TAIL_MS },
-} as const;
-
-function getEchoProfile(style?: AppSettings['echoStyle']) {
-  return ECHO_PROFILES[style || 'studio'] ?? ECHO_PROFILES.studio;
-}
-
-function isEchoOnStopEnabled(s: AppSettings): boolean {
-  if (typeof s.echoOnStop === 'boolean') return s.echoOnStop;
-  if (typeof s.fadeOutOnStop === 'boolean') return s.fadeOutOnStop;
-  return true;
-}
-
 let ytApiPromise: Promise<void> | null = null;
 function ensureYouTubeIframeApi(): Promise<void> {
   if (typeof window === 'undefined') return Promise.reject();
@@ -524,8 +505,7 @@ export function useAudioPlayer(
             gains.some((g) => g !== 0) ||
             settingsRef.current.audioNormalization !== false ||
             settingsRef.current.skipSilence !== false ||
-            settingsRef.current.autoMix === true ||
-            isEchoOnStopEnabled(settingsRef.current));
+            settingsRef.current.autoMix === true);
 
         if (shouldConnect) {
           const AudioCtx =
@@ -553,27 +533,6 @@ export function useAudioPlayer(
           compressor.attack.setValueAtTime(0.003, ctx.currentTime);
           compressor.release.setValueAtTime(0.25, ctx.currentTime);
 
-          const echoCfg = getEchoProfile(settingsRef.current.echoStyle);
-          const dryStopGain = ctx.createGain();
-          dryStopGain.gain.setValueAtTime(1, ctx.currentTime);
-
-          const echoSendGain = ctx.createGain();
-          echoSendGain.gain.setValueAtTime(1, ctx.currentTime);
-
-          const echoDelay = ctx.createDelay(1.0);
-          echoDelay.delayTime.setValueAtTime(echoCfg.delaySec, ctx.currentTime);
-
-          const echoFilter = ctx.createBiquadFilter();
-          echoFilter.type = 'lowpass';
-          echoFilter.frequency.setValueAtTime(echoCfg.lowpassHz, ctx.currentTime);
-          echoFilter.Q.setValueAtTime(0.7, ctx.currentTime);
-
-          const echoFeedbackGain = ctx.createGain();
-          echoFeedbackGain.gain.setValueAtTime(0, ctx.currentTime);
-
-          const echoWetGain = ctx.createGain();
-          echoWetGain.gain.setValueAtTime(0, ctx.currentTime);
-
           const masterGain = ctx.createGain();
           masterGain.gain.setValueAtTime(volumeRef.current, ctx.currentTime);
 
@@ -581,18 +540,7 @@ export function useAudioPlayer(
             filters[i].connect(filters[i + 1]);
           }
           filters[filters.length - 1].connect(compressor);
-
-          compressor.connect(dryStopGain);
-          dryStopGain.connect(masterGain);
-
-          compressor.connect(echoSendGain);
-          echoSendGain.connect(echoDelay);
-          echoDelay.connect(echoFilter);
-          echoFilter.connect(echoFeedbackGain);
-          echoFeedbackGain.connect(echoDelay);
-          echoFilter.connect(echoWetGain);
-          echoWetGain.connect(masterGain);
-
+          compressor.connect(masterGain);
           masterGain.connect(ctx.destination);
 
           (['A', 'B'] as const).forEach((deckId) => {
@@ -621,12 +569,6 @@ export function useAudioPlayer(
           audioCtxRef.current = ctx;
           eqFiltersRef.current = filters;
           compressorRef.current = compressor;
-          dryStopGainRef.current = dryStopGain;
-          echoSendGainRef.current = echoSendGain;
-          echoDelayRef.current = echoDelay;
-          echoFilterRef.current = echoFilter;
-          echoFeedbackGainRef.current = echoFeedbackGain;
-          echoWetGainRef.current = echoWetGain;
           masterGainRef.current = masterGain;
           eqConnectedRef.current = true;
         }
@@ -670,33 +612,7 @@ export function useAudioPlayer(
     }
   }, [settings.audioNormalization, ensureAudioGraph, eqGains]);
 
-  useEffect(() => {
-    const echoEnabled = isEchoOnStopEnabled(settings);
-    if (echoEnabled && decksRef.current && !eqConnectedRef.current) {
-      ensureAudioGraph(eqGains);
-      return;
-    }
-    if (
-      !isEchoingOutRef.current &&
-      audioCtxRef.current &&
-      echoDelayRef.current &&
-      echoFilterRef.current
-    ) {
-      const cfg = getEchoProfile(settings.echoStyle);
-      try {
-        echoDelayRef.current.delayTime.setValueAtTime(
-          cfg.delaySec,
-          audioCtxRef.current.currentTime
-        );
-        echoFilterRef.current.frequency.setValueAtTime(
-          cfg.lowpassHz,
-          audioCtxRef.current.currentTime
-        );
-      } catch {
-        // ignore
-      }
-    }
-  }, [settings.echoOnStop, settings.fadeOutOnStop, settings.echoStyle, ensureAudioGraph, eqGains, settings]);
+
 
   const clearPreloadState = useCallback(() => {
     if (standbyProbeTimerRef.current) {
@@ -2253,132 +2169,18 @@ export function useAudioPlayer(
         ytFadeTimerRef.current = null;
       }
 
-      const echoEnabled = isEchoOnStopEnabled(settingsRef.current);
-      if (activeEngineRef.current === 'html5' && activeDeck && echoEnabled) {
-        if (!activeDeck.webAudioConnected) {
-          ensureAudioGraph(eqGainsRef.current, true);
-        }
-        const ctx = audioCtxRef.current;
-        const dry = dryStopGainRef.current;
-        const send = echoSendGainRef.current;
-        const delay = echoDelayRef.current;
-        const filter = echoFilterRef.current;
-        const fb = echoFeedbackGainRef.current;
-        const wet = echoWetGainRef.current;
-
-        if (activeDeck.webAudioConnected && ctx && dry && send && delay && filter && fb && wet) {
-          cancelStopEcho(true);
-          const cfg = getEchoProfile(settingsRef.current.echoStyle);
-          const fadeSec = FADE_DURATION_MS / 1000; // 0.7s fade-out
-          const tailSec = cfg.tailMs / 1000; // 2.5s echo tail
-          const now = ctx.currentTime;
-
-          isEchoingOutRef.current = true;
-          isFadingOutRef.current = true;
-          setIsPlaying(false);
-
-          try {
-            if (ctx.state === 'suspended') {
-              void ctx.resume().catch(() => {});
-            }
-            dry.gain.cancelScheduledValues(now);
-            send.gain.cancelScheduledValues(now);
-            fb.gain.cancelScheduledValues(now);
-            wet.gain.cancelScheduledValues(now);
-
-            // 0.7s smooth fade-out while feeding a 2.5s decaying echo tail
-            dry.gain.setValueAtTime(1, now);
-            dry.gain.linearRampToValueAtTime(0, now + fadeSec);
-
-            send.gain.setValueAtTime(1, now);
-            send.gain.linearRampToValueAtTime(0, now + fadeSec * 0.95);
-
-            delay.delayTime.setValueAtTime(cfg.delaySec, now);
-            filter.frequency.setValueAtTime(cfg.lowpassHz, now);
-
-            fb.gain.setValueAtTime(cfg.feedback, now);
-            fb.gain.setValueAtTime(cfg.feedback, now + tailSec * 0.64);
-            fb.gain.linearRampToValueAtTime(0, now + tailSec);
-
-            wet.gain.setValueAtTime(0, now);
-            wet.gain.linearRampToValueAtTime(cfg.wetGain, now + 0.12);
-            wet.gain.setValueAtTime(cfg.wetGain, now + tailSec * 0.54);
-            wet.gain.linearRampToValueAtTime(0, now + tailSec);
-          } catch {
-            // fallback cleanly below on timer
-          }
-
-          echoPauseDeckTimerRef.current = window.setTimeout(() => {
-            echoPauseDeckTimerRef.current = null;
-            if (activeEngineRef.current === 'html5' && activeDeckRef.current === activeId) {
-              activeDeck.audio.pause();
-              setDeckLevel(activeId, 1);
-            }
-          }, FADE_DURATION_MS + 25);
-
-          echoTailTimerRef.current = window.setTimeout(() => {
-            cancelStopEcho(true);
-          }, cfg.tailMs + 70);
-          return;
-        }
-      }
-
       if (activeEngineRef.current === 'html5' && activeDeck) {
-        if (echoEnabled) {
-          isFadingOutRef.current = true;
-          setIsPlaying(false);
-          const startLevel = activeDeck.level || 1;
-          const startTime = performance.now();
-          fadeIntervalRef.current = window.setInterval(() => {
-            const p = Math.max(0, Math.min(1, (performance.now() - startTime) / FADE_DURATION_MS));
-            setDeckLevel(activeId, startLevel * (1 - p));
-            if (p >= 1) {
-              if (fadeIntervalRef.current) {
-                window.clearInterval(fadeIntervalRef.current);
-                fadeIntervalRef.current = null;
-              }
-              isFadingOutRef.current = false;
-              if (activeEngineRef.current === 'html5' && activeDeckRef.current === activeId) {
-                activeDeck.audio.pause();
-              }
-              setDeckLevel(activeId, 1);
-            }
-          }, 25);
-        } else {
-          activeDeck.audio.pause();
-          setIsPlaying(false);
-        }
+        activeDeck.audio.pause();
+        setIsPlaying(false);
       } else if (activeEngineRef.current === 'yt' && ytPlayerRef.current) {
-        if (echoEnabled) {
-          isFadingOutRef.current = true;
-          setIsPlaying(false);
-          const startVol = Math.round(volumeRef.current * 100);
-          const startTime = performance.now();
-          fadeIntervalRef.current = window.setInterval(() => {
-            const p = Math.max(0, Math.min(1, (performance.now() - startTime) / FADE_DURATION_MS));
-            try {
-              ytPlayerRef.current?.setVolume(Math.round(startVol * (1 - p)));
-            } catch {
-              // ignore
-            }
-            if (p >= 1) {
-              if (fadeIntervalRef.current) {
-                window.clearInterval(fadeIntervalRef.current);
-                fadeIntervalRef.current = null;
-              }
-              isFadingOutRef.current = false;
-              try {
-                ytPlayerRef.current?.pauseVideo();
-                ytPlayerRef.current?.setVolume(startVol);
-              } catch {
-                // ignore
-              }
-            }
-          }, 25);
-        } else {
+        try {
           ytPlayerRef.current.pauseVideo();
-          setIsPlaying(false);
+        } catch {
+          // ignore
         }
+        setIsPlaying(false);
+      } else {
+        setIsPlaying(false);
       }
     } else {
       cancelStopEcho(false);

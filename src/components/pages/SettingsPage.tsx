@@ -442,8 +442,6 @@ export function SettingsPage({
   const maxCacheLimitGb =
     settings.maxCacheLimitGb === undefined ? 1 : settings.maxCacheLimitGb;
   const showCachedInLibrary = settings.showCachedInLibrary ?? true;
-  const echoOnStopEnabled = settings.echoOnStop ?? settings.fadeOutOnStop ?? true;
-  const echoStyle = settings.echoStyle || 'studio';
 
   const downloadLimitHint =
     downloadLimitGb === 2
@@ -836,55 +834,7 @@ export function SettingsPage({
                 />
               </div>
 
-              {/* Fade Out & Echo Effect */}
-              <div className="px-1 py-4 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-4">
-                  <div>
-                    <p className="text-sm font-medium text-white">Fade Out &amp; Echo Effect</p>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      Smoothly fades out the track while carrying a warm echo tail when stopping or
-                      pausing playback
-                    </p>
-                  </div>
-                  <ToggleSwitch
-                    checked={echoOnStopEnabled}
-                    label="Toggle Fade Out and Echo Effect"
-                    onToggle={() =>
-                      onUpdateSettings({
-                        echoOnStop: !echoOnStopEnabled,
-                      })
-                    }
-                  />
-                </div>
 
-                {echoOnStopEnabled && (
-                  <div className="flex items-center justify-between gap-4 pt-1 flex-wrap sm:flex-nowrap">
-                    <span className="text-xs text-zinc-400">Echo Tail Style</span>
-                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                      {(
-                        [
-                          { id: 'subtle', label: 'Subtle' },
-                          { id: 'studio', label: 'Studio' },
-                          { id: 'deep', label: 'Deep' },
-                        ] as const
-                      ).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => onUpdateSettings({ echoStyle: opt.id })}
-                          className={`px-3 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                            echoStyle === opt.id
-                              ? 'bg-[#2A2A2A] text-white font-medium'
-                              : 'text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
 
               {/* Audio Normalization */}
               <div className="px-1 py-4 flex items-center justify-between gap-4">

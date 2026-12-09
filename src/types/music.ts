@@ -140,10 +140,6 @@ export interface AppSettings {
   downloadQuality?: 'best' | 'balanced' | 'saver';
   skipSilence?: boolean;
   autoMix?: boolean;
-  echoOnStop?: boolean;
-  echoStyle?: 'subtle' | 'studio' | 'deep';
-  /** @deprecated Legacy field kept for seamless settings migration */
-  fadeOutOnStop?: boolean;
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;

@@ -123,9 +123,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   downloadQuality: 'best',
   skipSilence: true,
   autoMix: false,
-  echoOnStop: true,
-  echoStyle: 'studio',
-  fadeOutOnStop: true,
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
@@ -951,14 +948,17 @@ export default function App() {
         if (savedSettings) {
           const {
             liquidGlassStyle: _legacyGlass,
-            fadeOutOnStop: legacyFadeOut,
+            echoOnStop: _legacyEcho,
+            fadeOutOnStop: _legacyFade,
+            echoStyle: _legacyStyle,
             ...cleanSavedSettings
           } = savedSettings as AppSettings & {
             liquidGlassStyle?: unknown;
-            fadeOutOnStop?: boolean;
+            echoOnStop?: unknown;
+            fadeOutOnStop?: unknown;
+            echoStyle?: unknown;
           };
-          const migratedEcho = cleanSavedSettings.echoOnStop ?? legacyFadeOut ?? true;
-          setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings, echoOnStop: migratedEcho });
+          setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings });
         }
         setVaultStats(stats);
 
