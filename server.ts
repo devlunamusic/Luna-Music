@@ -1079,7 +1079,7 @@ async function resolveNewpipeStream(
       const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
       if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
     }
-    const ttlMs = info.audioUrl ? 10 * 60 * 1000 : 90 * 1000;
+    const ttlMs = info.audioUrl ? 10 * 60 * 1000 : 3000;
     RESOLVED_STREAM_CACHE.set(cacheKey, { info, expiresAt: Date.now() + ttlMs });
     return info;
   })();
@@ -1096,7 +1096,7 @@ async function probeUpstreamAudioCandidate(
   url: string,
   userAgent?: string,
   attachWebOrigin = false,
-  timeoutMs = 2200
+  timeoutMs = 2500
 ): Promise<boolean> {
   try {
     const headers: Record<string, string> = {
@@ -1261,6 +1261,35 @@ async function resolveNewpipeStreamUncached(
       },
     },
     {
+      name: 'innertube_android_vr_143',
+      id: '28',
+      version: '1.43.32',
+      ua: 'com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      client: {
+        clientName: 'ANDROID_VR',
+        clientVersion: '1.43.32',
+        deviceMake: 'Oculus',
+        deviceModel: 'Quest 3',
+        osName: 'Android',
+        osVersion: '12',
+        androidSdkVersion: 32,
+      },
+    },
+    {
+      name: 'innertube_visionos',
+      id: '101',
+      version: '1.02',
+      ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      client: {
+        clientName: 'VISIONOS',
+        clientVersion: '1.02',
+        deviceMake: 'Apple',
+        deviceModel: 'RealityDevice17,1',
+        osName: 'visionOS',
+        osVersion: '26.5.23O471',
+      },
+    },
+    {
       name: 'innertube_ios',
       id: '5',
       version: '20.11.6',
@@ -1289,6 +1318,22 @@ async function resolveNewpipeStreamUncached(
         osVersion: '18.3.2.22D82',
       },
     },
+    {
+      name: 'ytm_android',
+      id: '3',
+      version: '20.10.38',
+      ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
+      useMusicHost: true,
+      client: {
+        clientName: 'ANDROID',
+        clientVersion: '20.10.38',
+        deviceMake: 'Google',
+        deviceModel: 'Pixel 8',
+        osName: 'Android',
+        osVersion: '14',
+        androidSdkVersion: 34,
+      },
+    },
   ];
 
   // Race direct Innertube clients AND public Piped/Invidious nodes together cleanly
@@ -1305,9 +1350,7 @@ async function resolveNewpipeStreamUncached(
     'https://yewtu.be',
   ];
 
-  const innertubeTasks = forceFallback
-    ? []
-    : innertubeClients.map(async (ic) => {
+  const innertubeTasks = innertubeClients.map(async (ic) => {
         const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
         const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
         const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
@@ -1348,7 +1391,7 @@ async function resolveNewpipeStreamUncached(
             contentCheckOk: true,
             racyCheckOk: true,
           }),
-          signal: AbortSignal.timeout(1200),
+          signal: AbortSignal.timeout(forceFallback ? 5000 : 3200),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
@@ -1385,7 +1428,7 @@ async function resolveNewpipeStreamUncached(
           });
 
         for (const cand of audio.slice(0, 2)) {
-          if (cand.url && (await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 800))) {
+          if (cand.url && (await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 2000))) {
             const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
             const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
             return {
@@ -1414,7 +1457,7 @@ async function resolveNewpipeStreamUncached(
   const pipedTasks = publicPipedNodes.map(async (nodeUrl) => {
     const resp = await fetch(`${nodeUrl}/streams/${videoId}`, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(1200),
+      signal: AbortSignal.timeout(3000),
     });
     if (!resp.ok) throw new Error('Piped HTTP error');
     const json = (await resp.json()) as {
@@ -1452,7 +1495,7 @@ async function resolveNewpipeStreamUncached(
         return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
       });
     for (const cand of streams.slice(0, 2)) {
-      if (cand.url && (await probeUpstreamAudioCandidate(cand.url, undefined, false, 800))) {
+      if (cand.url && (await probeUpstreamAudioCandidate(cand.url, undefined, false, 2000))) {
         const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
         return {
           videoId,
@@ -1485,7 +1528,7 @@ async function resolveNewpipeStreamUncached(
     try {
       const resp = await fetch(`${nodeUrl}/api/v1/videos/${videoId}`, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(1200),
+        signal: AbortSignal.timeout(3000),
       });
       if (resp.ok) {
         const json = (await resp.json()) as {
@@ -1541,7 +1584,7 @@ async function resolveNewpipeStreamUncached(
     });
 
     for (const cand of streams) {
-      if (isAllowedUpstreamAudioUrl(cand.url, configuredBase, nodeUrl) && (await probeUpstreamAudioCandidate(cand.url, undefined, false, 800))) {
+      if (isAllowedUpstreamAudioUrl(cand.url, configuredBase, nodeUrl) && (await probeUpstreamAudioCandidate(cand.url, undefined, false, 1800))) {
         const isWebm = cand.type.includes('webm') || cand.type.includes('opus');
         return {
           videoId,
@@ -1565,24 +1608,33 @@ async function resolveNewpipeStreamUncached(
     throw new Error('Invidious streams unusable');
   });
 
+  const ytdlpTask = async (): Promise<ResolvedStreamInfo> => {
+    const res = await resolveViaServerYtdlp(videoId, forceFallback);
+    if (res?.audioUrl) return res;
+    throw new Error('yt-dlp stream unavailable');
+  };
+
   const allDirectTasks = [
     ...candidateTasks,
     ...innertubeTasks,
     ...pipedTasks,
     ...invidiousTasks,
+    ytdlpTask(),
   ];
 
   if (allDirectTasks.length > 0) {
     try {
       const fastWinner = await Promise.race([
         Promise.any(allDirectTasks),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 750)),
+        new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), forceFallback ? 15000 : 4500)
+        ),
       ]);
       if (fastWinner?.audioUrl) {
         return fastWinner;
       }
     } catch {
-      // Direct stream probes failed; fall back to instant embed playback
+      // Direct stream probes failed; fall back to embed playback
     }
   }
 
@@ -3825,6 +3877,11 @@ async function createApp() {
 
     const info = await resolveNewpipeStream(videoId, preset, forceFallback);
     if (!info.audioUrl) {
+      const ytdlpFallback = await resolveViaServerYtdlp(videoId, true);
+      if (ytdlpFallback?.audioUrl?.startsWith('buffer://')) {
+        const bufEntry = getCachedServerAudioBuffer(videoId);
+        if (bufEntry) return serveBufferedAudio(bufEntry.buffer, bufEntry.mimeType);
+      }
       return res.status(424).json({
         code: 'STREAM_REQUIRES_NEWPIPE_INSTANCE',
         message: 'Direct raw audio extraction was blocked by upstream YouTube from this server IP.',

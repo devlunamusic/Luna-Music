@@ -1154,6 +1154,13 @@ export async function getStreamInfo(
     }
   }
 
+  let serverEmbedFallback: {
+    playbackMode: 'embed';
+    streamProxyUrl: null;
+    durationSeconds?: number;
+    provider?: string;
+  } | null = null;
+
   const base = getCleanBaseUrl(customProxyUrl);
   if (!isTauriRuntime() || Boolean(base)) {
     const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
@@ -1174,8 +1181,8 @@ export async function getStreamInfo(
           streamProxyUrl: resolvedUrl,
         };
       }
-      if (!forceFallback && result.data.playbackMode === 'embed') {
-        return {
+      if (result.data.playbackMode === 'embed') {
+        serverEmbedFallback = {
           playbackMode: 'embed',
           streamProxyUrl: null,
           durationSeconds: result.data.durationSeconds || 180,
@@ -1261,11 +1268,13 @@ export async function getStreamInfo(
     // final fallback to embed player
   }
 
-  return {
-    playbackMode: 'embed',
-    streamProxyUrl: null,
-    durationSeconds: 180,
-  };
+  return (
+    serverEmbedFallback || {
+      playbackMode: 'embed',
+      streamProxyUrl: null,
+      durationSeconds: 180,
+    }
+  );
 }
 
 /**
