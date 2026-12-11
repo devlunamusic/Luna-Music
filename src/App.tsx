@@ -64,6 +64,8 @@ import {
   listCachedAudioTracks,
   loadCachedTrackLyrics,
   loadEncryptedState,
+  openSystemUrlNative,
+  openYoutubeBrowserNative,
   openYoutubeSigninNative,
   purgeAllEncryptedCache,
   removeEncryptedAudio,
@@ -120,6 +122,7 @@ import {
   type Track,
   type UserPlaylist,
   type VaultStats,
+  type YoutubeCookieSource,
 } from './types/music';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -131,8 +134,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
-  proxyServerUrl: '',
-  youtubeCookieSource: 'auto',
   downloadLimitGb: 2,
   maxCacheLimitGb: 1,
   showCachedInLibrary: true,
@@ -713,10 +714,6 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [ytSigninPending, setYtSigninPending] = useState(false);
   const [ytSigninBusy, setYtSigninBusy] = useState(false);
-  const [requestedSettingsSection, setRequestedSettingsSection] = useState<{
-    id: SettingsSectionId;
-    seq: number;
-  } | null>(null);
   const ytSigninPendingRef = useRef(false);
   ytSigninPendingRef.current = ytSigninPending;
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
@@ -2886,6 +2883,33 @@ export default function App() {
     setAuthModalOpen(false);
   }, []);
 
+  const handleOpenYoutubeBrowserBanner = useCallback(async () => {
+    const res = await openYoutubeBrowserNative();
+    if (res.ok) {
+      setNotice(
+        'Opened YouTube sign-in in your browser. Once signed in, click "Use Edge Cookies" or "Use Chrome Cookies" below to stream.'
+      );
+    } else {
+      setNotice(res.error || 'Could not open browser. Please visit https://www.youtube.com directly.');
+    }
+  }, []);
+
+  const handleApplyCookieSourceAndRetry = useCallback(
+    async (source: YoutubeCookieSource) => {
+      setSettings((prev) => ({ ...prev, youtubeCookieSource: source }));
+      if (isTauriRuntime()) {
+        await setYoutubeCookieSourceNative(source);
+      }
+      const current = player.currentTrack;
+      player.clearError();
+      setNotice(`Switched cookie source to ${source.toUpperCase()}. Retrying playback...`);
+      if (current) {
+        handlePlayTrack(current, player.queue);
+      }
+    },
+    [handlePlayTrack, player]
+  );
+
   const handleOpenYoutubeSigninBanner = useCallback(async () => {
     if (!isTauriRuntime() || ytSigninBusy) return;
     setYtSigninBusy(true);
@@ -2893,7 +2917,6 @@ export default function App() {
       const res = await openYoutubeSigninNative();
       if (res.ok) {
         setYtSigninPending(true);
-        player.clearError();
         setNotice(
           'Finish signing in to YouTube in the popup window, then click Save Session or close the popup.'
         );
@@ -2903,7 +2926,7 @@ export default function App() {
     } finally {
       setYtSigninBusy(false);
     }
-  }, [player, ytSigninBusy]);
+  }, [ytSigninBusy]);
 
   const handleSaveYoutubeSessionBanner = useCallback(async () => {
     if (!isTauriRuntime() || ytSigninBusy) return;
@@ -2933,10 +2956,6 @@ export default function App() {
   }, [handlePlayTrack, player, settings.youtubeCookieSource, ytSigninBusy]);
 
   const handleOpenNetworkSettings = useCallback(() => {
-    setRequestedSettingsSection((prev) => ({
-      id: 'network',
-      seq: (prev?.seq ?? 0) + 1,
-    }));
     navigateToPage('settings');
   }, [navigateToPage]);
 
@@ -3123,51 +3142,59 @@ export default function App() {
                   {showYoutubeSigninAction && (
                     <>
                       {desktopRuntime ? (
-                        ytSigninPending ? (
-                          <>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenYoutubeBrowserBanner()}
+                            className="px-2.5 py-1 rounded-md bg-white text-black font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
+                          >
+                            Sign in on Browser
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleApplyCookieSourceAndRetry('edge')}
+                            title="Authenticate using your existing Microsoft Edge YouTube login"
+                            className="px-2 py-1 rounded-md bg-white/10 hover:bg-white/20 text-zinc-200 transition-colors cursor-pointer"
+                          >
+                            Use Edge Cookies
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleApplyCookieSourceAndRetry('chrome')}
+                            title="Authenticate using your existing Google Chrome YouTube login"
+                            className="px-2 py-1 rounded-md bg-white/10 hover:bg-white/20 text-zinc-200 transition-colors cursor-pointer"
+                          >
+                            Use Chrome Cookies
+                          </button>
+                          {ytSigninPending ? (
                             <button
                               type="button"
                               disabled={ytSigninBusy}
                               onClick={() => void handleSaveYoutubeSessionBanner()}
-                              className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
+                              className="px-2 py-1 rounded-md bg-white/20 text-white font-medium hover:bg-white/30 disabled:opacity-50 transition-colors cursor-pointer"
                             >
-                              {ytSigninBusy ? 'Saving...' : 'Save Session'}
+                              {ytSigninBusy ? 'Saving...' : 'Save In-App Session'}
                             </button>
+                          ) : (
                             <button
                               type="button"
                               disabled={ytSigninBusy}
                               onClick={() => void handleOpenYoutubeSigninBanner()}
-                              className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 disabled:opacity-50 transition-colors cursor-pointer"
+                              className="px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-zinc-300 transition-colors cursor-pointer text-[11px]"
                             >
-                              Reopen Sign-In
+                              In-App Window
                             </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={ytSigninBusy}
-                            onClick={() => void handleOpenYoutubeSigninBanner()}
-                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
-                          >
-                            {ytSigninBusy ? 'Opening...' : 'Sign in to YouTube'}
-                          </button>
-                        )
+                          )}
+                        </>
                       ) : (
                         <>
-                          <a
-                            href="https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            onClick={() => {
-                              player.clearError();
-                              setNotice(
-                                'Sign in to YouTube in the opened tab, then click Retry. For full VPN bot-check bypass with encrypted local cookies, use the Luna Music desktop app or set a Custom Proxy URL in Network Settings.'
-                              );
-                            }}
-                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 transition-colors cursor-pointer inline-flex items-center"
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenYoutubeBrowserBanner()}
+                            className="px-2.5 py-1 rounded-md bg-white text-black font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
                           >
-                            Sign in to YouTube
-                          </a>
+                            Sign in on Browser
+                          </button>
                           <button
                             type="button"
                             onClick={handleOpenNetworkSettings}
@@ -3499,7 +3526,6 @@ export default function App() {
                     updateStatusText={updateStatusText}
                     onCheckForUpdates={() => void handleCheckForUpdates(false)}
                     onInstallUpdate={() => void handleInstallUpdate()}
-                    requestedSection={requestedSettingsSection}
                   />
                 )}
             </main>

@@ -5,7 +5,6 @@ import {
   Database,
   Download,
   Folder,
-  Globe,
   HardDrive,
   Info,
   Loader2,
@@ -20,14 +19,15 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
-import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
+import { listen } from '@tauri-apps/api/event';
 import {
   clearYoutubeSigninNative,
   getYoutubeAuthStatusNative,
   isTauriRuntime,
+  openYoutubeBrowserNative,
   openYoutubeSigninNative,
   setYoutubeCookieSourceNative,
   syncYoutubeWebviewCookiesNative,
@@ -41,12 +41,21 @@ import type {
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
 
+const COOKIE_SOURCE_OPTIONS = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'in_app', label: 'In-App' },
+  { id: 'edge', label: 'Edge' },
+  { id: 'chrome', label: 'Chrome' },
+  { id: 'firefox', label: 'Firefox' },
+  { id: 'brave', label: 'Brave' },
+  { id: 'none', label: 'None' },
+] as const;
+
 export type SettingsSectionId =
   | 'account'
   | 'playback'
   | 'appearance'
   | 'storage'
-  | 'network'
   | 'about';
 
 interface SettingsPageProps {
@@ -78,7 +87,7 @@ interface SettingsPageProps {
   updateStatusText?: string | null;
   onCheckForUpdates?: () => void;
   onInstallUpdate?: () => void;
-  requestedSection?: { id: SettingsSectionId; seq: number } | null;
+  requestedSection?: { id: SettingsSectionId; label?: string };
 }
 
 interface NavGroup {
@@ -139,13 +148,6 @@ const NAV_GROUPS: NavGroup[] = [
         icon: Database,
       },
       {
-        id: 'network',
-        label: 'Network & Proxy',
-        keywords:
-          'network proxy custom server routing preset piped innertube stream bypass youtube cookie sign in session browser edge chrome firefox brave bot check',
-        icon: Globe,
-      },
-      {
         id: 'about',
         label: 'About',
         keywords:
@@ -161,34 +163,10 @@ const SECTION_META: Record<SettingsSectionId, { title: string }> = {
   playback: { title: 'Playback' },
   appearance: { title: 'Appearance' },
   storage: { title: 'Cache & Storage' },
-  network: { title: 'Network & Proxy' },
   about: { title: 'About' },
 };
 
 const PLAYBACK_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const;
-
-const PRESET_OPTIONS: Array<{
-  id: AppSettings['instancePreset'];
-  label: string;
-}> = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'piped_private', label: 'Private' },
-  { id: 'piped_kavin', label: 'Kavin' },
-  { id: 'piped_adminforge', label: 'Ducks' },
-];
-
-const COOKIE_SOURCE_OPTIONS: Array<{
-  id: YoutubeCookieSource;
-  label: string;
-}> = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'in_app', label: 'In-App' },
-  { id: 'edge', label: 'Edge' },
-  { id: 'chrome', label: 'Chrome' },
-  { id: 'firefox', label: 'Firefox' },
-  { id: 'brave', label: 'Brave' },
-  { id: 'none', label: 'Off' },
-];
 
 function ToggleSwitch({
   checked,
@@ -265,18 +243,10 @@ export function SettingsPage({
   const [copiedPath, setCopiedPath] = useState(false);
   const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
-  const [proxyDraft, setProxyDraft] = useState(settings.proxyServerUrl || '');
-  const [proxyTesting, setProxyTesting] = useState(false);
-  const [proxyNotice, setProxyNotice] = useState<string | null>(null);
   const [ytAuthStatus, setYtAuthStatus] = useState<YoutubeAuthStatus | null>(null);
   const [ytAuthBusy, setYtAuthBusy] = useState(false);
   const [ytAuthNotice, setYtAuthNotice] = useState<string | null>(null);
   const desktopRuntime = isTauriRuntime();
-
-  useEffect(() => {
-    setProxyDraft(settings.proxyServerUrl || '');
-  }, [settings.proxyServerUrl]);
-
   useEffect(() => {
     if (!requestedSection) return;
     setSearchQuery('');
@@ -413,60 +383,24 @@ export function SettingsPage({
     }
   };
 
-  const handleSaveProxy = async (runTest: boolean) => {
-    const trimmed = proxyDraft.trim().replace(/\/+$/, '');
-    if (!trimmed) {
-      onUpdateSettings({ proxyServerUrl: '' });
-      setProxyNotice('Cleared custom proxy URL. Using built-in native endpoints.');
-      return;
-    }
 
-    let parsed: URL;
-    try {
-      parsed = new URL(trimmed);
-      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-        setProxyNotice('Proxy URL must begin with https:// or http://');
-        return;
-      }
-    } catch {
-      setProxyNotice('Enter a valid proxy URL (for example https://your-server.app)');
-      return;
-    }
-
-    const cleanUrl = parsed.origin;
-    setProxyDraft(cleanUrl);
-    onUpdateSettings({ proxyServerUrl: cleanUrl });
-
-    if (!runTest) {
-      setProxyNotice(`Saved stream proxy: ${cleanUrl}`);
-      return;
-    }
-
-    setProxyTesting(true);
-    setProxyNotice(null);
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 6000);
-    try {
-      const resp = await fetch(`${cleanUrl}/api/newpipe/status`, {
-        signal: controller.signal,
-      });
-      if (resp.ok) {
-        setProxyNotice(`Connected to proxy server (${cleanUrl})`);
-      } else {
-        setProxyNotice(`Saved proxy, but server returned HTTP ${resp.status}`);
-      }
-    } catch {
-      setProxyNotice('Saved proxy, but connection test timed out or was unreachable.');
-    } finally {
-      window.clearTimeout(timer);
-      setProxyTesting(false);
-    }
-  };
 
   const handleSelectCookieSource = (src: YoutubeCookieSource) => {
     onUpdateSettings({ youtubeCookieSource: src });
     if (desktopRuntime) {
       void setYoutubeCookieSourceNative(src);
+    }
+  };
+
+  const handleOpenYoutubeBrowser = async () => {
+    setYtAuthNotice(null);
+    const res = await openYoutubeBrowserNative();
+    if (res.ok) {
+      setYtAuthNotice(
+        'Opened YouTube sign-in in your default browser. Once signed in, select Edge or Chrome above to use that session.'
+      );
+    } else {
+      setYtAuthNotice(res.error || 'Failed opening browser.');
     }
   };
 
@@ -538,7 +472,7 @@ export function SettingsPage({
   };
 
   const isGoogleUser = Boolean(
-    user?.providerData?.some((p) => p.providerId === 'google.com')
+    user?.providerData?.some((p: any) => p.providerId === 'google.com')
   );
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
   const avatarInitial = displayName.charAt(0).toUpperCase();
@@ -1476,167 +1410,7 @@ export function SettingsPage({
             </div>
           )}
 
-          {/* NETWORK & PROXY SECTION */}
-          {effectiveSection === 'network' && (
-            <section className="divide-y divide-white/[0.06]">
-              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                <div>
-                  <p className="text-sm font-medium text-white">Stream Routing Preset</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Select preferred mirror priority for fallback streaming and downloads
-                  </p>
-                </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                  {PRESET_OPTIONS.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => onUpdateSettings({ instancePreset: p.id })}
-                      className={`px-3 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                        settings.instancePreset === p.id
-                          ? 'bg-[#2A2A2A] text-white font-medium'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
 
-              <div className="px-1 py-4 flex flex-col gap-3">
-                <div>
-                  <p className="text-sm font-medium text-white">Custom Stream Proxy URL</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Route both homepage feeds and offline downloads through your own Luna proxy
-                    instance
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
-                  <input
-                    type="url"
-                    value={proxyDraft}
-                    onChange={(e) => setProxyDraft(e.target.value)}
-                    placeholder="https://your-luna-proxy.example.com"
-                    aria-label="Custom Stream Proxy URL"
-                    className="flex-1 min-w-[200px] h-9 px-3 rounded-lg bg-[#1A1A1A] border border-white/[0.08] text-xs font-mono text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/25"
-                  />
-                  <button
-                    type="button"
-                    disabled={proxyTesting}
-                    onClick={() => void handleSaveProxy(true)}
-                    className="h-9 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                  >
-                    {proxyTesting ? 'Testing…' : 'Save & Test'}
-                  </button>
-                  {(settings.proxyServerUrl || proxyDraft) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProxyDraft('');
-                        onUpdateSettings({ proxyServerUrl: '' });
-                        setProxyNotice('Cleared custom proxy URL. Using native endpoints.');
-                      }}
-                      className="h-9 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                    >
-                      Reset
-                    </button>
-                  )}
-                </div>
-
-                {proxyNotice && (
-                  <p className="text-xs text-zinc-300 flex items-center gap-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
-                    <span>{proxyNotice}</span>
-                  </p>
-                )}
-              </div>
-
-              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-white">YouTube Cookie Source</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    {desktopRuntime
-                      ? 'Authenticate desktop playback & downloads when a VPN or IP triggers a bot check'
-                      : 'Browser cookie authentication applies in the Windows desktop app; web playback uses your Custom Proxy URL'}
-                  </p>
-                </div>
-                <div className="inline-flex flex-wrap p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                  {COOKIE_SOURCE_OPTIONS.map((opt) => {
-                    const active = (settings.youtubeCookieSource || 'auto') === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => handleSelectCookieSource(opt.id)}
-                        className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2A2A2A] text-white font-medium'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="px-1 py-4 flex flex-col gap-3">
-                <div className="flex items-center justify-between gap-4 flex-wrap">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-white">In-App YouTube Sign-In</p>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      {desktopRuntime
-                        ? ytAuthStatus?.connected
-                          ? `Signed in (${ytAuthStatus.cookieCount} session cookies encrypted locally in your vault)`
-                          : 'Sign in directly inside Luna Music — session cookies stay encrypted on this device and are never uploaded'
-                        : 'Available in the Windows desktop app. Web browsers isolate YouTube cookies from web apps.'}
-                    </p>
-                  </div>
-
-                  {desktopRuntime && (
-                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                      <button
-                        type="button"
-                        disabled={ytAuthBusy}
-                        onClick={() => void handleOpenYoutubeSignin()}
-                        className="h-9 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        {ytAuthStatus?.connected ? 'Re-authenticate' : 'Sign in to YouTube'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={ytAuthBusy}
-                        onClick={() => void handleSyncYoutubeSession()}
-                        className="h-9 px-3.5 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-50 text-xs font-medium text-zinc-200 whitespace-nowrap cursor-pointer transition-colors"
-                      >
-                        Save Session
-                      </button>
-                      {ytAuthStatus?.connected && (
-                        <button
-                          type="button"
-                          disabled={ytAuthBusy}
-                          onClick={() => void handleClearYoutubeSession()}
-                          className="h-9 px-3 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-50 text-xs text-zinc-300 hover:text-white whitespace-nowrap cursor-pointer transition-colors"
-                        >
-                          Disconnect
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {ytAuthNotice && (
-                  <p className="text-xs text-zinc-300 flex items-center gap-2">
-                    <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
-                    <span>{ytAuthNotice}</span>
-                  </p>
-                )}
-              </div>
-            </section>
-          )}
 
           {/* ABOUT SECTION */}
           {effectiveSection === 'about' && (

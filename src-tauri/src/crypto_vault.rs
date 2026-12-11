@@ -3135,20 +3135,21 @@ async fn try_ytdlp_download(
         }
     }
 
-    // Attempt 3: Auto-detect desktop browser cookies when bot-check/403 was explicitly reported
+    // Attempt 3: Auto-detect desktop browser cookies when previous attempts failed
     #[cfg(target_os = "windows")]
-    if cookie_source == "auto" && needs_cookies {
-        for browser in ["edge", "firefox", "chrome", "brave"] {
+    if cookie_source == "auto" {
+        for browser in ["edge", "chrome", "firefox", "brave"] {
             clear_staging(&tmp_dir);
             let args3 = build_args(&["--cookies-from-browser", browser], true);
-            let att3 = run_ytdlp_streaming(&bin_path, &args3, 60).await?;
-            if att3.success {
-                if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                    if let Ok(bytes) = fs::read(&target_file) {
-                        if is_valid_audio_payload(&bytes) {
-                            clear_staging(&tmp_dir);
-                            let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                            return Ok((bytes, mime, "yt-dlp".to_string()));
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 50).await {
+                if att3.success {
+                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                        if let Ok(bytes) = fs::read(&target_file) {
+                            if is_valid_audio_payload(&bytes) {
+                                clear_staging(&tmp_dir);
+                                let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                                return Ok((bytes, mime, format!("yt-dlp ({browser})")));
+                            }
                         }
                     }
                 }
@@ -8633,13 +8634,48 @@ pub fn vault_set_youtube_cookie_source(source: String) -> Result<String, String>
     write_saved_cookie_source(&source)
 }
 
+pub fn open_system_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map_err(|e| format!("Failed launching default browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed launching default browser: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("Failed launching default browser: {e}"))?;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn vault_open_system_url(url: String) -> Result<(), String> {
+    open_system_url(&url)
+}
+
+#[tauri::command]
+pub fn vault_open_youtube_browser() -> Result<(), String> {
+    open_system_url("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com")
+}
+
 #[tauri::command]
 pub async fn vault_open_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("youtube-signin") {
-        let _ = existing.unminimize();
-        let _ = existing.show();
-        let _ = existing.set_focus();
-        return Ok(());
+        let _ = existing.destroy();
+        tokio::time::sleep(Duration::from_millis(150)).await;
     }
 
     let was_connected = build_yt_auth_status().connected;

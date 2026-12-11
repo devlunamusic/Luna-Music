@@ -1854,6 +1854,56 @@ export async function openYoutubeSigninNative(): Promise<{ ok: boolean; error?: 
   }
 }
 
+export async function openYoutubeBrowserNative(): Promise<{ ok: boolean; error?: string }> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_open_youtube_browser');
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err || 'Failed opening browser.'),
+      };
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.open(
+        'https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com',
+        '_blank',
+        'noopener,noreferrer'
+      );
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Popup was blocked by your browser.',
+      };
+    }
+  }
+  return { ok: false, error: 'Window environment unavailable' };
+}
+
+export async function openSystemUrlNative(url: string): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      await invoke('vault_open_system_url', { url });
+      return true;
+    } catch {
+      // fallback
+    }
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function syncYoutubeWebviewCookiesNative(): Promise<YoutubeAuthStatus | null> {
   if (!isTauriRuntime()) return null;
   try {

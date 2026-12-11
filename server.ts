@@ -831,6 +831,7 @@ async function resolveViaServerYtdlp(
 
   if (!preferBufferedAudio) {
     const extractAttempts: string[][] = [
+      ['--extractor-args', 'youtube:player_client=android_vr'],
       [],
       ['--extractor-args', 'youtube:player_client=web_embedded,web,mweb,tv_simply'],
     ];
@@ -907,6 +908,7 @@ async function resolveViaServerYtdlp(
   }
 
   const downloadAttempts: string[][] = [
+    ['--extractor-args', 'youtube:player_client=android_vr'],
     [],
     ['--extractor-args', 'youtube:player_client=web_embedded,web,mweb,tv_simply'],
   ];
