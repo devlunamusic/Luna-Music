@@ -1,5 +1,6 @@
 import type {
   ApiStatus,
+  AppSettings,
   ArtistDetails,
   ArtistSummary,
   LyricsCandidate,
@@ -22,6 +23,7 @@ import {
   fetchYouTubePlaylistNative,
   isTauriRuntime,
   isValidAudioPayload,
+  resolveNativeStreamInfo,
   sniffAudioMime,
 } from './vaultBridge';
 
@@ -1067,20 +1069,92 @@ export async function getArtistImage(
  */
 export async function getStreamInfo(
   videoId: string,
-  preset: string = 'auto',
-  customProxyUrl?: string
-): Promise<{ playbackMode: 'direct' | 'embed'; streamProxyUrl: string | null; durationSeconds?: number }> {
+  preset: AppSettings['instancePreset'] = 'auto',
+  customProxyUrl?: string,
+  audioQuality: AppSettings['audioQuality'] = 'best'
+): Promise<{
+  playbackMode: 'direct' | 'embed';
+  streamProxyUrl: string | null;
+  durationSeconds?: number;
+  provider?: string;
+}> {
+  if (isTauriRuntime()) {
+    const nativeStream = await resolveNativeStreamInfo(
+      videoId,
+      preset,
+      audioQuality,
+      customProxyUrl,
+      false
+    );
+    if (nativeStream?.playbackMode === 'direct' && nativeStream.streamProxyUrl) {
+      return nativeStream;
+    }
+  }
+
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+  if (!isTauriRuntime() || Boolean(base)) {
+    const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+    const result = await safeFetchJson<{
+      playbackMode: 'direct' | 'embed';
+      streamProxyUrl: string | null;
+      durationSeconds?: number;
+      provider?: string;
+    }>(targetUrl);
 
-  const result = await safeFetchJson<{
-    playbackMode: 'direct' | 'embed';
-    streamProxyUrl: string | null;
-    durationSeconds?: number;
-  }>(targetUrl);
+    if (result.ok && result.data) {
+      if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
+        const resolvedUrl = result.data.streamProxyUrl.startsWith('/')
+          ? `${base}${result.data.streamProxyUrl}`
+          : result.data.streamProxyUrl;
+        return {
+          ...result.data,
+          streamProxyUrl: resolvedUrl,
+        };
+      }
+    }
+  }
 
-  if (result.ok && result.data) {
-    return result.data;
+  // Browser direct Piped / Invidious mirror fallback when backend/VPN cannot get an embed-free direct stream
+  const pipedMirrors = [
+    ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
+    ...(preset === 'piped_adminforge' ? ['https://pipedapi.adminforge.de'] : []),
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ].filter((v, i, a) => a.indexOf(v) === i);
+
+  try {
+    return await Promise.any(
+      pipedMirrors.map(async (mirror) => {
+        const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!resp.ok) throw new Error('Mirror failed');
+        const json = (await resp.json()) as {
+          duration?: number;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        };
+        const streams = (json.audioStreams || [])
+          .filter((s) => {
+            if (!s.url || s.url.includes('sabr=1')) return false;
+            const m = (s.mimeType || '').toLowerCase();
+            return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
+          })
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const best = streams[0];
+        if (!best?.url) throw new Error('No direct audio stream');
+        return {
+          playbackMode: 'direct' as const,
+          streamProxyUrl: best.url,
+          durationSeconds: Number(json.duration || 0) || undefined,
+          provider: mirror,
+        };
+      })
+    );
+  } catch {
+    // final fallback to embed player
   }
 
   return {

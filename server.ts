@@ -672,7 +672,11 @@ async function fetchYtMusicSearch(
   };
 }
 
-function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string | null): boolean {
+function isAllowedUpstreamAudioUrl(
+  candidateUrl: string,
+  configuredBase: string | null,
+  extraAllowedOrigin?: string | null
+): boolean {
   try {
     const parsed = new URL(candidateUrl);
     if (parsed.protocol !== 'https:') return false;
@@ -692,6 +696,10 @@ function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string 
     if (configuredBase) {
       const baseHost = new URL(configuredBase).hostname.toLowerCase();
       if (host === baseHost) return true;
+    }
+    if (extraAllowedOrigin) {
+      const extraHost = new URL(extraAllowedOrigin).hostname.toLowerCase();
+      if (host === extraHost) return true;
     }
     return false;
   } catch {
@@ -740,6 +748,41 @@ async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<R
   return info;
 }
 
+async function probeUpstreamAudioCandidate(
+  url: string,
+  userAgent?: string,
+  attachWebOrigin = false
+): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = {
+      Accept: '*/*',
+      Range: 'bytes=0-65535',
+      'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    };
+    if (attachWebOrigin) {
+      headers['Origin'] = 'https://www.youtube.com';
+      headers['Referer'] = 'https://www.youtube.com/';
+    }
+    const resp = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok && resp.status !== 206) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return buf.byteLength >= 128;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
   const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
@@ -774,7 +817,10 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
         .filter((s) => {
           if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
           const mime = (s.mimeType || '').toLowerCase();
-          return (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) && isAllowedUpstreamAudioUrl(s.url, configuredBase);
+          return (
+            (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) &&
+            isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
+          );
         })
         .sort((a, b) => {
           const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
@@ -783,7 +829,7 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
         });
 
       const best = streams[0];
-      if (best?.url) {
+      if (best?.url && (await probeUpstreamAudioCandidate(best.url))) {
         const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
         const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
         return {
@@ -1042,9 +1088,15 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
             return (b.bitrate || 0) - (a.bitrate || 0);
           });
 
-        const best = audio[0];
-        if (!best?.url) throw new Error('No direct audio URL');
-        const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
+        let verifiedBest: (typeof audio)[number] | null = null;
+        for (const cand of audio.slice(0, 2)) {
+          if (cand.url && (await probeUpstreamAudioCandidate(cand.url, ic.ua))) {
+            verifiedBest = cand;
+            break;
+          }
+        }
+        if (!verifiedBest?.url) throw new Error('Audio stream blocked (403/timeout)');
+        const isWebm = (verifiedBest.mimeType || '').includes('webm') || (verifiedBest.mimeType || '').includes('opus');
         const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
         return {
           videoId,
@@ -1052,9 +1104,9 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
           uploader: pj.videoDetails?.author || 'Unknown Artist',
           durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          audioUrl: best.url,
+          audioUrl: verifiedBest.url,
           mimeType: resolvedMime,
-          bitrate: best.bitrate || 128000,
+          bitrate: verifiedBest.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: ic.name,
           candidates: audio.slice(0, 4).map((f) => ({
@@ -1067,6 +1119,124 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
       })
     );
     return resolved;
+  } catch {
+    // fallback to public Piped + Invidious mirrors before embed
+  }
+
+  // Fallback across public Piped & Invidious mirrors (effective when Innertube is blocked on VPN/cloud IPs)
+  const publicPipedNodes = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ].filter((u) => !candidates.some((c) => c.url === u));
+
+  const publicInvidiousNodes = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be',
+  ];
+
+  try {
+    return await Promise.any([
+      ...publicPipedNodes.map(async (nodeUrl) => {
+        const resp = await fetch(`${nodeUrl}/streams/${videoId}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!resp.ok) throw new Error('Piped HTTP error');
+        const json = (await resp.json()) as {
+          title?: string;
+          uploader?: string;
+          duration?: number;
+          thumbnailUrl?: string;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        };
+        const streams = (json.audioStreams || [])
+          .filter((s) => {
+            if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
+            const mime = (s.mimeType || '').toLowerCase();
+            return (
+              (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
+              isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
+            );
+          })
+          .sort((a, b) => {
+            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+          });
+        for (const cand of streams.slice(0, 2)) {
+          if (cand.url && (await probeUpstreamAudioCandidate(cand.url))) {
+            const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
+            return {
+              videoId,
+              title: json.title || 'Unknown Track',
+              uploader: json.uploader || 'Unknown Artist',
+              durationSeconds: json.duration || 0,
+              thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              audioUrl: cand.url,
+              mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+              bitrate: cand.bitrate || 128000,
+              playbackMode: 'direct' as const,
+              provider: nodeUrl,
+              candidates: streams.slice(0, 4).map((s) => ({
+                url: s.url!,
+                mimeType: (s.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+                bitrate: s.bitrate || 128000,
+              })),
+            };
+          }
+        }
+        throw new Error('Piped streams unusable');
+      }),
+      ...publicInvidiousNodes.map(async (nodeUrl) => {
+        const resp = await fetch(`${nodeUrl}/api/v1/videos/${videoId}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!resp.ok) throw new Error('Invidious HTTP error');
+        const json = (await resp.json()) as {
+          title?: string;
+          author?: string;
+          lengthSeconds?: number;
+          adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string | number }>;
+        };
+        const streams = (json.adaptiveFormats || [])
+          .filter((f) => {
+            if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
+            const mime = (f.type || '').toLowerCase();
+            return (
+              (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
+              isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
+            );
+          })
+          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+        for (const cand of streams.slice(0, 2)) {
+          if (cand.url && (await probeUpstreamAudioCandidate(cand.url))) {
+            const isWebm = (cand.type || '').includes('webm') || (cand.type || '').includes('opus');
+            return {
+              videoId,
+              title: json.title || 'Unknown Track',
+              uploader: json.author || 'Unknown Artist',
+              durationSeconds: Number(json.lengthSeconds || 0),
+              thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              audioUrl: cand.url,
+              mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+              bitrate: Number(cand.bitrate || 128000),
+              playbackMode: 'direct' as const,
+              provider: nodeUrl,
+              candidates: streams.slice(0, 4).map((s) => ({
+                url: s.url!,
+                mimeType: (s.type || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+                bitrate: Number(s.bitrate || 128000),
+              })),
+            };
+          }
+        }
+        throw new Error('Invidious streams unusable');
+      }),
+    ]);
   } catch {
     // fallback to embed
   }
