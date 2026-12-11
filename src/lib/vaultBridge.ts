@@ -1744,46 +1744,7 @@ export async function getCachedAssetsForTracks(
   return result;
 }
 
-export async function resolveNativeStreamInfo(
-  trackId: string,
-  preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
-  customProxyUrl?: string,
-  forceFallback = false
-): Promise<{
-  playbackMode: 'direct' | 'embed';
-  streamProxyUrl: string | null;
-  mimeType: string;
-  durationSeconds: number;
-  provider: string;
-} | null> {
-  if (!isTauriRuntime()) return null;
-  const cleanId = assertValidId(trackId);
-  try {
-    const res = await invoke<{
-      playback_mode: string;
-      stream_url: string | null;
-      mime_type: string;
-      duration_seconds: number;
-      provider: string;
-    }>('vault_resolve_stream_info', {
-      trackId: cleanId,
-      preset,
-      audioQuality,
-      customProxyUrl: customProxyUrl || null,
-      forceFallback,
-    });
-    if (res?.playback_mode === 'direct' && res.stream_url) {
-      return {
-        playbackMode: 'direct',
-        streamProxyUrl: res.stream_url,
-        mimeType: res.mime_type || 'audio/mp4',
-        durationSeconds: Number(res.duration_seconds || 0),
-        provider: res.provider || 'native_stream',
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
+
+
+
+
