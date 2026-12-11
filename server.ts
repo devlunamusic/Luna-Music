@@ -1178,6 +1178,19 @@ async function resolveNewpipeStreamUncached(
       .filter((s) => {
         if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
         const mime = (s.mimeType || '').toLowerCase();
+        if (
+          mime.includes('ec-3') ||
+          mime.includes('eac3') ||
+          mime.includes('ac-3') ||
+          mime.includes('ac3') ||
+          mime.includes('dtse') ||
+          mime.includes('dts') ||
+          mime.includes('mlpa') ||
+          mime.includes('ac-4') ||
+          mime.includes('iamf')
+        ) {
+          return false;
+        }
         return (
           (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
@@ -1349,6 +1362,19 @@ async function resolveNewpipeStreamUncached(
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
             const mime = (f.mimeType || '').toLowerCase();
+            if (
+              mime.includes('ec-3') ||
+              mime.includes('eac3') ||
+              mime.includes('ac-3') ||
+              mime.includes('ac3') ||
+              mime.includes('dtse') ||
+              mime.includes('dts') ||
+              mime.includes('mlpa') ||
+              mime.includes('ac-4') ||
+              mime.includes('iamf')
+            ) {
+              return false;
+            }
             return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
           })
           .sort((a, b) => {
@@ -1402,6 +1428,19 @@ async function resolveNewpipeStreamUncached(
       .filter((s) => {
         if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
         const mime = (s.mimeType || '').toLowerCase();
+        if (
+          mime.includes('ec-3') ||
+          mime.includes('eac3') ||
+          mime.includes('ac-3') ||
+          mime.includes('ac3') ||
+          mime.includes('dtse') ||
+          mime.includes('dts') ||
+          mime.includes('mlpa') ||
+          mime.includes('ac-4') ||
+          mime.includes('iamf')
+        ) {
+          return false;
+        }
         return (
           (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
@@ -1462,6 +1501,19 @@ async function resolveNewpipeStreamUncached(
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
             const mime = (f.type || '').toLowerCase();
+            if (
+              mime.includes('ec-3') ||
+              mime.includes('eac3') ||
+              mime.includes('ac-3') ||
+              mime.includes('ac3') ||
+              mime.includes('dtse') ||
+              mime.includes('dts') ||
+              mime.includes('mlpa') ||
+              mime.includes('ac-4') ||
+              mime.includes('iamf')
+            ) {
+              return false;
+            }
             return (
               (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
               isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)

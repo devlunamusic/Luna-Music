@@ -1744,6 +1744,12 @@ export async function getCachedAssetsForTracks(
   return result;
 }
 
+let lastNativeStreamError: string | null = null;
+
+export function getLastNativeStreamError(): string | null {
+  return lastNativeStreamError;
+}
+
 export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
@@ -1774,6 +1780,7 @@ export async function resolveNativeStreamInfo(
       forceFallback,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
+      lastNativeStreamError = null;
       return {
         playbackMode: 'direct',
         streamProxyUrl: res.stream_url,
@@ -1782,8 +1789,40 @@ export async function resolveNativeStreamInfo(
         provider: res.provider || 'native_stream',
       };
     }
+    lastNativeStreamError = 'Native stream resolver returned no direct URL';
     return null;
-  } catch {
+  } catch (err) {
+    lastNativeStreamError = err instanceof Error ? err.message : String(err);
     return null;
+  }
+}
+
+export async function fetchNativeStreamBlob(
+  trackId: string,
+  preset: AppSettings['instancePreset'] = 'auto',
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  customProxyUrl?: string,
+  forceFallback = true
+): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Native stream blob requires desktop runtime' };
+  }
+  const cleanId = assertValidId(trackId);
+  try {
+    const res = await invoke<{ base64: string; mime_type: string }>('vault_fetch_stream_blob', {
+      trackId: cleanId,
+      preset,
+      audioQuality,
+      customProxyUrl: customProxyUrl || null,
+      forceFallback,
+    });
+    const bytes = base64ToBytes(res.base64);
+    if (!isValidAudioPayload(bytes)) {
+      return { ok: false, error: 'Native stream download returned invalid audio bytes' };
+    }
+    const mimeType = sniffAudioMime(bytes, res.mime_type || 'audio/mp4');
+    return { ok: true, bytes, mimeType };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }

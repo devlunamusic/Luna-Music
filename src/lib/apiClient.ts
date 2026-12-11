@@ -1217,6 +1217,19 @@ export async function getStreamInfo(
           .filter((s) => {
             if (!s.url || s.url.includes('sabr=1')) return false;
             const m = (s.mimeType || '').toLowerCase();
+            if (
+              m.includes('ec-3') ||
+              m.includes('eac3') ||
+              m.includes('ac-3') ||
+              m.includes('ac3') ||
+              m.includes('dtse') ||
+              m.includes('dts') ||
+              m.includes('mlpa') ||
+              m.includes('ac-4') ||
+              m.includes('iamf')
+            ) {
+              return false;
+            }
             return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
           })
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
