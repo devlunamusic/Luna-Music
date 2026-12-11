@@ -15,7 +15,7 @@ import { LibraryPage } from './components/pages/LibraryPage';
 import { LikedPage } from './components/pages/LikedPage';
 import { PlaylistsPage } from './components/pages/PlaylistsPage';
 import { ProfileModal } from './components/ProfileModal';
-import { SettingsPage } from './components/pages/SettingsPage';
+import { SettingsPage, type SettingsSectionId } from './components/pages/SettingsPage';
 import { UpdateBanner } from './components/UpdateBanner';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import {
@@ -713,6 +713,10 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [ytSigninPending, setYtSigninPending] = useState(false);
   const [ytSigninBusy, setYtSigninBusy] = useState(false);
+  const [requestedSettingsSection, setRequestedSettingsSection] = useState<{
+    id: SettingsSectionId;
+    seq: number;
+  } | null>(null);
   const ytSigninPendingRef = useRef(false);
   ytSigninPendingRef.current = ytSigninPending;
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
@@ -2886,15 +2890,15 @@ export default function App() {
     if (!isTauriRuntime() || ytSigninBusy) return;
     setYtSigninBusy(true);
     try {
-      const opened = await openYoutubeSigninNative();
-      if (opened) {
+      const res = await openYoutubeSigninNative();
+      if (res.ok) {
         setYtSigninPending(true);
         player.clearError();
         setNotice(
           'Finish signing in to YouTube in the popup window, then click Save Session or close the popup.'
         );
       } else {
-        setNotice('Could not open the YouTube sign-in window.');
+        setNotice(res.error || 'Could not open the YouTube sign-in window.');
       }
     } finally {
       setYtSigninBusy(false);
@@ -2928,6 +2932,14 @@ export default function App() {
     }
   }, [handlePlayTrack, player, settings.youtubeCookieSource, ytSigninBusy]);
 
+  const handleOpenNetworkSettings = useCallback(() => {
+    setRequestedSettingsSection((prev) => ({
+      id: 'network',
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+    navigateToPage('settings');
+  }, [navigateToPage]);
+
   useEffect(() => {
     if (settings.fullplayer === false && nowPlayingOpen) {
       setNowPlayingOpen(false);
@@ -2937,7 +2949,6 @@ export default function App() {
   const desktopRuntime = isTauriRuntime();
   const activeAlert = player.playbackError || notice;
   const showYoutubeSigninAction =
-    desktopRuntime &&
     Boolean(activeAlert) &&
     (ytSigninPending ||
       /bot|sign in to confirm|confirm you.?re not a bot|embed|restricted|403|unable to stream|stream track|age[- ]?restricted|login required/i.test(
@@ -3108,36 +3119,77 @@ export default function App() {
                   <AlertCircle className="w-4 h-4 text-white shrink-0" />
                   <span className="min-w-0">{activeAlert}</span>
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
                   {showYoutubeSigninAction && (
                     <>
-                      {ytSigninPending ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={ytSigninBusy}
-                            onClick={() => void handleSaveYoutubeSessionBanner()}
-                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
-                          >
-                            {ytSigninBusy ? 'Saving...' : 'Save Session'}
-                          </button>
+                      {desktopRuntime ? (
+                        ytSigninPending ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={ytSigninBusy}
+                              onClick={() => void handleSaveYoutubeSessionBanner()}
+                              className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
+                            >
+                              {ytSigninBusy ? 'Saving...' : 'Save Session'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={ytSigninBusy}
+                              onClick={() => void handleOpenYoutubeSigninBanner()}
+                              className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 disabled:opacity-50 transition-colors cursor-pointer"
+                            >
+                              Reopen Sign-In
+                            </button>
+                          </>
+                        ) : (
                           <button
                             type="button"
                             disabled={ytSigninBusy}
                             onClick={() => void handleOpenYoutubeSigninBanner()}
-                            className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 disabled:opacity-50 transition-colors cursor-pointer"
+                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
                           >
-                            Reopen Sign-In
+                            {ytSigninBusy ? 'Opening...' : 'Sign in to YouTube'}
+                          </button>
+                        )
+                      ) : (
+                        <>
+                          <a
+                            href="https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={() => {
+                              player.clearError();
+                              setNotice(
+                                'Sign in to YouTube in the opened tab, then click Retry. For full VPN bot-check bypass with encrypted local cookies, use the Luna Music desktop app or set a Custom Proxy URL in Network Settings.'
+                              );
+                            }}
+                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 transition-colors cursor-pointer inline-flex items-center"
+                          >
+                            Sign in to YouTube
+                          </a>
+                          <button
+                            type="button"
+                            onClick={handleOpenNetworkSettings}
+                            className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 transition-colors cursor-pointer"
+                          >
+                            Network Settings
                           </button>
                         </>
-                      ) : (
+                      )}
+                      {player.currentTrack && !player.isPlaying && !ytSigninPending && (
                         <button
                           type="button"
-                          disabled={ytSigninBusy}
-                          onClick={() => void handleOpenYoutubeSigninBanner()}
-                          className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
+                          onClick={() => {
+                            const current = player.currentTrack;
+                            if (!current) return;
+                            player.clearError();
+                            setNotice(null);
+                            handlePlayTrack(current, player.queue);
+                          }}
+                          className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 transition-colors cursor-pointer"
                         >
-                          {ytSigninBusy ? 'Opening...' : 'Sign in to YouTube'}
+                          Retry
                         </button>
                       )}
                     </>
@@ -3447,6 +3499,7 @@ export default function App() {
                     updateStatusText={updateStatusText}
                     onCheckForUpdates={() => void handleCheckForUpdates(false)}
                     onInstallUpdate={() => void handleInstallUpdate()}
+                    requestedSection={requestedSettingsSection}
                   />
                 )}
             </main>

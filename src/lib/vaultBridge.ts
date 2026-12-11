@@ -1839,13 +1839,18 @@ export async function setYoutubeCookieSourceNative(
   }
 }
 
-export async function openYoutubeSigninNative(): Promise<boolean> {
-  if (!isTauriRuntime()) return false;
+export async function openYoutubeSigninNative(): Promise<{ ok: boolean; error?: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: 'Desktop runtime is required for in-app YouTube sign-in.' };
+  }
   try {
     await invoke('vault_open_youtube_signin');
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err || 'Failed opening sign-in window.'),
+    };
   }
 }
 

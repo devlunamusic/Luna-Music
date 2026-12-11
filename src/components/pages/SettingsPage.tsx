@@ -41,7 +41,7 @@ import type {
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
 
-type SettingsSectionId =
+export type SettingsSectionId =
   | 'account'
   | 'playback'
   | 'appearance'
@@ -78,6 +78,7 @@ interface SettingsPageProps {
   updateStatusText?: string | null;
   onCheckForUpdates?: () => void;
   onInstallUpdate?: () => void;
+  requestedSection?: { id: SettingsSectionId; seq: number } | null;
 }
 
 interface NavGroup {
@@ -247,8 +248,11 @@ export function SettingsPage({
   updateStatusText = null,
   onCheckForUpdates,
   onInstallUpdate,
+  requestedSection,
 }: SettingsPageProps) {
-  const [activeSection, setActiveSection] = useState<SettingsSectionId>('account');
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>(
+    requestedSection?.id || 'account'
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [verifyResult, setVerifyResult] = useState<string | null>(null);
   const [confirmPurge, setConfirmPurge] = useState(false);
@@ -272,6 +276,12 @@ export function SettingsPage({
   useEffect(() => {
     setProxyDraft(settings.proxyServerUrl || '');
   }, [settings.proxyServerUrl]);
+
+  useEffect(() => {
+    if (!requestedSection) return;
+    setSearchQuery('');
+    setActiveSection(requestedSection.id);
+  }, [requestedSection]);
 
   useEffect(() => {
     if (!desktopRuntime) return;
@@ -465,13 +475,13 @@ export function SettingsPage({
     setYtAuthBusy(true);
     setYtAuthNotice(null);
     try {
-      const opened = await openYoutubeSigninNative();
-      if (opened) {
+      const res = await openYoutubeSigninNative();
+      if (res.ok) {
         setYtAuthNotice(
           'Finish signing in to YouTube in the popup window, then close it or click Save Session.'
         );
       } else {
-        setYtAuthNotice('Unable to open the YouTube sign-in window.');
+        setYtAuthNotice(res.error || 'Unable to open the YouTube sign-in window.');
       }
     } finally {
       setYtAuthBusy(false);

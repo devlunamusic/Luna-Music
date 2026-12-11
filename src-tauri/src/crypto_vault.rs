@@ -8634,28 +8634,66 @@ pub fn vault_set_youtube_cookie_source(source: String) -> Result<String, String>
 }
 
 #[tauri::command]
-pub fn vault_open_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn vault_open_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window("youtube-signin") {
+        let _ = existing.unminimize();
+        let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
 
-    let url = tauri::Url::parse(
-        "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com",
-    )
-    .map_err(|e| format!("Invalid sign-in URL: {e}"))?;
+    let was_connected = build_yt_auth_status().connected;
+    let target_url = if was_connected {
+        "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
+    } else {
+        "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
+    };
+    let url = tauri::Url::parse(target_url)
+        .map_err(|e| format!("Invalid sign-in URL: {e}"))?;
 
+    // Isolate WebView2 User Data Directory from "main" (which configures additionalBrowserArgs
+    // in tauri.conf.json). Sharing a data directory across mismatched args causes blank/failed
+    // WebView2 initialization on Windows.
+    let webview_data_dir = cache_sub_dir("yt-webview")?;
+
+    let app_for_load = app.clone();
     let win = tauri::WebviewWindowBuilder::new(
         &app,
         "youtube-signin",
         tauri::WebviewUrl::External(url),
     )
     .title("Sign in to YouTube — Luna Music")
-    .inner_size(520.0, 700.0)
+    .inner_size(520.0, 720.0)
     .center()
     .resizable(true)
+    .visible(true)
+    .focused(true)
+    .data_directory(webview_data_dir)
+    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    .on_page_load(move |window, payload| {
+        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
+            let host = payload.url().host_str().unwrap_or("");
+            if host == "www.youtube.com" || host == "music.youtube.com" || host == "m.youtube.com" {
+                if let Ok(status) = sync_youtube_cookies_from_app(&app_for_load) {
+                    if status.connected {
+                        let _ = app_for_load.emit("youtube-auth-updated", status);
+                        if !was_connected {
+                            let win_close = window.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(450)).await;
+                                let _ = win_close.close();
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    })
     .build()
     .map_err(|e| format!("Failed opening YouTube sign-in window: {e}"))?;
+
+    let _ = win.show();
+    let _ = win.set_focus();
 
     let app_clone = app.clone();
     win.on_window_event(move |ev| {
@@ -8689,7 +8727,10 @@ pub fn vault_clear_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
         }
     }
     if let Some(win) = app.get_webview_window("youtube-signin") {
+        let _ = win.clear_all_browsing_data();
         let _ = win.close();
+    } else if let Ok(webview_dir) = cache_sub_dir("yt-webview") {
+        let _ = fs::remove_dir_all(webview_dir);
     }
     let status = build_yt_auth_status();
     let _ = app.emit("youtube-auth-updated", status);
