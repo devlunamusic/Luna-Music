@@ -316,9 +316,19 @@ export function SettingsPage({
     }
   };
 
+  const providerData = auth.currentUser?.providerData || user?.providerData || [];
   const isGoogleUser = Boolean(
-    user?.providerData?.some((p: any) => p.providerId === 'google.com')
+    providerData.some((p: { providerId?: string | null }) => p.providerId === 'google.com')
   );
+  const hasPasswordProvider = Boolean(
+    providerData.some((p: { providerId?: string | null }) => p.providerId === 'password')
+  );
+  const accountProviderLabel =
+    isGoogleUser && hasPasswordProvider
+      ? 'Google & Email linked'
+      : isGoogleUser
+        ? 'Google account'
+        : 'Email account';
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
   const avatarInitial = displayName.charAt(0).toUpperCase();
 
@@ -508,7 +518,7 @@ export function SettingsPage({
                       <p className="text-xs text-zinc-400 mt-0.5 truncate">
                         {user.email}
                         {' · '}
-                        {isGoogleUser ? 'Google account' : 'Email account'}
+                        {accountProviderLabel}
                         {' · '}
                         {isCloudSynced ? 'Cloud sync active' : 'Offline — sync paused'}
                       </p>
@@ -555,13 +565,13 @@ export function SettingsPage({
                           <div className="min-w-0">
                             <p className="text-sm font-medium text-white">Password</p>
                             <p className="text-xs text-zinc-400 mt-0.5">
-                              {isGoogleUser
-                                ? 'Managed through your Google account'
-                                : 'Send a password reset link to your email'}
+                              {hasPasswordProvider
+                                ? 'Send a password reset link to your email'
+                                : 'No password set — add one to sign in with email too'}
                             </p>
                           </div>
                         </div>
-                        {!isGoogleUser && (
+                        {hasPasswordProvider ? (
                           <button
                             type="button"
                             disabled={accountBusy}
@@ -569,6 +579,15 @@ export function SettingsPage({
                             className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
                           >
                             Reset
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={accountBusy}
+                            onClick={onOpenAuth}
+                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                          >
+                            Add password
                           </button>
                         )}
                       </div>

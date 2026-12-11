@@ -1518,7 +1518,7 @@ async fn download_audio_googlevideo_chunked(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let first_resp = tokio::time::timeout(Duration::from_secs(14), first_req.send())
+    let first_resp = tokio::time::timeout(Duration::from_secs(10), first_req.send())
         .await
         .map_err(|_| "Audio chunk timed out".to_string())?
         .map_err(|e| format!("Audio chunk request failed: {}", format_reqwest_error(&e)))?;
@@ -1539,7 +1539,7 @@ async fn download_audio_googlevideo_chunked(
         }
     }
 
-    let first_bytes = tokio::time::timeout(Duration::from_secs(20), first_resp.bytes())
+    let first_bytes = tokio::time::timeout(Duration::from_secs(15), first_resp.bytes())
         .await
         .map_err(|_| "Audio chunk timed out".to_string())?
         .map_err(|e| format!("Audio chunk read failed: {}", format_reqwest_error(&e)))?;
@@ -1617,7 +1617,7 @@ async fn download_audio_googlevideo_chunked(
                             .header("Referer", "https://www.youtube.com/");
                     }
 
-                    let res = tokio::time::timeout(Duration::from_secs(24), async {
+                    let res = tokio::time::timeout(Duration::from_secs(18), async {
                         let r = req
                             .send()
                             .await
@@ -1758,7 +1758,7 @@ async fn download_audio_url_full(
     // Pin *.googlevideo.com CDN downloads to HTTP/1.1 + IPv4 when available to prevent HTTP/2 & IPv6 stalls
     let scoped_client = if is_googlevideo_url(&parsed) {
         if let Some(host) = parsed.host_str() {
-            build_http1_ipv4_client(65, &[host]).await.ok()
+            get_cached_http1_ipv4_client(65, &[host]).await.ok()
         } else {
             None
         }
@@ -2348,14 +2348,14 @@ async fn fetch_youtube_visitor_data_for_profile(
         req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
     }
 
-    let resp = tokio::time::timeout(Duration::from_millis(1800), req.json(&body).send())
+    let resp = tokio::time::timeout(Duration::from_millis(1000), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = tokio::time::timeout(Duration::from_millis(1800), resp.text())
+    let text = tokio::time::timeout(Duration::from_millis(1000), resp.text())
         .await
         .ok()?
         .ok()?;
@@ -2418,12 +2418,12 @@ async fn fetch_innertube_player_candidates(
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_secs(5), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_millis(3500), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 last_transport_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     continue;
                 }
                 return Err(last_transport_err);
@@ -2431,7 +2431,7 @@ async fn fetch_innertube_player_candidates(
             Err(_) => {
                 last_transport_err = format!("{}: player request timed out", profile.id);
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
                     continue;
                 }
                 return Err(last_transport_err);
@@ -2442,7 +2442,7 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        match tokio::time::timeout(Duration::from_secs(5), resp.text()).await {
+        match tokio::time::timeout(Duration::from_millis(3500), resp.text()).await {
             Ok(Ok(txt)) => {
                 body_text_opt = Some(txt);
                 break;
@@ -3040,13 +3040,13 @@ async fn try_ytdlp_download(
             "--no-part".into(),
             "-4".into(),
             "--socket-timeout".into(),
-            "15".into(),
+            "8".into(),
             "--retries".into(),
-            "2".into(),
+            "1".into(),
             "--fragment-retries".into(),
-            "2".into(),
+            "1".into(),
             "-N".into(),
-            "4".into(),
+            "6".into(),
             "--max-filesize".into(),
             "80M".into(),
         ];
@@ -3071,9 +3071,9 @@ async fn try_ytdlp_download(
 
     let mut attempt_errors: Vec<String> = Vec::new();
 
-    // Attempt 1: Fast zero-JS android_vr client over IPv4
+    // Attempt 1: Fast zero-JS android_vr client over IPv4 (--socket-timeout 8 aborts hung sockets fast)
     let args1 = build_args(&["--extractor-args", "youtube:player_client=android_vr"], false);
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 35).await?;
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 28).await?;
     if att1.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3096,7 +3096,7 @@ async fn try_ytdlp_download(
         ],
         true,
     );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 80).await?;
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 65).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3418,10 +3418,65 @@ pub async fn vault_download_liked_audio(
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let skip_mirrors_flag = skip_mirrors.unwrap_or(false);
-    let dl_client = build_http1_ipv4_client(65, &[]).await?;
-
-    // 1. User-configured custom proxy server (same server as homepage when configured)
+    let dl_client = get_cached_http1_ipv4_client(65, &[]).await?;
     let mut failures: Vec<String> = Vec::new();
+
+    // 1. Instant RAM reuse when active stream bytes or fresh resolved URLs are already in LOCAL_STREAM_REGISTRY
+    let reg_entry = {
+        let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+        let guard = reg.read().await;
+        guard.get(id).cloned()
+    };
+    if let Some(entry) = reg_entry {
+        let now = now_millis();
+        match entry {
+            CachedStreamEntry::Bytes { data, mime_type, provider, created_ms }
+                if now.saturating_sub(created_ms) < 60 * 60 * 1000
+                    && is_valid_audio_payload(&data) =>
+            {
+                let encrypted_bytes = save_encrypted_audio_files(id, &data, &mime_type)?;
+                return Ok(DownloadAudioResult {
+                    encrypted_bytes,
+                    mime_type,
+                    provider,
+                });
+            }
+            CachedStreamEntry::Remote { sources, provider, created_ms, .. }
+                if !sources.is_empty() && now.saturating_sub(created_ms) < 5 * 60 * 1000 =>
+            {
+                let ua_override = sources[0].user_agent.clone();
+                let urls: Vec<(String, String, Option<u64>)> = sources
+                    .into_iter()
+                    .take(2)
+                    .map(|s| (s.url, s.mime_type, s.content_length))
+                    .collect();
+                if !urls.is_empty() {
+                    if let Ok((bytes, won_provider)) = race_download_candidates(
+                        &dl_client,
+                        vec![RaceCandidate {
+                            provider,
+                            ua_override,
+                            urls,
+                        }],
+                        20,
+                    )
+                    .await
+                    {
+                        let detected_mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                        let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &detected_mime)?;
+                        return Ok(DownloadAudioResult {
+                            encrypted_bytes,
+                            mime_type: detected_mime,
+                            provider: won_provider,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Optional user-configured custom proxy server
     if let Some(proxy_raw) = custom_proxy_url {
         let trimmed = proxy_raw.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
@@ -3453,52 +3508,95 @@ pub async fn vault_download_liked_audio(
         }
     }
 
-    // 2. Fast NewPipe Innertube direct Wave 1 (HTTP/1.1 + IPv4 pinned so mobile endpoints never hit h2/IPv6 stalls)
-    let api_client = build_http1_ipv4_client(
-        22,
+    // 3. Wave 1 parallel race: top 5 Innertube profiles + Piped mirrors (matching working playback resolver)
+    let api_client = get_cached_http1_ipv4_client(
+        14,
         &["youtubei.googleapis.com", "music.youtube.com", "www.youtube.com"],
     )
     .await?;
     let api_key = fetch_innertube_api_key(&api_client, id).await;
     let profiles = ordered_innertube_profiles().await;
-    let wave1_len = profiles.len().min(3);
+    let wave1_len = profiles.len().min(5);
     let (wave1, rest_profiles) = profiles.split_at(wave1_len);
 
-    let (wave1_winners, wave1_errors) =
-        resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val).await;
+    let (wave1_winners, wave1_errors, piped_results) = if !skip_mirrors_flag {
+        if let Ok(mirror_client) = get_cached_http1_ipv4_client(4, &[]).await {
+            let ((it_w, it_e), piped_opt) = tokio::join!(
+                resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val),
+                tokio::time::timeout(
+                    Duration::from_millis(2400),
+                    probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val),
+                ),
+            );
+            (it_w, it_e, piped_opt.unwrap_or_default())
+        } else {
+            let (it_w, it_e) =
+                resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val).await;
+            (it_w, it_e, Vec::new())
+        }
+    } else {
+        let (it_w, it_e) =
+            resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val).await;
+        (it_w, it_e, Vec::new())
+    };
     failures.extend(wave1_errors);
 
-    for (profile, candidates) in wave1_winners {
-        for cand in candidates.into_iter().take(2) {
-            match download_audio_url_full(
-                &dl_client,
-                &cand.url,
-                false,
-                Some(&cand.mime_type),
-                Some(profile.user_agent),
-                cand.content_length,
-                None,
-                true,
-            )
-            .await
-            {
-                Ok((bytes, mime)) => {
-                    set_last_working_innertube(profile.id).await;
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-                    return Ok(DownloadAudioResult {
-                        encrypted_bytes,
-                        mime_type: mime,
-                        provider: format!("innertube_{}", profile.id),
-                    });
-                }
-                Err(err) => {
-                    failures.push(format!("{}: {err}", profile.id));
-                }
+    let mut wave1_racers: Vec<RaceCandidate> = wave1_winners
+        .into_iter()
+        .filter_map(|(profile, candidates)| {
+            let urls: Vec<(String, String, Option<u64>)> = candidates
+                .into_iter()
+                .take(2)
+                .map(|c| (c.url, c.mime_type, c.content_length))
+                .collect();
+            if urls.is_empty() {
+                None
+            } else {
+                Some(RaceCandidate {
+                    provider: format!("innertube_{}", profile.id),
+                    ua_override: Some(profile.user_agent.to_string()),
+                    urls,
+                })
             }
+        })
+        .collect();
+
+    for (node, candidates) in piped_results {
+        let urls: Vec<(String, String, Option<u64>)> = candidates
+            .into_iter()
+            .take(2)
+            .map(|(u, m)| (u, m, None))
+            .collect();
+        if !urls.is_empty() {
+            wave1_racers.push(RaceCandidate {
+                provider: node.to_string(),
+                ua_override: None,
+                urls,
+            });
         }
     }
 
-    // 3. Combined parallel race: remaining NewPipe Innertube profiles + yt-dlp (M4A/Deno) + Piped mirrors
+    if !wave1_racers.is_empty() {
+        match race_download_candidates(&dl_client, wave1_racers, 26).await {
+            Ok((bytes, provider)) => {
+                if let Some(pid) = provider.strip_prefix("innertube_") {
+                    if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
+                        set_last_working_innertube(found.id).await;
+                    }
+                }
+                let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
+                return Ok(DownloadAudioResult {
+                    encrypted_bytes,
+                    mime_type: mime,
+                    provider,
+                });
+            }
+            Err(race_errs) => failures.extend(race_errs),
+        }
+    }
+
+    // 4. Combined parallel race: yt-dlp (Deno/EJS) + remaining Innertube profiles + Invidious mirrors
     let (race_tx, mut race_rx) =
         tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, String), Vec<String>>>(3);
 
@@ -3522,10 +3620,10 @@ pub async fn vault_download_liked_audio(
     let tx_it = race_tx.clone();
     let h_it = tokio::spawn(async move {
         let mut errs: Vec<String> = Vec::new();
-        for wave in rest_owned.chunks(3) {
+        if !rest_owned.is_empty() {
             let (winners, wave_errs) = resolve_innertube_wave(
                 &api_client_it,
-                wave,
+                &rest_owned,
                 &api_key_for_it,
                 &id_for_it,
                 &quality_for_it,
@@ -3534,18 +3632,25 @@ pub async fn vault_download_liked_audio(
             errs.extend(wave_errs);
             let racers: Vec<RaceCandidate> = winners
                 .into_iter()
-                .map(|(profile, candidates)| RaceCandidate {
-                    provider: format!("innertube_{}", profile.id),
-                    ua_override: Some(profile.user_agent.to_string()),
-                    urls: candidates
+                .filter_map(|(profile, candidates)| {
+                    let urls: Vec<(String, String, Option<u64>)> = candidates
                         .into_iter()
                         .take(2)
                         .map(|c| (c.url, c.mime_type, c.content_length))
-                        .collect(),
+                        .collect();
+                    if urls.is_empty() {
+                        None
+                    } else {
+                        Some(RaceCandidate {
+                            provider: format!("innertube_{}", profile.id),
+                            ua_override: Some(profile.user_agent.to_string()),
+                            urls,
+                        })
+                    }
                 })
                 .collect();
             if !racers.is_empty() {
-                match race_download_candidates(&dl_client_it, racers, 36).await {
+                match race_download_candidates(&dl_client_it, racers, 28).await {
                     Ok((bytes, provider)) => {
                         if let Some(pid) = provider.strip_prefix("innertube_") {
                             if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
@@ -3556,58 +3661,38 @@ pub async fn vault_download_liked_audio(
                         let _ = tx_it.send(Ok((bytes, detected_mime, provider))).await;
                         return;
                     }
-                    Err(race_errs) => {
-                        errs.extend(race_errs);
-                    }
+                    Err(race_errs) => errs.extend(race_errs),
                 }
             }
         }
         let _ = tx_it.send(Err(errs)).await;
     });
 
-    let h_piped = if !skip_mirrors_flag {
-        let id_for_piped = id.to_string();
-        let preset_for_piped = preset_val.clone();
-        let quality_for_piped = quality_val.clone();
-        let dl_client_piped = dl_client.clone();
-        let tx_piped = race_tx.clone();
+    let h_inv = if !skip_mirrors_flag {
+        let id_for_inv = id.to_string();
+        let quality_for_inv = quality_val.clone();
+        let dl_client_inv = dl_client.clone();
+        let tx_inv = race_tx.clone();
         Some(tokio::spawn(async move {
-            let Ok(mirror_client) = build_http_client(8) else {
-                let _ = tx_piped.send(Err(Vec::new())).await;
+            let Ok(mirror_client) = get_cached_http1_ipv4_client(6, &[]).await else {
+                let _ = tx_inv.send(Err(Vec::new())).await;
                 return;
             };
-            let piped_results = probe_all_piped_nodes(
+            match try_invidious_fallback_download(
                 &mirror_client,
-                &id_for_piped,
-                &preset_for_piped,
-                &quality_for_piped,
+                &dl_client_inv,
+                &id_for_inv,
+                &quality_for_inv,
             )
-            .await;
-            let piped_racers: Vec<RaceCandidate> = piped_results
-                .into_iter()
-                .map(|(node, candidates)| RaceCandidate {
-                    provider: node.to_string(),
-                    ua_override: None,
-                    urls: candidates
-                        .into_iter()
-                        .take(2)
-                        .map(|(u, m)| (u, m, None))
-                        .collect(),
-                })
-                .collect();
-            if piped_racers.is_empty() {
-                let _ = tx_piped.send(Err(Vec::new())).await;
-                return;
-            }
-            match race_download_candidates(&dl_client_piped, piped_racers, 22).await {
-                Ok((bytes, provider)) => {
-                    let detected_mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    let _ = tx_piped
-                        .send(Ok((bytes, detected_mime, provider)))
-                        .await;
+            .await
+            {
+                Some((bytes, mime, provider)) => {
+                    let _ = tx_inv.send(Ok((bytes, mime, provider))).await;
                 }
-                Err(errs) => {
-                    let _ = tx_piped.send(Err(errs)).await;
+                None => {
+                    let _ = tx_inv
+                        .send(Err(vec!["Invidious download unavailable".to_string()]))
+                        .await;
                 }
             }
         }))
@@ -3622,8 +3707,8 @@ pub async fn vault_download_liked_audio(
             Ok((bytes, mime, provider)) => {
                 h_yt.abort();
                 h_it.abort();
-                if let Some(hp) = h_piped {
-                    hp.abort();
+                if let Some(hi) = h_inv {
+                    hi.abort();
                 }
                 let _ = h_yt.await;
                 let cleanup_id = id.to_string();
@@ -3639,21 +3724,6 @@ pub async fn vault_download_liked_audio(
                 });
             }
             Err(errs) => failures.extend(errs),
-        }
-    }
-
-    // 4. Final Invidious mirror fallback
-    if !skip_mirrors_flag {
-        let mirror_client = build_http_client(8)?;
-        if let Some((bytes, mime, provider)) =
-            try_invidious_fallback_download(&mirror_client, &dl_client, id, &quality_val).await
-        {
-            let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-            return Ok(DownloadAudioResult {
-                encrypted_bytes,
-                mime_type: mime,
-                provider,
-            });
         }
     }
 
@@ -3762,7 +3832,7 @@ async fn probe_stream_source(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(6), req.send())
+    let resp = tokio::time::timeout(Duration::from_secs(4), req.send())
         .await
         .ok()?
         .ok()?;
@@ -3795,7 +3865,7 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    let chunk = tokio::time::timeout(Duration::from_secs(6), resp.bytes())
+    let chunk = tokio::time::timeout(Duration::from_secs(4), resp.bytes())
         .await
         .ok()?
         .ok()?;
@@ -4509,16 +4579,16 @@ pub async fn vault_resolve_stream_info(
     .await?;
     let api_key = fetch_innertube_api_key(&api_client, id).await;
     let profiles = ordered_innertube_profiles().await;
-    let wave1_len = profiles.len().min(3);
+    let wave1_len = profiles.len().min(5);
     let (wave1, rest_profiles) = profiles.split_at(wave1_len);
 
     // 4. Wave 1: Fast concurrent Innertube + bounded Piped probe (when not forcing fallback)
     if !force_fb {
-        let mirror_client = build_http1_ipv4_client(4, &[]).await?;
+        let mirror_client = build_http1_ipv4_client(3, &[]).await?;
         let ((wave1_winners, _), piped_opt) = tokio::join!(
             resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val),
             tokio::time::timeout(
-                Duration::from_millis(3200),
+                Duration::from_millis(2400),
                 probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val),
             ),
         );
@@ -4655,53 +4725,76 @@ pub async fn vault_resolve_stream_info(
         let probe_client_it = probe_client.clone();
         let tx_it = race_tx.clone();
         tokio::spawn(async move {
-            for wave in it_profiles.chunks(3) {
+            if !it_profiles.is_empty() {
                 let (winners, _) = resolve_innertube_wave(
                     &api_client_it,
-                    wave,
+                    &it_profiles,
                     &api_key_for_it,
                     &id_for_it,
                     &quality_for_it,
                 )
                 .await;
-                for (profile, cands) in winners {
-                    let group: Vec<LocalStreamSource> = cands
-                        .into_iter()
-                        .take(2)
-                        .map(|c| {
-                            let attach = validate_external_url(&c.url, false)
-                                .map(|u| should_attach_web_origin(&u, None))
-                                .unwrap_or(false);
-                            LocalStreamSource {
-                                url: c.url,
-                                mime_type: c.mime_type,
-                                user_agent: Some(profile.user_agent.to_string()),
-                                attach_web_origin: attach,
-                                content_length: c.content_length,
-                                allow_local: false,
-                            }
-                        })
-                        .collect();
-                    for (idx, src) in group.iter().enumerate() {
-                        if let Some(verified) = probe_stream_source(&probe_client_it, src).await {
-                            set_last_working_innertube(profile.id).await;
-                            let mime = verified.mime_type.clone();
-                            let provider = format!("innertube_{}", profile.id);
-                            let mut ordered = vec![verified];
-                            for (j, extra) in group.iter().enumerate() {
-                                if j != idx {
-                                    ordered.push(extra.clone());
+                if !winners.is_empty() {
+                    let (ptx, mut prx) = tokio::sync::mpsc::channel::<(
+                        &'static str,
+                        String,
+                        Vec<LocalStreamSource>,
+                    )>(winners.len());
+                    let mut phandles = Vec::with_capacity(winners.len());
+                    for (profile, cands) in winners {
+                        let group: Vec<LocalStreamSource> = cands
+                            .into_iter()
+                            .take(2)
+                            .map(|c| {
+                                let attach = validate_external_url(&c.url, false)
+                                    .map(|u| should_attach_web_origin(&u, None))
+                                    .unwrap_or(false);
+                                LocalStreamSource {
+                                    url: c.url,
+                                    mime_type: c.mime_type,
+                                    user_agent: Some(profile.user_agent.to_string()),
+                                    attach_web_origin: attach,
+                                    content_length: c.content_length,
+                                    allow_local: false,
+                                }
+                            })
+                            .collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        let pc = probe_client_it.clone();
+                        let ptx_c = ptx.clone();
+                        phandles.push(tokio::spawn(async move {
+                            for (idx, src) in group.iter().enumerate() {
+                                if let Some(verified) = probe_stream_source(&pc, src).await {
+                                    let mut ordered = vec![verified];
+                                    for (j, extra) in group.iter().enumerate() {
+                                        if j != idx {
+                                            ordered.push(extra.clone());
+                                        }
+                                    }
+                                    let mime = ordered[0].mime_type.clone();
+                                    let _ = ptx_c.send((profile.id, mime, ordered)).await;
+                                    return;
                                 }
                             }
-                            let entry = CachedStreamEntry::Remote {
-                                sources: ordered,
-                                duration_seconds: 0,
-                                provider: provider.clone(),
-                                created_ms: now_millis(),
-                            };
-                            let _ = tx_it.send(Ok((entry, mime, provider))).await;
-                            return;
+                        }));
+                    }
+                    drop(ptx);
+                    if let Some((pid, mime, ordered)) = prx.recv().await {
+                        for ph in phandles {
+                            ph.abort();
                         }
+                        set_last_working_innertube(pid).await;
+                        let provider = format!("innertube_{pid}");
+                        let entry = CachedStreamEntry::Remote {
+                            sources: ordered,
+                            duration_seconds: 0,
+                            provider: provider.clone(),
+                            created_ms: now_millis(),
+                        };
+                        let _ = tx_it.send(Ok((entry, mime, provider))).await;
+                        return;
                     }
                 }
             }
@@ -4714,7 +4807,7 @@ pub async fn vault_resolve_stream_info(
     let probe_client_inv = probe_client.clone();
     let tx_inv = race_tx.clone();
     let h_inv = tokio::spawn(async move {
-        let Ok(mirror_client) = build_http1_ipv4_client(7, &[]).await else {
+        let Ok(mirror_client) = build_http1_ipv4_client(5, &[]).await else {
             let _ = tx_inv.send(Err("Invidious client error".into())).await;
             return;
         };
@@ -4723,38 +4816,61 @@ pub async fn vault_resolve_stream_info(
             probe_invidious_node(&mirror_client, "https://invidious.nerdvpn.de", &id_for_inv, &quality_for_inv),
             probe_invidious_node(&mirror_client, "https://yewtu.be", &id_for_inv, &quality_for_inv),
         );
-        for (node, cands) in [i0, i1, i2].into_iter().flatten() {
-            let group: Vec<LocalStreamSource> = cands
-                .into_iter()
-                .take(4)
-                .map(|(u, m)| LocalStreamSource {
-                    url: u,
-                    mime_type: m,
-                    user_agent: None,
-                    attach_web_origin: false,
-                    content_length: None,
-                    allow_local: false,
-                })
-                .collect();
-            for (idx, src) in group.iter().enumerate() {
-                if let Some(verified) = probe_stream_source(&probe_client_inv, src).await {
-                    let mime = verified.mime_type.clone();
-                    let provider = node.to_string();
-                    let mut ordered = vec![verified];
-                    for (j, extra) in group.iter().enumerate() {
-                        if j != idx {
-                            ordered.push(extra.clone());
+        let nodes_found: Vec<(&'static str, Vec<(String, String)>)> =
+            [i0, i1, i2].into_iter().flatten().collect();
+        if !nodes_found.is_empty() {
+            let (ptx, mut prx) =
+                tokio::sync::mpsc::channel::<(String, String, Vec<LocalStreamSource>)>(
+                    nodes_found.len(),
+                );
+            let mut phandles = Vec::with_capacity(nodes_found.len());
+            for (node, cands) in nodes_found {
+                let group: Vec<LocalStreamSource> = cands
+                    .into_iter()
+                    .take(3)
+                    .map(|(u, m)| LocalStreamSource {
+                        url: u,
+                        mime_type: m,
+                        user_agent: None,
+                        attach_web_origin: false,
+                        content_length: None,
+                        allow_local: false,
+                    })
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let pc = probe_client_inv.clone();
+                let ptx_c = ptx.clone();
+                phandles.push(tokio::spawn(async move {
+                    for (idx, src) in group.iter().enumerate() {
+                        if let Some(verified) = probe_stream_source(&pc, src).await {
+                            let mime = verified.mime_type.clone();
+                            let mut ordered = vec![verified];
+                            for (j, extra) in group.iter().enumerate() {
+                                if j != idx {
+                                    ordered.push(extra.clone());
+                                }
+                            }
+                            let _ = ptx_c.send((node.to_string(), mime, ordered)).await;
+                            return;
                         }
                     }
-                    let entry = CachedStreamEntry::Remote {
-                        sources: ordered,
-                        duration_seconds: 0,
-                        provider: provider.clone(),
-                        created_ms: now_millis(),
-                    };
-                    let _ = tx_inv.send(Ok((entry, mime, provider))).await;
-                    return;
+                }));
+            }
+            drop(ptx);
+            if let Some((provider, mime, ordered)) = prx.recv().await {
+                for ph in phandles {
+                    ph.abort();
                 }
+                let entry = CachedStreamEntry::Remote {
+                    sources: ordered,
+                    duration_seconds: 0,
+                    provider: provider.clone(),
+                    created_ms: now_millis(),
+                };
+                let _ = tx_inv.send(Ok((entry, mime, provider))).await;
+                return;
             }
         }
         let _ = tx_inv.send(Err("Invidious stream unavailable".into())).await;
@@ -4846,7 +4962,7 @@ pub async fn vault_fetch_stream_blob(
                 });
             }
             CachedStreamEntry::Remote { sources, provider, created_ms, .. }
-                if now_millis().saturating_sub(created_ms) < 2 * 60 * 1000 =>
+                if !force_fb && now_millis().saturating_sub(created_ms) < 2 * 60 * 1000 =>
             {
                 let dl_client = build_http1_ipv4_client(45, &[]).await?;
                 for src in &sources {

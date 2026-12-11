@@ -968,12 +968,14 @@ export default function App() {
             echoOnStop: _legacyEcho,
             fadeOutOnStop: _legacyFade,
             echoStyle: _legacyStyle,
+            proxyServerUrl: _legacyProxy,
             ...cleanSavedSettings
           } = savedSettings as AppSettings & {
             liquidGlassStyle?: unknown;
             echoOnStop?: unknown;
             fadeOutOnStop?: unknown;
             echoStyle?: unknown;
+            proxyServerUrl?: unknown;
           };
           setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings });
         }
@@ -2217,7 +2219,7 @@ export default function App() {
     void (async () => {
       try {
         let cursor = 0;
-        const workers = Array.from({ length: Math.min(3, incomplete.length) }, async () => {
+        const workers = Array.from({ length: Math.min(2, incomplete.length) }, async () => {
           while (
             cursor < incomplete.length &&
             bulkDownloadRunIdRef.current === runId &&

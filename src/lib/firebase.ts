@@ -1,15 +1,22 @@
-import { initializeApp } from 'firebase/app';
+import { initializeApp, type FirebaseError } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
+  EmailAuthProvider,
   signInWithPopup,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  fetchSignInMethodsForEmail,
+  linkWithCredential,
+  linkWithPopup,
+  reauthenticateWithPopup,
+  unlink,
   signOut,
   sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
   onAuthStateChanged,
+  type AuthCredential,
   type User,
 } from 'firebase/auth';
 import {
@@ -118,9 +125,16 @@ export async function testConnection(): Promise<void> {
 }
 
 export {
+  GoogleAuthProvider,
+  EmailAuthProvider,
   signInWithPopup,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
+  fetchSignInMethodsForEmail,
+  linkWithCredential,
+  linkWithPopup,
+  reauthenticateWithPopup,
+  unlink,
   signOut,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -129,4 +143,4 @@ export {
   enableNetwork,
   disableNetwork,
 };
-export type { User };
+export type { AuthCredential, FirebaseError, User };
