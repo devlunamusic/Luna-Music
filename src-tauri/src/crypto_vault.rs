@@ -15,11 +15,12 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tauri::{Emitter, Manager};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const KEYRING_SERVICE: &str = "luna-music-vault";
 const KEYRING_ACCOUNT: &str = "aes256-master-key";
@@ -37,7 +38,55 @@ static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64
     OnceLock::new();
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> =
     OnceLock::new();
+static YOUTUBE_COOKIE_SOURCE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct YoutubeAuthStatus {
+    pub connected: bool,
+    pub source: String,
+    pub cookie_count: usize,
+    pub has_in_app_cookies: bool,
+}
+
+#[derive(Clone)]
+struct LocalStreamSource {
+    url: String,
+    mime_type: String,
+    user_agent: Option<String>,
+    attach_web_origin: bool,
+    content_length: Option<u64>,
+    allow_local: bool,
+}
+
+#[derive(Clone)]
+enum CachedStreamEntry {
+    Bytes {
+        data: Arc<Vec<u8>>,
+        mime_type: String,
+        provider: String,
+        created_ms: u64,
+    },
+    Remote {
+        sources: Vec<LocalStreamSource>,
+        duration_seconds: u64,
+        provider: String,
+        created_ms: u64,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct NativeStreamInfoResult {
+    pub playback_mode: String,
+    pub stream_url: Option<String>,
+    pub mime_type: String,
+    pub duration_seconds: u64,
+    pub provider: String,
+}
+
+static LOCAL_STREAM_SERVER: OnceLock<tokio::sync::OnceCell<(u16, String)>> = OnceLock::new();
+static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, CachedStreamEntry>>> =
+    OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -1806,59 +1855,74 @@ async fn probe_invidious_node(
     track_id: &str,
     quality: &str,
 ) -> Option<(&'static str, Vec<(String, String)>)> {
+    let mut list: Vec<(String, String)> = Vec::new();
     let endpoint = format!("{node}/api/v1/videos/{track_id}");
-    let resp = api_client
+    if let Ok(resp) = api_client
         .get(&endpoint)
         .header("Accept", "application/json")
         .send()
         .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json: serde_json::Value = resp.json().await.ok()?;
-    let adaptive = json.get("adaptiveFormats")?.as_array()?;
-    let mut candidates: Vec<(i64, String, String)> = Vec::new();
-    for fmt in adaptive {
-        let mime_full = fmt
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_webm = mime_full.contains("webm") || mime_full.contains("opus");
-        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
-        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
-            continue;
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(adaptive) = json.get("adaptiveFormats").and_then(|v| v.as_array()) {
+                    let mut candidates: Vec<(i64, String, String)> = Vec::new();
+                    for fmt in adaptive {
+                        let mime_full = fmt
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let is_webm = mime_full.contains("webm") || mime_full.contains("opus");
+                        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a");
+                        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
+                            continue;
+                        }
+                        let url = match fmt.get("url").and_then(|v| v.as_str()) {
+                            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => {
+                                u.to_string()
+                            }
+                            _ => continue,
+                        };
+                        let mime_type = if is_webm {
+                            "audio/webm".to_string()
+                        } else {
+                            "audio/mp4".to_string()
+                        };
+                        let bitrate = fmt
+                            .get("bitrate")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
+                            .unwrap_or(128000);
+                        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
+                        candidates.push((rank_score, url, mime_type));
+                    }
+                    candidates.sort_by(|a, b| match quality {
+                        "saver" => a.0.cmp(&b.0),
+                        "balanced" => {
+                            let da = (a.0 - 135000).abs();
+                            let db = (b.0 - 135000).abs();
+                            da.cmp(&db)
+                        }
+                        _ => b.0.cmp(&a.0),
+                    });
+                    list.extend(candidates.into_iter().take(2).map(|c| (c.1, c.2)));
+                }
+            }
         }
-        let url = match fmt.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
-            _ => continue,
-        };
-        let mime_type = if is_webm { "audio/webm".to_string() } else { "audio/mp4".to_string() };
-        let bitrate = fmt
-            .get("bitrate")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<i64>().ok())
-            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
-            .unwrap_or(128000);
-        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
-        candidates.push((rank_score, url, mime_type));
     }
-    candidates.sort_by(|a, b| match quality {
-        "saver" => a.0.cmp(&b.0),
-        "balanced" => {
-            let da = (a.0 - 135000).abs();
-            let db = (b.0 - 135000).abs();
-            da.cmp(&db)
-        }
-        _ => b.0.cmp(&a.0),
-    });
-    let list: Vec<(String, String)> = candidates.into_iter().map(|c| (c.1, c.2)).collect();
-    if list.is_empty() {
-        None
-    } else {
-        Some((node, list))
-    }
+
+    // Always append Invidious ?local=true server-proxied endpoints to bypass VPN/IP-locked CDN 403s
+    list.push((
+        format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
+        "audio/mp4".to_string(),
+    ));
+    list.push((
+        format!("{node}/latest_version?id={track_id}&itag=251&local=true"),
+        "audio/webm".to_string(),
+    ));
+    Some((node, list))
 }
 
 async fn probe_all_piped_nodes(
@@ -2847,11 +2911,11 @@ async fn try_ytdlp_download(
     );
     let bin_path = bin_res?;
 
-    // Download directly in M4A single format over progressive HTTPS (with WebM/generic fallback)
+    // Download directly in M4A single format over progressive HTTPS (with WebM/generic fallback, audio-only)
     let format_selector = match quality {
-        "saver" => "bestaudio[ext=m4a][protocol^=http][abr<=96]/bestaudio[protocol^=http][abr<=96]/bestaudio[ext=m4a][abr<=96]/bestaudio[abr<=96]/bestaudio[ext=m4a]/bestaudio/best",
-        "balanced" => "bestaudio[ext=m4a][protocol^=http][abr<=160]/bestaudio[protocol^=http][abr<=160]/bestaudio[ext=m4a][abr<=160]/bestaudio[abr<=160]/bestaudio[ext=m4a]/bestaudio/best",
-        _ => "bestaudio[ext=m4a][protocol^=http]/bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=webm]/bestaudio/best",
+        "saver" => "bestaudio[ext=m4a][protocol^=http][abr<=96]/bestaudio[protocol^=http][abr<=96]/bestaudio[ext=m4a][abr<=96]/bestaudio[abr<=96]/bestaudio[ext=m4a]/bestaudio",
+        "balanced" => "bestaudio[ext=m4a][protocol^=http][abr<=160]/bestaudio[protocol^=http][abr<=160]/bestaudio[ext=m4a][abr<=160]/bestaudio[abr<=160]/bestaudio[ext=m4a]/bestaudio",
+        _ => "bestaudio[ext=m4a][protocol^=http]/bestaudio[acodec^=mp4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=webm]/bestaudio",
     };
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -2860,6 +2924,27 @@ async fn try_ytdlp_download(
     let _staging_guard = StagingDirGuard(tmp_dir.clone());
     let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().to_string();
+
+    let cookie_source = read_saved_cookie_source();
+    let in_app_cookie_path: Option<String> = if cookie_source == "in_app" || cookie_source == "auto" {
+        if let Some(cookies_txt) = load_decrypted_yt_cookies() {
+            let cookie_dir = tmp_dir.join("_auth");
+            if fs::create_dir_all(&cookie_dir).is_ok() {
+                let cpath = cookie_dir.join("yt_cookies.txt");
+                if fs::write(&cpath, cookies_txt.as_bytes()).is_ok() {
+                    Some(cpath.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let clear_staging = |dir: &Path| {
         if let Ok(entries) = fs::read_dir(dir) {
@@ -2882,7 +2967,13 @@ async fn try_ytdlp_download(
                 continue;
             }
             if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".part") || name.ends_with(".ytdl") || name.ends_with(".temp") {
+                if name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.ends_with(".temp")
+                    || name.ends_with(".txt")
+                    || name.ends_with(".json")
+                    || !name.starts_with(track_id)
+                {
                     continue;
                 }
                 if let Ok(meta) = p.metadata() {
@@ -2934,36 +3025,59 @@ async fn try_ytdlp_download(
 
     let mut attempt_errors: Vec<String> = Vec::new();
     let mut needs_cookies = false;
+    let explicit_cookie_mode = matches!(
+        cookie_source.as_str(),
+        "in_app" | "edge" | "chrome" | "firefox" | "brave"
+    );
 
-    // Attempt 1: Fast zero-JS android_vr client over IPv4 (no player JS or EJS download overhead)
-    let args1 = build_args(&["--extractor-args", "youtube:player_client=android_vr"], false);
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 35).await?;
-    if att1.success {
-        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-            if let Ok(bytes) = fs::read(&target_file) {
-                if is_valid_audio_payload(&bytes) {
-                    clear_staging(&tmp_dir);
-                    let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    return Ok((bytes, mime, "yt-dlp".to_string()));
+    // Attempt 1: Fast zero-JS android_vr client over IPv4 when not explicitly configured to use session cookies
+    if !explicit_cookie_mode {
+        let args1 = build_args(&["--extractor-args", "youtube:player_client=android_vr"], false);
+        let att1 = run_ytdlp_streaming(&bin_path, &args1, 35).await?;
+        if att1.success {
+            if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                if let Ok(bytes) = fs::read(&target_file) {
+                    if is_valid_audio_payload(&bytes) {
+                        clear_staging(&tmp_dir);
+                        let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                        return Ok((bytes, mime, "yt-dlp".to_string()));
+                    }
                 }
             }
         }
+        let joined1 = att1.logs.join(" ");
+        if joined1.contains("Sign in") || joined1.contains("bot") || joined1.contains("403") {
+            needs_cookies = true;
+        }
+        attempt_errors.push(format_ytdlp_failure(&att1, "android_vr"));
     }
-    let joined1 = att1.logs.join(" ");
-    if joined1.contains("Sign in") || joined1.contains("bot") || joined1.contains("403") {
-        needs_cookies = true;
-    }
-    attempt_errors.push(format_ytdlp_failure(&att1, "android_vr"));
 
-    // Attempt 2: Full EJS-backed clients (avoids tv samsung config hang and removes unsupported android_sdkless)
+    // Attempt 2: Full EJS-backed clients + user-selected or encrypted in-app cookies
     clear_staging(&tmp_dir);
-    let args2 = build_args(
-        &[
-            "--extractor-args",
-            "youtube:player_client=web_embedded,web,mweb,tv_simply",
-        ],
-        true,
-    );
+    let mut ejs_extra: Vec<&str> = vec![
+        "--extractor-args",
+        "youtube:player_client=web_embedded,web,mweb,tv_simply",
+    ];
+    match cookie_source.as_str() {
+        "in_app" => {
+            if let Some(ref cp) = in_app_cookie_path {
+                ejs_extra.push("--cookies");
+                ejs_extra.push(cp.as_str());
+            }
+        }
+        "edge" | "chrome" | "firefox" | "brave" => {
+            ejs_extra.push("--cookies-from-browser");
+            ejs_extra.push(cookie_source.as_str());
+        }
+        "auto" => {
+            if let Some(ref cp) = in_app_cookie_path {
+                ejs_extra.push("--cookies");
+                ejs_extra.push(cp.as_str());
+            }
+        }
+        _ => {}
+    }
+    let args2 = build_args(&ejs_extra, true);
     let att2 = run_ytdlp_streaming(&bin_path, &args2, 80).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
@@ -2982,10 +3096,49 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(format_ytdlp_failure(&att2, "fallback"));
 
-    // Attempt 3: Windows browser cookies when bot-check/403 was explicitly reported
+    // Attempt 2b: Default yt-dlp client set with cookies (lets yt-dlp pick tv/visionos automatically)
+    if cookie_source != "none" && (explicit_cookie_mode || in_app_cookie_path.is_some()) {
+        clear_staging(&tmp_dir);
+        let mut default_extra: Vec<&str> = Vec::new();
+        match cookie_source.as_str() {
+            "in_app" | "auto" => {
+                if let Some(ref cp) = in_app_cookie_path {
+                    default_extra.push("--cookies");
+                    default_extra.push(cp.as_str());
+                }
+            }
+            "edge" | "chrome" | "firefox" | "brave" => {
+                default_extra.push("--cookies-from-browser");
+                default_extra.push(cookie_source.as_str());
+            }
+            _ => {}
+        }
+        if !default_extra.is_empty() {
+            let args2b = build_args(&default_extra, true);
+            let att2b = run_ytdlp_streaming(&bin_path, &args2b, 60).await?;
+            if att2b.success {
+                if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+                    if let Ok(bytes) = fs::read(&target_file) {
+                        if is_valid_audio_payload(&bytes) {
+                            clear_staging(&tmp_dir);
+                            let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                            return Ok((bytes, mime, "yt-dlp".to_string()));
+                        }
+                    }
+                }
+            }
+            let joined2b = att2b.logs.join(" ");
+            if joined2b.contains("Sign in") || joined2b.contains("bot") || joined2b.contains("403") {
+                needs_cookies = true;
+            }
+            attempt_errors.push(format_ytdlp_failure(&att2b, "session"));
+        }
+    }
+
+    // Attempt 3: Auto-detect desktop browser cookies when bot-check/403 was explicitly reported
     #[cfg(target_os = "windows")]
-    if needs_cookies {
-        for browser in ["edge", "firefox"] {
+    if cookie_source == "auto" && needs_cookies {
+        for browser in ["edge", "firefox", "chrome", "brave"] {
             clear_staging(&tmp_dir);
             let args3 = build_args(&["--cookies-from-browser", browser], true);
             let att3 = run_ytdlp_streaming(&bin_path, &args3, 60).await?;
@@ -3125,7 +3278,7 @@ async fn try_invidious_fallback_download(
             ua_override: None,
             urls: candidates
                 .into_iter()
-                .take(2)
+                .take(4)
                 .map(|(u, m)| (u, m, None))
                 .collect(),
         })
@@ -3558,6 +3711,997 @@ pub async fn vault_download_liked_audio(
         failures.into_iter().take(8).collect::<Vec<_>>().join(" | ")
     };
     Err(detail)
+}
+
+async fn upsert_stream_registry(track_id: &str, entry: CachedStreamEntry) {
+    let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let mut guard = reg.write().await;
+    if guard.len() >= 8 && !guard.contains_key(track_id) {
+        let oldest_key = guard
+            .iter()
+            .min_by_key(|(_, v)| match v {
+                CachedStreamEntry::Bytes { created_ms, .. } => *created_ms,
+                CachedStreamEntry::Remote { created_ms, .. } => *created_ms,
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest_key {
+            guard.remove(&k);
+        }
+    }
+    guard.insert(track_id.to_string(), entry);
+}
+
+fn parse_http_range_header(raw: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let hdr = raw?.trim();
+    let spec = hdr.strip_prefix("bytes=").or_else(|| hdr.strip_prefix("BYTES="))?;
+    let first_part = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first_part.split_once('-')?;
+    if start_s.trim().is_empty() {
+        return None;
+    }
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = if end_s.trim().is_empty() {
+        None
+    } else {
+        Some(end_s.trim().parse::<u64>().ok()?)
+    };
+    if let Some(e) = end {
+        if e < start {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+async fn write_http_status_response(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status_line: &str,
+    extra_headers: &str,
+) {
+    let payload = format!(
+        "HTTP/1.1 {status_line}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n{extra_headers}\r\n"
+    );
+    let _ = writer.write_all(payload.as_bytes()).await;
+    let _ = writer.flush().await;
+}
+
+async fn probe_stream_source(
+    client: &reqwest::Client,
+    src: &LocalStreamSource,
+) -> Option<LocalStreamSource> {
+    let parsed = validate_external_url(&src.url, src.allow_local).ok()?;
+    let active_client = if is_googlevideo_url(&parsed) {
+        if let Some(host) = parsed.host_str() {
+            build_http1_ipv4_client(12, &[host]).await.ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let req_client = active_client.as_ref().unwrap_or(client);
+
+    let mut req = req_client
+        .get(parsed.clone())
+        .header("Accept", "*/*")
+        .header("Range", "bytes=0-65535");
+    if let Some(ref ua) = src.user_agent {
+        req = req.header("User-Agent", ua);
+    }
+    if src.attach_web_origin {
+        req = req
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/");
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(5), req.send())
+        .await
+        .ok()?
+        .ok()?;
+    let status = resp.status();
+    if !status.is_success() {
+        return None;
+    }
+
+    let header_mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(ref ct) = header_mime {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("text/html")
+            || lower.contains("application/json")
+            || lower.contains("text/plain")
+            || lower.contains("application/xml")
+        {
+            return None;
+        }
+    }
+
+    let content_range_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let resp_cl = resp.content_length();
+
+    let chunk = tokio::time::timeout(Duration::from_secs(5), resp.bytes())
+        .await
+        .ok()?
+        .ok()?;
+    if chunk.len() < 128 || looks_like_html_or_json(&chunk) {
+        return None;
+    }
+
+    let discovered_total = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        parse_content_range_total(content_range_hdr.as_deref()).map(|(_, _, total)| total)
+    } else {
+        resp_cl
+    };
+
+    let detected_mime = sniff_audio_mime(&chunk, header_mime.as_deref().or(Some(&src.mime_type)));
+    let mut out = src.clone();
+    out.mime_type = detected_mime;
+    if discovered_total.is_some() {
+        out.content_length = discovered_total;
+    }
+    Some(out)
+}
+
+async fn fetch_upstream_slice(
+    client: &reqwest::Client,
+    src: &LocalStreamSource,
+    start: u64,
+    end_incl: u64,
+) -> Result<(u16, Option<u64>, Vec<u8>, String), String> {
+    let parsed = validate_external_url(&src.url, src.allow_local)?;
+    let mut req = client
+        .get(parsed)
+        .header("Accept", "*/*")
+        .header("Range", format!("bytes={start}-{end_incl}"));
+    if let Some(ref ua) = src.user_agent {
+        req = req.header("User-Agent", ua);
+    }
+    if src.attach_web_origin {
+        req = req
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/");
+    }
+
+    let resp = tokio::time::timeout(Duration::from_secs(14), req.send())
+        .await
+        .map_err(|_| "Upstream stream slice timed out".to_string())?
+        .map_err(|e| format!("Upstream stream request failed: {}", format_reqwest_error(&e)))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Upstream returned HTTP {status}"));
+    }
+
+    let header_mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if let Some(ref ct) = header_mime {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("text/html") || lower.contains("application/json") {
+            return Err(format!("Unexpected content-type: {ct}"));
+        }
+    }
+
+    let content_range_hdr = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let resp_cl = resp.content_length();
+    if let Some(cl) = resp_cl {
+        if cl > MAX_AUDIO_BYTES as u64 {
+            return Err("Stream slice exceeds size cap".into());
+        }
+    }
+
+    let bytes = tokio::time::timeout(Duration::from_secs(24), resp.bytes())
+        .await
+        .map_err(|_| "Upstream stream body timed out".to_string())?
+        .map_err(|e| format!("Upstream stream read failed: {}", format_reqwest_error(&e)))?;
+
+    let resolved_mime = header_mime
+        .as_deref()
+        .and_then(|ct| {
+            let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if base.starts_with("audio/") || base.starts_with("video/") {
+                Some(base)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| src.mime_type.clone());
+
+    if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        let total = parse_content_range_total(content_range_hdr.as_deref())
+            .map(|(_, _, t)| t)
+            .or(src.content_length);
+        return Ok((206, total, bytes.to_vec(), resolved_mime));
+    }
+
+    let full_total = resp_cl.unwrap_or(bytes.len() as u64);
+    let len_u64 = bytes.len() as u64;
+    if start >= len_u64 {
+        return Err("Requested range past upstream EOF".into());
+    }
+    let slice_end = end_incl.min(len_u64.saturating_sub(1));
+    let sliced = bytes[start as usize..=slice_end as usize].to_vec();
+    Ok((200, Some(full_total), sliced, resolved_mime))
+}
+
+async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_token: String) {
+    let (reader, mut writer) = stream.into_split();
+    let mut buf_reader = BufReader::new(reader);
+
+    let mut request_line = String::new();
+    let read_ok = tokio::time::timeout(Duration::from_secs(5), buf_reader.read_line(&mut request_line))
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(0);
+    if read_ok == 0 {
+        return;
+    }
+
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("").to_ascii_uppercase();
+    let raw_target = req_parts.next().unwrap_or("");
+
+    let mut headers_map: HashMap<String, String> = HashMap::new();
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), buf_reader.read_line(&mut line))
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0);
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type, Access-Control-Request-Private-Network\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n";
+        let _ = writer.write_all(resp.as_bytes()).await;
+        let _ = writer.flush().await;
+        return;
+    }
+
+    if method != "GET" && method != "HEAD" {
+        write_http_status_response(&mut writer, "405 Method Not Allowed", "Content-Length: 0\r\n").await;
+        return;
+    }
+
+    let (path_part, query_part) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let Some(track_id) = path_part.strip_prefix("/api/newpipe/stream-audio/") else {
+        write_http_status_response(&mut writer, "404 Not Found", "Content-Length: 0\r\n").await;
+        return;
+    };
+    if validate_id(track_id).is_err() {
+        write_http_status_response(&mut writer, "400 Bad Request", "Content-Length: 0\r\n").await;
+        return;
+    }
+
+    let token_ok = query_part
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .any(|(k, v)| k == "token" && v == expected_token);
+    if !token_ok {
+        write_http_status_response(&mut writer, "403 Forbidden", "Content-Length: 0\r\n").await;
+        return;
+    }
+
+    let entry_opt = {
+        let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+        let guard = reg.read().await;
+        guard.get(track_id).cloned()
+    };
+
+    let Some(entry) = entry_opt else {
+        write_http_status_response(&mut writer, "404 Not Found", "Content-Length: 0\r\n").await;
+        return;
+    };
+
+    let req_range = parse_http_range_header(headers_map.get("range").map(|s| s.as_str()));
+
+    match entry {
+        CachedStreamEntry::Bytes { data, mime_type, .. } => {
+            let total = data.len() as u64;
+            if total == 0 {
+                write_http_status_response(&mut writer, "404 Not Found", "Content-Length: 0\r\n").await;
+                return;
+            }
+            if let Some((start, end_opt)) = req_range {
+                if start >= total {
+                    write_http_status_response(
+                        &mut writer,
+                        "416 Range Not Satisfiable",
+                        &format!("Content-Range: bytes */{total}\r\nContent-Length: 0\r\n"),
+                    )
+                    .await;
+                    return;
+                }
+                let end_incl = end_opt.unwrap_or(total - 1).min(total - 1);
+                let slice_len = end_incl - start + 1;
+                let hdr = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime_type}\r\nContent-Length: {slice_len}\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if method != "HEAD" {
+                    let slice = &data[start as usize..=end_incl as usize];
+                    for chunk in slice.chunks(262_144) {
+                        if writer.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let _ = writer.flush().await;
+            } else {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if method != "HEAD" {
+                    for chunk in data.chunks(262_144) {
+                        if writer.write_all(chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                let _ = writer.flush().await;
+            }
+        }
+        CachedStreamEntry::Remote { sources, .. } => {
+            if sources.is_empty() {
+                write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+                return;
+            }
+
+            if method == "HEAD" {
+                let first = &sources[0];
+                let cl_hdr = first
+                    .content_length
+                    .map(|n| format!("Content-Length: {n}\r\n"))
+                    .unwrap_or_default();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{cl_hdr}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n",
+                    first.mime_type
+                );
+                let _ = writer.write_all(hdr.as_bytes()).await;
+                let _ = writer.flush().await;
+                return;
+            }
+
+            let mut host_storage: Vec<String> = Vec::new();
+            for s in &sources {
+                if let Ok(u) = reqwest::Url::parse(&s.url) {
+                    if let Some(h) = u.host_str() {
+                        let hs = h.to_string();
+                        if !host_storage.contains(&hs) {
+                            host_storage.push(hs);
+                        }
+                    }
+                }
+            }
+            let host_refs: Vec<&str> = host_storage.iter().map(|s| s.as_str()).collect();
+            let Ok(proxy_client) = build_http1_ipv4_client(30, &host_refs).await else {
+                write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+                return;
+            };
+
+            const SLICE_SIZE: u64 = 524_288;
+            let (start, req_end_opt) = req_range.unwrap_or((0, None));
+            let first_fetch_end = match req_end_opt {
+                Some(e) => e.min(start + SLICE_SIZE - 1),
+                None => start + SLICE_SIZE - 1,
+            };
+
+            let mut active_source: Option<LocalStreamSource> = None;
+            let mut first_data: Option<(Option<u64>, Vec<u8>, String)> = None;
+
+            for src in &sources {
+                if let Some(known_total) = src.content_length {
+                    if start >= known_total {
+                        continue;
+                    }
+                }
+                if let Ok((_, total_opt, bytes, resolved_mime)) =
+                    fetch_upstream_slice(&proxy_client, src, start, first_fetch_end).await
+                {
+                    if !bytes.is_empty() {
+                        active_source = Some(src.clone());
+                        first_data = Some((total_opt.or(src.content_length), bytes, resolved_mime));
+                        break;
+                    }
+                }
+            }
+
+            let (Some(src), Some((total_opt, first_bytes, resolved_mime))) =
+                (active_source, first_data)
+            else {
+                write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
+                return;
+            };
+
+            if req_range.is_some() {
+                if let Some(req_end) = req_end_opt {
+                    let total = total_opt.unwrap_or(start + first_bytes.len() as u64);
+                    if start >= total {
+                        write_http_status_response(
+                            &mut writer,
+                            "416 Range Not Satisfiable",
+                            &format!("Content-Range: bytes */{total}\r\nContent-Length: 0\r\n"),
+                        )
+                        .await;
+                        return;
+                    }
+                    let clamped_end = req_end.min(total.saturating_sub(1)).max(start);
+                    let resp_len = clamped_end.saturating_sub(start) + 1;
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    );
+                    if writer.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let first_write_len = first_bytes.len().min(resp_len as usize);
+                    if writer.write_all(&first_bytes[..first_write_len]).await.is_err() {
+                        return;
+                    }
+                    let mut offset = start + first_write_len as u64;
+                    while offset <= clamped_end {
+                        let next_end = (offset + SLICE_SIZE - 1).min(clamped_end);
+                        match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                            Ok((_, _, chunk, _)) if !chunk.is_empty() => {
+                                let take_len = chunk.len().min((clamped_end - offset + 1) as usize);
+                                if writer.write_all(&chunk[..take_len]).await.is_err() {
+                                    return;
+                                }
+                                offset += take_len as u64;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = writer.flush().await;
+                } else if let Some(total) = total_opt {
+                    // Open-ended range with known total: return exact bounded 512 KB 206 chunk immediately
+                    let chunk_end = start + first_bytes.len() as u64 - 1;
+                    let chunk_len = first_bytes.len();
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{chunk_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    );
+                    if writer.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = writer.write_all(&first_bytes).await;
+                    let _ = writer.flush().await;
+                } else {
+                    // Open-ended range without known upstream Content-Length: stream 200 OK slices instead of faking a 512 KB total
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    );
+                    if writer.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if writer.write_all(&first_bytes).await.is_err() {
+                        return;
+                    }
+                    let mut offset = start + first_bytes.len() as u64;
+                    loop {
+                        let next_end = offset + SLICE_SIZE - 1;
+                        match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                            Ok((_, _, chunk, _)) if !chunk.is_empty() => {
+                                if writer.write_all(&chunk).await.is_err() {
+                                    return;
+                                }
+                                offset += chunk.len() as u64;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = writer.flush().await;
+                }
+            } else {
+                // Full GET without Range header
+                let total = total_opt.unwrap_or(first_bytes.len() as u64);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if writer.write_all(&first_bytes).await.is_err() {
+                    return;
+                }
+                let mut offset = first_bytes.len() as u64;
+                while offset < total {
+                    let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
+                    match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                        Ok((_, _, chunk, _)) if !chunk.is_empty() => {
+                            if writer.write_all(&chunk).await.is_err() {
+                                return;
+                            }
+                            offset += chunk.len() as u64;
+                        }
+                        _ => break,
+                    }
+                }
+                let _ = writer.flush().await;
+            }
+        }
+    }
+}
+
+async fn ensure_local_stream_server() -> Result<(u16, String), String> {
+    let cell = LOCAL_STREAM_SERVER.get_or_init(tokio::sync::OnceCell::new);
+    cell.get_or_try_init(|| async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Failed starting local audio stream server: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed reading local stream server address: {e}"))?
+            .port();
+
+        let mut token_bytes = [0u8; 16];
+        OsRng.fill_bytes(&mut token_bytes);
+        let token: String = token_bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token_for_loop = token.clone();
+
+        tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, _)) => {
+                        let tok = token_for_loop.clone();
+                        tokio::spawn(async move {
+                            handle_local_stream_connection(stream, tok).await;
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+            }
+        });
+
+        Ok::<(u16, String), String>((port, token))
+    })
+    .await
+    .map(|(p, t)| (*p, t.clone()))
+}
+
+#[tauri::command]
+pub async fn vault_resolve_stream_info(
+    track_id: String,
+    preset: Option<String>,
+    audio_quality: Option<String>,
+    custom_proxy_url: Option<String>,
+    force_fallback: Option<bool>,
+) -> Result<NativeStreamInfoResult, String> {
+    let id = validate_id(&track_id)?;
+    let force_fb = force_fallback.unwrap_or(false);
+    let (port, token) = ensure_local_stream_server().await?;
+    let local_url = format!("http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}");
+
+    // 1. Check encrypted offline cache first (instant, zero network, VPN-proof)
+    if let Ok(audio_dir) = cache_sub_dir("audio") {
+        let enc_path = audio_dir.join(format!("track_{id}.enc"));
+        if enc_path.is_file() {
+            if let Ok(blob) = fs::read(&enc_path) {
+                if let Ok(master_key) = load_or_create_master_key() {
+                    if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
+                        if is_valid_audio_payload(&plaintext) {
+                            let mime = sniff_audio_mime(&plaintext, None);
+                            upsert_stream_registry(
+                                id,
+                                CachedStreamEntry::Bytes {
+                                    data: Arc::new(plaintext),
+                                    mime_type: mime.clone(),
+                                    provider: "offline_vault".to_string(),
+                                    created_ms: now_millis(),
+                                },
+                            )
+                            .await;
+                            return Ok(NativeStreamInfoResult {
+                                playback_mode: "direct".to_string(),
+                                stream_url: Some(local_url),
+                                mime_type: mime,
+                                duration_seconds: 0,
+                                provider: "offline_vault".to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Reuse fresh cached stream entry if not forcing fallback
+    if !force_fb {
+        let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+        let cached_opt = {
+            let guard = reg.read().await;
+            guard.get(id).cloned()
+        };
+        if let Some(cached) = cached_opt {
+            let now = now_millis();
+            match cached {
+                CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. }
+                    if now.saturating_sub(created_ms) < 60 * 60 * 1000 =>
+                {
+                    return Ok(NativeStreamInfoResult {
+                        playback_mode: "direct".to_string(),
+                        stream_url: Some(local_url),
+                        mime_type,
+                        duration_seconds: 0,
+                        provider,
+                    });
+                }
+                CachedStreamEntry::Remote { sources, duration_seconds, provider, created_ms }
+                    if !sources.is_empty() && now.saturating_sub(created_ms) < 20 * 60 * 1000 =>
+                {
+                    return Ok(NativeStreamInfoResult {
+                        playback_mode: "direct".to_string(),
+                        stream_url: Some(local_url),
+                        mime_type: sources[0].mime_type.clone(),
+                        duration_seconds,
+                        provider,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let preset_val = preset.unwrap_or_else(|| "auto".to_string());
+    let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
+    let probe_client = build_http1_ipv4_client(12, &[]).await?;
+
+    // 3. Optional user-configured custom proxy server
+    if !force_fb {
+        if let Some(proxy_raw) = custom_proxy_url {
+            let trimmed = proxy_raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                let proxy_stream = format!(
+                    "{trimmed}/api/newpipe/stream-audio/{id}?preset={preset_val}"
+                );
+                let cand = LocalStreamSource {
+                    url: proxy_stream,
+                    mime_type: "audio/mp4".to_string(),
+                    user_agent: None,
+                    attach_web_origin: false,
+                    content_length: None,
+                    allow_local: true,
+                };
+                if let Some(verified) = probe_stream_source(&probe_client, &cand).await {
+                    let mime = verified.mime_type.clone();
+                    upsert_stream_registry(
+                        id,
+                        CachedStreamEntry::Remote {
+                            sources: vec![verified],
+                            duration_seconds: 0,
+                            provider: "custom_proxy".to_string(),
+                            created_ms: now_millis(),
+                        },
+                    )
+                    .await;
+                    return Ok(NativeStreamInfoResult {
+                        playback_mode: "direct".to_string(),
+                        stream_url: Some(local_url),
+                        mime_type: mime,
+                        duration_seconds: 0,
+                        provider: "custom_proxy".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let api_client = build_http1_ipv4_client(
+        12,
+        &["youtubei.googleapis.com", "music.youtube.com", "www.youtube.com"],
+    )
+    .await?;
+    let api_key = fetch_innertube_api_key(&api_client, id).await;
+    let profiles = ordered_innertube_profiles().await;
+    let wave1_len = profiles.len().min(3);
+    let (wave1, rest_profiles) = profiles.split_at(wave1_len);
+
+    // 4. Wave 1: Fast concurrent Innertube + Piped probe (when not forcing fallback)
+    if !force_fb {
+        let mirror_client = build_http1_ipv4_client(6, &[]).await?;
+        let ((wave1_winners, _), piped_results) = tokio::join!(
+            resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val),
+            probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val),
+        );
+
+        let mut candidate_groups: Vec<(String, Vec<LocalStreamSource>)> = Vec::new();
+        for (profile, cands) in wave1_winners {
+            let group: Vec<LocalStreamSource> = cands
+                .into_iter()
+                .take(2)
+                .map(|c| {
+                    let attach = validate_external_url(&c.url, false)
+                        .map(|u| should_attach_web_origin(&u, None))
+                        .unwrap_or(false);
+                    LocalStreamSource {
+                        url: c.url,
+                        mime_type: c.mime_type,
+                        user_agent: Some(profile.user_agent.to_string()),
+                        attach_web_origin: attach,
+                        content_length: c.content_length,
+                        allow_local: false,
+                    }
+                })
+                .collect();
+            if !group.is_empty() {
+                candidate_groups.push((format!("innertube_{}", profile.id), group));
+            }
+        }
+        for (node, cands) in piped_results {
+            let group: Vec<LocalStreamSource> = cands
+                .into_iter()
+                .take(2)
+                .map(|(u, m)| LocalStreamSource {
+                    url: u,
+                    mime_type: m,
+                    user_agent: None,
+                    attach_web_origin: false,
+                    content_length: None,
+                    allow_local: false,
+                })
+                .collect();
+            if !group.is_empty() {
+                candidate_groups.push((node.to_string(), group));
+            }
+        }
+
+        if !candidate_groups.is_empty() {
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, Vec<LocalStreamSource>)>(
+                candidate_groups.len(),
+            );
+            let mut probe_handles = Vec::with_capacity(candidate_groups.len());
+            for (prov, group) in candidate_groups {
+                let pc = probe_client.clone();
+                let tx_c = tx.clone();
+                probe_handles.push(tokio::spawn(async move {
+                    for (idx, src) in group.iter().enumerate() {
+                        if let Some(verified) = probe_stream_source(&pc, src).await {
+                            let mut ordered = vec![verified];
+                            for (j, extra) in group.iter().enumerate() {
+                                if j != idx {
+                                    ordered.push(extra.clone());
+                                }
+                            }
+                            let _ = tx_c.send((prov, ordered)).await;
+                            return;
+                        }
+                    }
+                }));
+            }
+            drop(tx);
+
+            if let Some((provider, sources)) = rx.recv().await {
+                for h in probe_handles {
+                    h.abort();
+                }
+                if let Some(pid) = provider.strip_prefix("innertube_") {
+                    if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
+                        set_last_working_innertube(found.id).await;
+                    }
+                }
+                let mime = sources[0].mime_type.clone();
+                upsert_stream_registry(
+                    id,
+                    CachedStreamEntry::Remote {
+                        sources,
+                        duration_seconds: 0,
+                        provider: provider.clone(),
+                        created_ms: now_millis(),
+                    },
+                )
+                .await;
+                return Ok(NativeStreamInfoResult {
+                    playback_mode: "direct".to_string(),
+                    stream_url: Some(local_url),
+                    mime_type: mime,
+                    duration_seconds: 0,
+                    provider,
+                });
+            }
+        }
+    }
+
+    // 5. Wave 2 / VPN fallback race: remaining Innertube profiles + Invidious + yt-dlp (Deno/cookies)
+    let (race_tx, mut race_rx) =
+        tokio::sync::mpsc::channel::<Result<(CachedStreamEntry, String, String), String>>(4);
+
+    let yt_setup_client = build_binary_download_client()?;
+    let id_for_yt = id.to_string();
+    let quality_for_yt = quality_val.clone();
+    let tx_yt = race_tx.clone();
+    let h_yt = tokio::spawn(async move {
+        match try_ytdlp_download(&yt_setup_client, &id_for_yt, &quality_for_yt).await {
+            Ok((bytes, mime, provider)) => {
+                let entry = CachedStreamEntry::Bytes {
+                    data: Arc::new(bytes),
+                    mime_type: mime.clone(),
+                    provider: provider.clone(),
+                    created_ms: now_millis(),
+                };
+                let _ = tx_yt.send(Ok((entry, mime, provider))).await;
+            }
+            Err(e) => {
+                let _ = tx_yt.send(Err(e)).await;
+            }
+        }
+    });
+
+    let h_it = if !force_fb {
+        let id_for_it = id.to_string();
+        let quality_for_it = quality_val.clone();
+        let api_key_for_it = api_key.clone();
+        let it_profiles: Vec<InnertubeClientProfile> = rest_profiles.to_vec();
+        let api_client_it = api_client.clone();
+        let probe_client_it = probe_client.clone();
+        let tx_it = race_tx.clone();
+        Some(tokio::spawn(async move {
+            for wave in it_profiles.chunks(3) {
+                let (winners, _) = resolve_innertube_wave(
+                    &api_client_it,
+                    wave,
+                    &api_key_for_it,
+                    &id_for_it,
+                    &quality_for_it,
+                )
+                .await;
+                for (profile, cands) in winners {
+                    let group: Vec<LocalStreamSource> = cands
+                        .into_iter()
+                        .take(2)
+                        .map(|c| {
+                            let attach = validate_external_url(&c.url, false)
+                                .map(|u| should_attach_web_origin(&u, None))
+                                .unwrap_or(false);
+                            LocalStreamSource {
+                                url: c.url,
+                                mime_type: c.mime_type,
+                                user_agent: Some(profile.user_agent.to_string()),
+                                attach_web_origin: attach,
+                                content_length: c.content_length,
+                                allow_local: false,
+                            }
+                        })
+                        .collect();
+                    for (idx, src) in group.iter().enumerate() {
+                        if let Some(verified) = probe_stream_source(&probe_client_it, src).await {
+                            set_last_working_innertube(profile.id).await;
+                            let mime = verified.mime_type.clone();
+                            let provider = format!("innertube_{}", profile.id);
+                            let mut ordered = vec![verified];
+                            for (j, extra) in group.iter().enumerate() {
+                                if j != idx {
+                                    ordered.push(extra.clone());
+                                }
+                            }
+                            let entry = CachedStreamEntry::Remote {
+                                sources: ordered,
+                                duration_seconds: 0,
+                                provider: provider.clone(),
+                                created_ms: now_millis(),
+                            };
+                            let _ = tx_it.send(Ok((entry, mime, provider))).await;
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = tx_it.send(Err("Innertube stream unavailable".into())).await;
+        }))
+    } else {
+        None
+    };
+
+    let id_for_inv = id.to_string();
+    let quality_for_inv = quality_val.clone();
+    let probe_client_inv = probe_client.clone();
+    let tx_inv = race_tx.clone();
+    let h_inv = tokio::spawn(async move {
+        let Ok(mirror_client) = build_http1_ipv4_client(7, &[]).await else {
+            let _ = tx_inv.send(Err("Invidious client error".into())).await;
+            return;
+        };
+        let (i0, i1, i2) = tokio::join!(
+            probe_invidious_node(&mirror_client, "https://inv.nadeko.net", &id_for_inv, &quality_for_inv),
+            probe_invidious_node(&mirror_client, "https://invidious.nerdvpn.de", &id_for_inv, &quality_for_inv),
+            probe_invidious_node(&mirror_client, "https://yewtu.be", &id_for_inv, &quality_for_inv),
+        );
+        for (node, cands) in [i0, i1, i2].into_iter().flatten() {
+            let group: Vec<LocalStreamSource> = cands
+                .into_iter()
+                .take(4)
+                .map(|(u, m)| LocalStreamSource {
+                    url: u,
+                    mime_type: m,
+                    user_agent: None,
+                    attach_web_origin: false,
+                    content_length: None,
+                    allow_local: false,
+                })
+                .collect();
+            for (idx, src) in group.iter().enumerate() {
+                if let Some(verified) = probe_stream_source(&probe_client_inv, src).await {
+                    let mime = verified.mime_type.clone();
+                    let provider = node.to_string();
+                    let mut ordered = vec![verified];
+                    for (j, extra) in group.iter().enumerate() {
+                        if j != idx {
+                            ordered.push(extra.clone());
+                        }
+                    }
+                    let entry = CachedStreamEntry::Remote {
+                        sources: ordered,
+                        duration_seconds: 0,
+                        provider: provider.clone(),
+                        created_ms: now_millis(),
+                    };
+                    let _ = tx_inv.send(Ok((entry, mime, provider))).await;
+                    return;
+                }
+            }
+        }
+        let _ = tx_inv.send(Err("Invidious stream unavailable".into())).await;
+    });
+
+    drop(race_tx);
+
+    let mut errs: Vec<String> = Vec::new();
+    while let Some(res) = race_rx.recv().await {
+        match res {
+            Ok((entry, mime, provider)) => {
+                h_yt.abort();
+                if let Some(hit) = h_it {
+                    hit.abort();
+                }
+                h_inv.abort();
+                let _ = h_yt.await;
+                let cleanup_id = id.to_string();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    cleanup_track_tmp_dirs(&cleanup_id);
+                });
+                upsert_stream_registry(id, entry).await;
+                return Ok(NativeStreamInfoResult {
+                    playback_mode: "direct".to_string(),
+                    stream_url: Some(local_url),
+                    mime_type: mime,
+                    duration_seconds: 0,
+                    provider,
+                });
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+
+    Err(if errs.is_empty() {
+        "Unable to resolve direct audio stream".to_string()
+    } else {
+        errs.into_iter().take(4).collect::<Vec<_>>().join(" | ")
+    })
 }
 
 #[tauri::command]
@@ -7276,4 +8420,280 @@ pub async fn vault_fetch_artist_details(
         source: "ytmusic_native".to_string(),
     })
 }
+
+fn validate_cookie_source(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok("auto"),
+        "in_app" => Ok("in_app"),
+        "edge" => Ok("edge"),
+        "chrome" => Ok("chrome"),
+        "firefox" => Ok("firefox"),
+        "brave" => Ok("brave"),
+        "none" => Ok("none"),
+        _ => Err("Invalid YouTube cookie source".to_string()),
+    }
+}
+
+fn read_saved_cookie_source() -> String {
+    let lock = YOUTUBE_COOKIE_SOURCE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = lock.read() {
+        if let Some(ref val) = *guard {
+            return val.clone();
+        }
+    }
+    let resolved = cache_sub_dir("auth")
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join("yt_cookie_source.txt")).ok())
+        .and_then(|raw| validate_cookie_source(&raw).ok().map(|s| s.to_string()))
+        .unwrap_or_else(|| "auto".to_string());
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(resolved.clone());
+    }
+    resolved
+}
+
+fn write_saved_cookie_source(source: &str) -> Result<String, String> {
+    let clean = validate_cookie_source(source)?.to_string();
+    let dir = cache_sub_dir("auth")?;
+    fs::write(dir.join("yt_cookie_source.txt"), clean.as_bytes())
+        .map_err(|e| format!("Failed saving cookie source: {e}"))?;
+    let lock = YOUTUBE_COOKIE_SOURCE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut guard) = lock.write() {
+        *guard = Some(clean.clone());
+    }
+    Ok(clean)
+}
+
+fn save_encrypted_yt_cookies(netscape_txt: &str) -> Result<(), String> {
+    let master_key = load_or_create_master_key()?;
+    let encrypted = encrypt_bytes(&master_key, b"yt_cookies_v1", netscape_txt.as_bytes())?;
+    let auth_dir = cache_sub_dir("auth")?;
+    let file_path = confined_path(&auth_dir, "yt_cookies.enc")?;
+    fs::write(file_path, encrypted).map_err(|e| format!("Failed saving YouTube cookies: {e}"))?;
+    Ok(())
+}
+
+fn load_decrypted_yt_cookies() -> Option<String> {
+    let auth_dir = cache_sub_dir("auth").ok()?;
+    let file_path = confined_path(&auth_dir, "yt_cookies.enc").ok()?;
+    if !file_path.is_file() {
+        return None;
+    }
+    let blob = fs::read(&file_path).ok()?;
+    let master_key = load_or_create_master_key().ok()?;
+    let plain = decrypt_bytes(&master_key, b"yt_cookies_v1", &blob).ok()?;
+    let text = String::from_utf8(plain).ok()?;
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn count_netscape_cookies(raw: &str) -> usize {
+    raw.lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty() && !t.starts_with('#') && t.split('\t').count() >= 7
+        })
+        .count()
+}
+
+fn has_yt_auth_cookies(raw: &str) -> bool {
+    const AUTH_COOKIE_NAMES: [&str; 8] = [
+        "SID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "SAPISID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "LOGIN_INFO",
+    ];
+    raw.lines().any(|line| {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            return false;
+        }
+        let cols: Vec<&str> = t.split('\t').collect();
+        cols.len() >= 7 && AUTH_COOKIE_NAMES.contains(&cols[5].trim()) && !cols[6].trim().is_empty()
+    })
+}
+
+fn is_allowed_yt_cookie_domain(domain: &str) -> bool {
+    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    d == "youtube.com"
+        || d.ends_with(".youtube.com")
+        || d == "google.com"
+        || d.ends_with(".google.com")
+        || d == "googlevideo.com"
+        || d.ends_with(".googlevideo.com")
+        || d == "youtu.be"
+}
+
+fn sanitize_cookie_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\t')
+        .collect()
+}
+
+fn build_yt_auth_status() -> YoutubeAuthStatus {
+    let source = read_saved_cookie_source();
+    if let Some(decrypted) = load_decrypted_yt_cookies() {
+        let count = count_netscape_cookies(&decrypted);
+        let auth_ok = has_yt_auth_cookies(&decrypted);
+        YoutubeAuthStatus {
+            connected: auth_ok && count > 0,
+            source,
+            cookie_count: count,
+            has_in_app_cookies: auth_ok && count > 0,
+        }
+    } else {
+        YoutubeAuthStatus {
+            connected: false,
+            source,
+            cookie_count: 0,
+            has_in_app_cookies: false,
+        }
+    }
+}
+
+fn sync_youtube_cookies_from_app(app: &tauri::AppHandle) -> Result<YoutubeAuthStatus, String> {
+    let Some(win) = app
+        .get_webview_window("youtube-signin")
+        .or_else(|| app.get_webview_window("main"))
+    else {
+        return Ok(build_yt_auth_status());
+    };
+
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut lines: Vec<String> = vec!["# Netscape HTTP Cookie File".to_string()];
+
+    for target in [
+        "https://www.youtube.com",
+        "https://music.youtube.com",
+        "https://accounts.google.com",
+    ] {
+        let Ok(parsed_url) = tauri::Url::parse(target) else {
+            continue;
+        };
+        let Ok(cookies) = win.cookies_for_url(parsed_url) else {
+            continue;
+        };
+        for c in cookies {
+            let raw_domain = c.domain().unwrap_or(".youtube.com");
+            let domain = sanitize_cookie_field(raw_domain);
+            if !is_allowed_yt_cookie_domain(&domain) {
+                continue;
+            }
+            let name = sanitize_cookie_field(c.name());
+            let value = sanitize_cookie_field(c.value());
+            if name.is_empty() || value.is_empty() {
+                continue;
+            }
+            let path = {
+                let p = sanitize_cookie_field(c.path().unwrap_or("/"));
+                if p.is_empty() {
+                    "/".to_string()
+                } else {
+                    p
+                }
+            };
+            let dedup_key = (domain.to_ascii_lowercase(), name.clone(), path.clone());
+            if !seen.insert(dedup_key) {
+                continue;
+            }
+            let include_subdomains = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
+            let secure = if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" };
+            let expiry: i64 = c
+                .expires_datetime()
+                .map(|dt| dt.unix_timestamp().max(0))
+                .unwrap_or(0);
+            lines.push(format!(
+                "{domain}\t{include_subdomains}\t{path}\t{secure}\t{expiry}\t{name}\t{value}"
+            ));
+        }
+    }
+
+    let netscape_body = lines.join("\n");
+    if has_yt_auth_cookies(&netscape_body) {
+        save_encrypted_yt_cookies(&netscape_body)?;
+    }
+
+    Ok(build_yt_auth_status())
+}
+
+#[tauri::command]
+pub fn vault_get_youtube_auth_status() -> Result<YoutubeAuthStatus, String> {
+    Ok(build_yt_auth_status())
+}
+
+#[tauri::command]
+pub fn vault_set_youtube_cookie_source(source: String) -> Result<String, String> {
+    write_saved_cookie_source(&source)
+}
+
+#[tauri::command]
+pub fn vault_open_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window("youtube-signin") {
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let url = tauri::Url::parse(
+        "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com",
+    )
+    .map_err(|e| format!("Invalid sign-in URL: {e}"))?;
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "youtube-signin",
+        tauri::WebviewUrl::External(url),
+    )
+    .title("Sign in to YouTube — Luna Music")
+    .inner_size(520.0, 700.0)
+    .center()
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("Failed opening YouTube sign-in window: {e}"))?;
+
+    let app_clone = app.clone();
+    win.on_window_event(move |ev| {
+        if matches!(ev, tauri::WindowEvent::CloseRequested { .. }) {
+            if let Ok(status) = sync_youtube_cookies_from_app(&app_clone) {
+                let _ = app_clone.emit("youtube-auth-updated", status);
+            }
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn vault_sync_youtube_webview_cookies(app: tauri::AppHandle) -> Result<YoutubeAuthStatus, String> {
+    let status = sync_youtube_cookies_from_app(&app)?;
+    if status.connected {
+        if let Some(win) = app.get_webview_window("youtube-signin") {
+            let _ = win.close();
+        }
+    }
+    let _ = app.emit("youtube-auth-updated", status.clone());
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn vault_clear_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
+    if let Ok(auth_dir) = cache_sub_dir("auth") {
+        if let Ok(path) = confined_path(&auth_dir, "yt_cookies.enc") {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if let Some(win) = app.get_webview_window("youtube-signin") {
+        let _ = win.close();
+    }
+    let status = build_yt_auth_status();
+    let _ = app.emit("youtube-auth-updated", status);
+    Ok(())
+}
+
 

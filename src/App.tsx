@@ -73,6 +73,7 @@ import {
   saveCachedTrackLyrics,
   saveEncryptedState,
   saveTrackMetadataToCache,
+  setYoutubeCookieSourceNative,
   verifyVaultRoundtrip,
   type CachedAudioEntryInfo,
   type TrackAssetCacheFlags,
@@ -128,6 +129,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   instancePreset: 'auto',
   monochromeArtwork: false,
   proxyServerUrl: '',
+  youtubeCookieSource: 'auto',
   downloadLimitGb: 2,
   maxCacheLimitGb: 1,
   showCachedInLibrary: true,
@@ -1287,6 +1289,7 @@ export default function App() {
   useEffect(() => {
     if (!vaultReady) return;
     void saveEncryptedState('app_settings_v2', settings);
+    void setYoutubeCookieSourceNative(settings.youtubeCookieSource || 'auto');
   }, [settings, vaultReady]);
 
   useEffect(() => {

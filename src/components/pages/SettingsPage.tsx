@@ -20,10 +20,25 @@ import {
   User as UserIcon,
   X,
 } from 'lucide-react';
+import { listen } from '@tauri-apps/api/event';
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
-import type { ApiStatus, AppSettings, VaultStats } from '../../types/music';
+import {
+  clearYoutubeSigninNative,
+  getYoutubeAuthStatusNative,
+  isTauriRuntime,
+  openYoutubeSigninNative,
+  setYoutubeCookieSourceNative,
+  syncYoutubeWebviewCookiesNative,
+} from '../../lib/vaultBridge';
+import type {
+  ApiStatus,
+  AppSettings,
+  VaultStats,
+  YoutubeAuthStatus,
+  YoutubeCookieSource,
+} from '../../types/music';
 import { formatBytes } from '../../utils/format';
 
 type SettingsSectionId =
@@ -126,7 +141,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'network',
         label: 'Network & Proxy',
         keywords:
-          'network proxy custom server routing preset piped innertube stream bypass',
+          'network proxy custom server routing preset piped innertube stream bypass youtube cookie sign in session browser edge chrome firefox brave bot check',
         icon: Globe,
       },
       {
@@ -159,6 +174,19 @@ const PRESET_OPTIONS: Array<{
   { id: 'piped_private', label: 'Private' },
   { id: 'piped_kavin', label: 'Kavin' },
   { id: 'piped_adminforge', label: 'Ducks' },
+];
+
+const COOKIE_SOURCE_OPTIONS: Array<{
+  id: YoutubeCookieSource;
+  label: string;
+}> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'in_app', label: 'In-App' },
+  { id: 'edge', label: 'Edge' },
+  { id: 'chrome', label: 'Chrome' },
+  { id: 'firefox', label: 'Firefox' },
+  { id: 'brave', label: 'Brave' },
+  { id: 'none', label: 'Off' },
 ];
 
 function ToggleSwitch({
@@ -236,10 +264,58 @@ export function SettingsPage({
   const [proxyDraft, setProxyDraft] = useState(settings.proxyServerUrl || '');
   const [proxyTesting, setProxyTesting] = useState(false);
   const [proxyNotice, setProxyNotice] = useState<string | null>(null);
+  const [ytAuthStatus, setYtAuthStatus] = useState<YoutubeAuthStatus | null>(null);
+  const [ytAuthBusy, setYtAuthBusy] = useState(false);
+  const [ytAuthNotice, setYtAuthNotice] = useState<string | null>(null);
+  const desktopRuntime = isTauriRuntime();
 
   useEffect(() => {
     setProxyDraft(settings.proxyServerUrl || '');
   }, [settings.proxyServerUrl]);
+
+  useEffect(() => {
+    if (!desktopRuntime) return;
+    let active = true;
+    const refreshAuthStatus = () => {
+      void getYoutubeAuthStatusNative().then((st) => {
+        if (active && st) setYtAuthStatus(st);
+      });
+    };
+    refreshAuthStatus();
+
+    let unlisten: (() => void) | undefined;
+    void listen<{
+      connected?: boolean;
+      source?: string;
+      cookie_count?: number;
+      has_in_app_cookies?: boolean;
+    }>('youtube-auth-updated', (event) => {
+      if (!active) return;
+      const p = event.payload;
+      if (p) {
+        setYtAuthStatus({
+          connected: Boolean(p.connected),
+          source: (p.source as YoutubeCookieSource) || settings.youtubeCookieSource || 'auto',
+          cookieCount: Number(p.cookie_count || 0),
+          hasInAppCookies: Boolean(p.has_in_app_cookies),
+        });
+        if (p.connected) {
+          setYtAuthNotice(`YouTube session saved locally (${Number(p.cookie_count || 0)} cookies).`);
+        }
+      } else {
+        refreshAuthStatus();
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+
+    window.addEventListener('focus', refreshAuthStatus);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refreshAuthStatus);
+      unlisten?.();
+    };
+  }, [desktopRuntime, settings.youtubeCookieSource]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -374,6 +450,80 @@ export function SettingsPage({
     } finally {
       window.clearTimeout(timer);
       setProxyTesting(false);
+    }
+  };
+
+  const handleSelectCookieSource = (src: YoutubeCookieSource) => {
+    onUpdateSettings({ youtubeCookieSource: src });
+    if (desktopRuntime) {
+      void setYoutubeCookieSourceNative(src);
+    }
+  };
+
+  const handleOpenYoutubeSignin = async () => {
+    if (!desktopRuntime || ytAuthBusy) return;
+    setYtAuthBusy(true);
+    setYtAuthNotice(null);
+    try {
+      const opened = await openYoutubeSigninNative();
+      if (opened) {
+        setYtAuthNotice(
+          'Finish signing in to YouTube in the popup window, then close it or click Save Session.'
+        );
+      } else {
+        setYtAuthNotice('Unable to open the YouTube sign-in window.');
+      }
+    } finally {
+      setYtAuthBusy(false);
+    }
+  };
+
+  const handleSyncYoutubeSession = async () => {
+    if (!desktopRuntime || ytAuthBusy) return;
+    setYtAuthBusy(true);
+    setYtAuthNotice(null);
+    try {
+      const status = await syncYoutubeWebviewCookiesNative();
+      if (status) {
+        setYtAuthStatus(status);
+        if (status.connected) {
+          if (settings.youtubeCookieSource === 'none') {
+            handleSelectCookieSource('in_app');
+          }
+          setYtAuthNotice(
+            `YouTube session verified & encrypted locally (${status.cookieCount} cookies).`
+          );
+        } else {
+          setYtAuthNotice(
+            'No signed-in YouTube session found yet. Complete sign-in in the popup window first.'
+          );
+        }
+      } else {
+        setYtAuthNotice('Failed reading cookies from the YouTube sign-in window.');
+      }
+    } finally {
+      setYtAuthBusy(false);
+    }
+  };
+
+  const handleClearYoutubeSession = async () => {
+    if (!desktopRuntime || ytAuthBusy) return;
+    setYtAuthBusy(true);
+    setYtAuthNotice(null);
+    try {
+      await clearYoutubeSigninNative();
+      const status = await getYoutubeAuthStatusNative();
+      setYtAuthStatus(
+        status || {
+          connected: false,
+          source: settings.youtubeCookieSource || 'auto',
+          cookieCount: 0,
+          hasInAppCookies: false,
+        }
+      );
+      setYtAuthNotice('Cleared local YouTube sign-in cookies.');
+    } finally {
+      setYtAuthBusy(false);
     }
   };
 
@@ -1389,6 +1539,89 @@ export function SettingsPage({
                   <p className="text-xs text-zinc-300 flex items-center gap-2">
                     <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
                     <span>{proxyNotice}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-white">YouTube Cookie Source</p>
+                  <p className="text-xs text-zinc-400 mt-0.5">
+                    {desktopRuntime
+                      ? 'Authenticate desktop playback & downloads when a VPN or IP triggers a bot check'
+                      : 'Browser cookie authentication applies in the Windows desktop app; web playback uses your Custom Proxy URL'}
+                  </p>
+                </div>
+                <div className="inline-flex flex-wrap p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                  {COOKIE_SOURCE_OPTIONS.map((opt) => {
+                    const active = (settings.youtubeCookieSource || 'auto') === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleSelectCookieSource(opt.id)}
+                        className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#2A2A2A] text-white font-medium'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="px-1 py-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-4 flex-wrap">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-white">In-App YouTube Sign-In</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      {desktopRuntime
+                        ? ytAuthStatus?.connected
+                          ? `Signed in (${ytAuthStatus.cookieCount} session cookies encrypted locally in your vault)`
+                          : 'Sign in directly inside Luna Music — session cookies stay encrypted on this device and are never uploaded'
+                        : 'Available in the Windows desktop app. Web browsers isolate YouTube cookies from web apps.'}
+                    </p>
+                  </div>
+
+                  {desktopRuntime && (
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      <button
+                        type="button"
+                        disabled={ytAuthBusy}
+                        onClick={() => void handleOpenYoutubeSignin()}
+                        className="h-9 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        {ytAuthStatus?.connected ? 'Re-authenticate' : 'Sign in to YouTube'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={ytAuthBusy}
+                        onClick={() => void handleSyncYoutubeSession()}
+                        className="h-9 px-3.5 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-50 text-xs font-medium text-zinc-200 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        Save Session
+                      </button>
+                      {ytAuthStatus?.connected && (
+                        <button
+                          type="button"
+                          disabled={ytAuthBusy}
+                          onClick={() => void handleClearYoutubeSession()}
+                          className="h-9 px-3 rounded-lg border border-white/10 hover:bg-white/5 disabled:opacity-50 text-xs text-zinc-300 hover:text-white whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          Disconnect
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {ytAuthNotice && (
+                  <p className="text-xs text-zinc-300 flex items-center gap-2">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-white shrink-0" />
+                    <span>{ytAuthNotice}</span>
                   </p>
                 )}
               </div>

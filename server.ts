@@ -1,9 +1,14 @@
 import 'dotenv/config';
+import { execFile } from 'child_process';
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -672,7 +677,11 @@ async function fetchYtMusicSearch(
   };
 }
 
-function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string | null): boolean {
+function isAllowedUpstreamAudioUrl(
+  candidateUrl: string,
+  configuredBase: string | null,
+  extraAllowedOrigin?: string | null
+): boolean {
   try {
     const parsed = new URL(candidateUrl);
     if (parsed.protocol !== 'https:') return false;
@@ -692,6 +701,10 @@ function isAllowedUpstreamAudioUrl(candidateUrl: string, configuredBase: string 
     if (configuredBase) {
       const baseHost = new URL(configuredBase).hostname.toLowerCase();
       if (host === baseHost) return true;
+    }
+    if (extraAllowedOrigin) {
+      const extraHost = new URL(extraAllowedOrigin).hostname.toLowerCase();
+      if (host === extraHost) return true;
     }
     return false;
   } catch {
@@ -721,26 +734,365 @@ interface ResolvedStreamInfo {
 }
 
 const RESOLVED_STREAM_CACHE = new Map<string, { info: ResolvedStreamInfo; expiresAt: number }>();
+const RESOLVED_STREAM_IN_FLIGHT = new Map<string, Promise<ResolvedStreamInfo>>();
 
-async function resolveNewpipeStream(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
-  const cacheKey = `${videoId}:${preset}`;
-  const cached = RESOLVED_STREAM_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now() && cached.info.audioUrl) {
-    return cached.info;
-  }
+const SERVER_AUDIO_BUFFER_CACHE = new Map<
+  string,
+  { buffer: Buffer; mimeType: string; expiresAt: number }
+>();
 
-  const info = await resolveNewpipeStreamUncached(videoId, preset);
-  if (info.audioUrl) {
-    if (RESOLVED_STREAM_CACHE.size >= 100) {
-      const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
-      if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
-    }
-    RESOLVED_STREAM_CACHE.set(cacheKey, { info, expiresAt: Date.now() + 10 * 60 * 1000 });
+function cacheServerAudioBuffer(videoId: string, buffer: Buffer, mimeType: string) {
+  if (SERVER_AUDIO_BUFFER_CACHE.size >= 6 && !SERVER_AUDIO_BUFFER_CACHE.has(videoId)) {
+    const oldestKey = SERVER_AUDIO_BUFFER_CACHE.keys().next().value;
+    if (oldestKey) SERVER_AUDIO_BUFFER_CACHE.delete(oldestKey);
   }
-  return info;
+  SERVER_AUDIO_BUFFER_CACHE.set(videoId, {
+    buffer,
+    mimeType,
+    expiresAt: Date.now() + 15 * 60 * 1000,
+  });
 }
 
-async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): Promise<ResolvedStreamInfo> {
+function getCachedServerAudioBuffer(videoId: string): { buffer: Buffer; mimeType: string } | null {
+  const entry = SERVER_AUDIO_BUFFER_CACHE.get(videoId);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    SERVER_AUDIO_BUFFER_CACHE.delete(videoId);
+    return null;
+  }
+  return { buffer: entry.buffer, mimeType: entry.mimeType };
+}
+
+function sniffAudioBufferMime(buf: Buffer, fallback = 'audio/mp4'): string {
+  if (buf.length >= 12 && buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70) {
+    return 'audio/mp4';
+  }
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return 'audio/webm';
+  }
+  if (buf.length >= 4 && buf[0] === 0x4f && buf[1] === 0x67 && buf[2] === 0x67 && buf[3] === 0x53) {
+    return 'audio/ogg';
+  }
+  return fallback;
+}
+
+function resolveYtdlpCommand(): { cmd: string; prefixArgs: string[] } | null {
+  const localScript = path.resolve(__dirname, 'yt-dlp');
+  if (fs.existsSync(localScript)) {
+    const pythonCmd = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : 'python3';
+    return { cmd: pythonCmd, prefixArgs: [localScript] };
+  }
+  const localExe = path.resolve(__dirname, 'yt-dlp.exe');
+  if (fs.existsSync(localExe)) {
+    return { cmd: localExe, prefixArgs: [] };
+  }
+  return null;
+}
+
+async function resolveViaServerYtdlp(
+  videoId: string,
+  preferBufferedAudio = false
+): Promise<ResolvedStreamInfo | null> {
+  if (!VIDEO_ID_RE.test(videoId)) return null;
+  const runner = resolveYtdlpCommand();
+  if (!runner) return null;
+
+  const existingBuf = getCachedServerAudioBuffer(videoId);
+  if (existingBuf) {
+    return {
+      videoId,
+      title: 'Track',
+      uploader: 'YouTube Music',
+      durationSeconds: 0,
+      thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+      audioUrl: `buffer://${videoId}`,
+      mimeType: existingBuf.mimeType,
+      bitrate: 128000,
+      playbackMode: 'direct',
+      provider: 'yt-dlp_buffer',
+    };
+  }
+
+  const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const jsRuntimeArgs = process.execPath
+    ? ['--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github']
+    : [];
+  // Strictly select audio-only streams; trailing /best must be omitted so HLS 1080p video is never picked
+  const formatSelector =
+    'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio';
+
+  let fallbackMeta: {
+    title?: string;
+    uploader?: string;
+    durationSeconds?: number;
+    thumbnail?: string;
+    bitrate?: number;
+  } = {};
+
+  if (!preferBufferedAudio) {
+    const extractAttempts: string[][] = [
+      [],
+      ['--extractor-args', 'youtube:player_client=web_embedded,web,mweb,tv_simply'],
+    ];
+    for (const extraArgs of extractAttempts) {
+      try {
+        const { stdout } = await execFileAsync(
+          runner.cmd,
+          [
+            ...runner.prefixArgs,
+            '--no-playlist',
+            '--no-warnings',
+            '-4',
+            '--socket-timeout',
+            '12',
+            ...jsRuntimeArgs,
+            ...extraArgs,
+            '-f',
+            formatSelector,
+            '--dump-single-json',
+            watchUrl,
+          ],
+          { timeout: 25000, maxBuffer: 8 * 1024 * 1024 }
+        );
+        const parsed = JSON.parse(stdout) as {
+          title?: string;
+          uploader?: string;
+          channel?: string;
+          duration?: number;
+          thumbnail?: string;
+          url?: string;
+          ext?: string;
+          abr?: number;
+          http_headers?: Record<string, string>;
+          requested_formats?: Array<{ url?: string; ext?: string; abr?: number }>;
+        };
+        fallbackMeta = {
+          title: parsed.title,
+          uploader: parsed.uploader || parsed.channel,
+          durationSeconds: Number(parsed.duration || 0),
+          thumbnail: parsed.thumbnail,
+          bitrate: Math.round((parsed.abr || 128) * 1000),
+        };
+        const audioFmt =
+          parsed.requested_formats?.find((f) => f.url && f.ext !== 'mp4') ||
+          parsed.requested_formats?.[0];
+        const targetUrl = parsed.url || audioFmt?.url;
+        const ua = parsed.http_headers?.['User-Agent'];
+        if (
+          targetUrl &&
+          isAllowedUpstreamAudioUrl(targetUrl, null) &&
+          (await probeUpstreamAudioCandidate(targetUrl, ua))
+        ) {
+          const ext = (parsed.ext || audioFmt?.ext || '').toLowerCase();
+          const mimeType = ext === 'webm' || ext === 'opus' ? 'audio/webm' : 'audio/mp4';
+          return {
+            videoId,
+            title: parsed.title || 'Track',
+            uploader: parsed.uploader || parsed.channel || 'YouTube Music',
+            durationSeconds: Number(parsed.duration || 0),
+            thumbnail: parsed.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            audioUrl: targetUrl,
+            mimeType,
+            bitrate: Math.round((parsed.abr || audioFmt?.abr || 128) * 1000),
+            playbackMode: 'direct',
+            provider: 'yt-dlp_url',
+            candidates: [{ url: targetUrl, mimeType, bitrate: 128000, userAgent: ua }],
+          };
+        }
+        break;
+      } catch {
+        // try next extractor profile or fall through to staged buffer download
+      }
+    }
+  }
+
+  const downloadAttempts: string[][] = [
+    [],
+    ['--extractor-args', 'youtube:player_client=web_embedded,web,mweb,tv_simply'],
+  ];
+
+  const tmpDir = path.join(os.tmpdir(), `luna-ytdlp-${videoId}-${Date.now()}`);
+  try {
+    fs.mkdirSync(tmpDir, { recursive: true });
+    const outTpl = path.join(tmpDir, `${videoId}.%(ext)s`);
+
+    for (const extraArgs of downloadAttempts) {
+      try {
+        await execFileAsync(
+          runner.cmd,
+          [
+            ...runner.prefixArgs,
+            '--no-playlist',
+            '--no-mtime',
+            '--no-part',
+            '--no-warnings',
+            '--write-info-json',
+            '-4',
+            '--socket-timeout',
+            '15',
+            '--max-filesize',
+            '48M',
+            ...jsRuntimeArgs,
+            ...extraArgs,
+            '-f',
+            formatSelector,
+            '-o',
+            outTpl,
+            watchUrl,
+          ],
+          { timeout: 55000, maxBuffer: 4 * 1024 * 1024 }
+        );
+
+        const infoJsonPath = path.join(tmpDir, `${videoId}.info.json`);
+        if (fs.existsSync(infoJsonPath)) {
+          try {
+            const infoMeta = JSON.parse(fs.readFileSync(infoJsonPath, 'utf8')) as {
+              title?: string;
+              uploader?: string;
+              channel?: string;
+              duration?: number;
+              thumbnail?: string;
+              abr?: number;
+            };
+            fallbackMeta = {
+              title: infoMeta.title || fallbackMeta.title,
+              uploader: infoMeta.uploader || infoMeta.channel || fallbackMeta.uploader,
+              durationSeconds: Number(infoMeta.duration || fallbackMeta.durationSeconds || 0),
+              thumbnail: infoMeta.thumbnail || fallbackMeta.thumbnail,
+              bitrate: Math.round((infoMeta.abr || 128) * 1000),
+            };
+          } catch {
+            // ignore metadata parse error
+          }
+        }
+
+        const files = fs
+          .readdirSync(tmpDir)
+          .filter(
+            (name) =>
+              !name.endsWith('.part') &&
+              !name.endsWith('.ytdl') &&
+              !name.endsWith('.json') &&
+              !name.endsWith('.temp')
+          );
+        for (const fileName of files) {
+          const fullPath = path.join(tmpDir, fileName);
+          const stat = fs.statSync(fullPath);
+          if (stat.isFile() && stat.size >= 16384 && stat.size <= 55 * 1024 * 1024) {
+            const buffer = fs.readFileSync(fullPath);
+            const mimeType = sniffAudioBufferMime(
+              buffer,
+              fileName.endsWith('.webm') || fileName.endsWith('.opus') ? 'audio/webm' : 'audio/mp4'
+            );
+            cacheServerAudioBuffer(videoId, buffer, mimeType);
+            return {
+              videoId,
+              title: fallbackMeta.title || 'Track',
+              uploader: fallbackMeta.uploader || 'YouTube Music',
+              durationSeconds: fallbackMeta.durationSeconds || 0,
+              thumbnail: fallbackMeta.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              audioUrl: `buffer://${videoId}`,
+              mimeType,
+              bitrate: fallbackMeta.bitrate || 128000,
+              playbackMode: 'direct',
+              provider: 'yt-dlp_buffer',
+            };
+          }
+        }
+      } catch {
+        // retry next extractor profile
+      }
+    }
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+
+  return null;
+}
+
+async function resolveNewpipeStream(
+  videoId: string,
+  preset = 'auto',
+  forceFallback = false
+): Promise<ResolvedStreamInfo> {
+  const cacheKey = `${videoId}:${preset}`;
+  if (!forceFallback) {
+    const cached = RESOLVED_STREAM_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now() && cached.info.audioUrl) {
+      return cached.info;
+    }
+  }
+
+  const inFlightKey = `${cacheKey}:${forceFallback ? 'fb' : 'std'}`;
+  const existingFlight = RESOLVED_STREAM_IN_FLIGHT.get(inFlightKey);
+  if (existingFlight) {
+    return existingFlight;
+  }
+
+  const task = (async () => {
+    const info = await resolveNewpipeStreamUncached(videoId, preset, forceFallback);
+    if (info.audioUrl) {
+      if (RESOLVED_STREAM_CACHE.size >= 100) {
+        const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
+        if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
+      }
+      RESOLVED_STREAM_CACHE.set(cacheKey, { info, expiresAt: Date.now() + 10 * 60 * 1000 });
+    }
+    return info;
+  })();
+
+  RESOLVED_STREAM_IN_FLIGHT.set(inFlightKey, task);
+  try {
+    return await task;
+  } finally {
+    RESOLVED_STREAM_IN_FLIGHT.delete(inFlightKey);
+  }
+}
+
+async function probeUpstreamAudioCandidate(
+  url: string,
+  userAgent?: string,
+  attachWebOrigin = false
+): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = {
+      Accept: '*/*',
+      Range: 'bytes=0-65535',
+      'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
+    };
+    if (attachWebOrigin) {
+      headers['Origin'] = 'https://www.youtube.com';
+      headers['Referer'] = 'https://www.youtube.com/';
+    }
+    const resp = await fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok && resp.status !== 206) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return buf.byteLength >= 128;
+  } catch {
+    return false;
+  }
+}
+
+async function resolveNewpipeStreamUncached(
+  videoId: string,
+  preset = 'auto',
+  forceFallback = false
+): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
   const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
 
@@ -774,7 +1126,10 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
         .filter((s) => {
           if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
           const mime = (s.mimeType || '').toLowerCase();
-          return (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) && isAllowedUpstreamAudioUrl(s.url, configuredBase);
+          return (
+            (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) &&
+            isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
+          );
         })
         .sort((a, b) => {
           const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
@@ -783,7 +1138,7 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
         });
 
       const best = streams[0];
-      if (best?.url) {
+      if (best?.url && (await probeUpstreamAudioCandidate(best.url))) {
         const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
         const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
         return {
@@ -950,125 +1305,294 @@ async function resolveNewpipeStreamUncached(videoId: string, preset = 'auto'): P
     },
   ];
 
-  try {
-    const resolved = await Promise.any(
-      innertubeClients.map(async (ic) => {
-        const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
-        const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
-        const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
+  if (!forceFallback) {
+    try {
+      const resolved = await Promise.any(
+        innertubeClients.map(async (ic) => {
+          const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
+          const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
+          const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
 
-        let clientVisitorData = '';
-        try {
-          const vdHeaders: Record<string, string> = {
+          let clientVisitorData = '';
+          try {
+            const vdHeaders: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'User-Agent': ic.ua,
+              'X-Goog-Api-Format-Version': '2',
+            };
+            if (useMusicHost) {
+              vdHeaders['Origin'] = 'https://music.youtube.com';
+              vdHeaders['Referer'] = 'https://music.youtube.com/';
+            }
+            const vdResp = await fetch(
+              `${apiOrigin}/youtubei/v1/visitor_id?${keyQuery}`,
+              {
+                method: 'POST',
+                headers: vdHeaders,
+                body: JSON.stringify({
+                  context: { client: { ...ic.client, hl: 'en', gl: 'US' } },
+                }),
+                signal: AbortSignal.timeout(3000),
+              }
+            );
+            if (vdResp.ok) {
+              const vdJson = (await vdResp.json()) as { responseContext?: { visitorData?: string } };
+              clientVisitorData = vdJson.responseContext?.visitorData || '';
+            }
+          } catch {
+            // optional
+          }
+
+          const headers: Record<string, string> = {
             'Content-Type': 'application/json',
             'User-Agent': ic.ua,
             'X-Goog-Api-Format-Version': '2',
+            'X-YouTube-Client-Name': ic.id,
+            'X-YouTube-Client-Version': ic.version,
           };
           if (useMusicHost) {
-            vdHeaders['Origin'] = 'https://music.youtube.com';
-            vdHeaders['Referer'] = 'https://music.youtube.com/';
+            headers['Origin'] = 'https://music.youtube.com';
+            headers['Referer'] = 'https://music.youtube.com/';
           }
-          const vdResp = await fetch(
-            `${apiOrigin}/youtubei/v1/visitor_id?${keyQuery}`,
+          if (clientVisitorData) headers['X-Goog-Visitor-Id'] = clientVisitorData;
+
+          const resp = await fetch(
+            `${apiOrigin}/youtubei/v1/player?${keyQuery}`,
             {
               method: 'POST',
-              headers: vdHeaders,
+              headers,
               body: JSON.stringify({
-                context: { client: { ...ic.client, hl: 'en', gl: 'US' } },
+                context: {
+                  client: {
+                    ...ic.client,
+                    hl: 'en',
+                    gl: 'US',
+                    ...(clientVisitorData ? { visitorData: clientVisitorData } : {}),
+                  },
+                },
+                videoId,
+                contentCheckOk: true,
+                racyCheckOk: true,
               }),
-              signal: AbortSignal.timeout(3000),
+              signal: AbortSignal.timeout(5000),
             }
           );
-          if (vdResp.ok) {
-            const vdJson = (await vdResp.json()) as { responseContext?: { visitorData?: string } };
-            clientVisitorData = vdJson.responseContext?.visitorData || '';
-          }
-        } catch {
-          // optional
-        }
-
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'User-Agent': ic.ua,
-          'X-Goog-Api-Format-Version': '2',
-          'X-YouTube-Client-Name': ic.id,
-          'X-YouTube-Client-Version': ic.version,
-        };
-        if (useMusicHost) {
-          headers['Origin'] = 'https://music.youtube.com';
-          headers['Referer'] = 'https://music.youtube.com/';
-        }
-        if (clientVisitorData) headers['X-Goog-Visitor-Id'] = clientVisitorData;
-
-        const resp = await fetch(
-          `${apiOrigin}/youtubei/v1/player?${keyQuery}`,
-          {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              context: {
-                client: {
-                  ...ic.client,
-                  hl: 'en',
-                  gl: 'US',
-                  ...(clientVisitorData ? { visitorData: clientVisitorData } : {}),
-                },
-              },
-              videoId,
-              contentCheckOk: true,
-              racyCheckOk: true,
-            }),
-            signal: AbortSignal.timeout(5000),
-          }
-        );
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const pj = (await resp.json()) as {
-          playabilityStatus?: { status?: string };
-          videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
-          streamingData?: {
-            adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const pj = (await resp.json()) as {
+            playabilityStatus?: { status?: string };
+            videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
+            streamingData?: {
+              adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
+            };
           };
+          const audio = (pj.streamingData?.adaptiveFormats || [])
+            .filter((f) => {
+              if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
+              const mime = (f.mimeType || '').toLowerCase();
+              return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+            })
+            .sort((a, b) => {
+              const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
+              const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
+              if (isMp4A !== isMp4B) return isMp4B ? 1 : -1;
+              return (b.bitrate || 0) - (a.bitrate || 0);
+            });
+
+          let verifiedBest: (typeof audio)[number] | null = null;
+          for (const cand of audio.slice(0, 2)) {
+            if (cand.url && (await probeUpstreamAudioCandidate(cand.url, ic.ua))) {
+              verifiedBest = cand;
+              break;
+            }
+          }
+          if (!verifiedBest?.url) throw new Error('Audio stream blocked (403/timeout)');
+          const isWebm = (verifiedBest.mimeType || '').includes('webm') || (verifiedBest.mimeType || '').includes('opus');
+          const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
+          return {
+            videoId,
+            title: pj.videoDetails?.title || 'Unknown Track',
+            uploader: pj.videoDetails?.author || 'Unknown Artist',
+            durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
+            thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            audioUrl: verifiedBest.url,
+            mimeType: resolvedMime,
+            bitrate: verifiedBest.bitrate || 128000,
+            playbackMode: 'direct' as const,
+            provider: ic.name,
+            candidates: audio.slice(0, 4).map((f) => ({
+              url: f.url!,
+              mimeType: (f.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+              bitrate: f.bitrate || 128000,
+              userAgent: ic.ua,
+            })),
+          };
+        })
+      );
+      return resolved;
+    } catch {
+      // fallback to public Piped + Invidious mirrors before yt-dlp / embed
+    }
+  }
+
+  // Fallback across public Piped & Invidious mirrors (including Invidious ?local=true proxy endpoints)
+  const publicPipedNodes = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ].filter((u) => !candidates.some((c) => c.url === u));
+
+  const publicInvidiousNodes = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be',
+  ];
+
+  try {
+    return await Promise.any([
+      ...publicPipedNodes.map(async (nodeUrl) => {
+        const resp = await fetch(`${nodeUrl}/streams/${videoId}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(5500),
+        });
+        if (!resp.ok) throw new Error('Piped HTTP error');
+        const json = (await resp.json()) as {
+          title?: string;
+          uploader?: string;
+          duration?: number;
+          thumbnailUrl?: string;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
         };
-        const audio = (pj.streamingData?.adaptiveFormats || [])
-          .filter((f) => {
-            if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
-            const mime = (f.mimeType || '').toLowerCase();
-            return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+        const streams = (json.audioStreams || [])
+          .filter((s) => {
+            if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
+            const mime = (s.mimeType || '').toLowerCase();
+            return (
+              (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
+              isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
+            );
           })
           .sort((a, b) => {
-            const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
-            const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
-            if (isMp4A !== isMp4B) return isMp4B ? 1 : -1;
-            return (b.bitrate || 0) - (a.bitrate || 0);
+            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
           });
+        for (const cand of streams.slice(0, 2)) {
+          if (cand.url && (await probeUpstreamAudioCandidate(cand.url))) {
+            const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
+            return {
+              videoId,
+              title: json.title || 'Unknown Track',
+              uploader: json.uploader || 'Unknown Artist',
+              durationSeconds: json.duration || 0,
+              thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              audioUrl: cand.url,
+              mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+              bitrate: cand.bitrate || 128000,
+              playbackMode: 'direct' as const,
+              provider: nodeUrl,
+              candidates: streams.slice(0, 4).map((s) => ({
+                url: s.url!,
+                mimeType: (s.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+                bitrate: s.bitrate || 128000,
+              })),
+            };
+          }
+        }
+        throw new Error('Piped streams unusable');
+      }),
+      ...publicInvidiousNodes.map(async (nodeUrl) => {
+        let title = 'Unknown Track';
+        let uploader = 'Unknown Artist';
+        let durationSeconds = 0;
+        const streams: Array<{ url: string; type: string; bitrate: number }> = [];
 
-        const best = audio[0];
-        if (!best?.url) throw new Error('No direct audio URL');
-        const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
-        const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
-        return {
-          videoId,
-          title: pj.videoDetails?.title || 'Unknown Track',
-          uploader: pj.videoDetails?.author || 'Unknown Artist',
-          durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
-          thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
-          audioUrl: best.url,
-          mimeType: resolvedMime,
-          bitrate: best.bitrate || 128000,
-          playbackMode: 'direct' as const,
-          provider: ic.name,
-          candidates: audio.slice(0, 4).map((f) => ({
-            url: f.url!,
-            mimeType: (f.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
-            bitrate: f.bitrate || 128000,
-            userAgent: ic.ua,
-          })),
-        };
-      })
-    );
-    return resolved;
+        try {
+          const resp = await fetch(`${nodeUrl}/api/v1/videos/${videoId}`, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(5500),
+          });
+          if (resp.ok) {
+            const json = (await resp.json()) as {
+              title?: string;
+              author?: string;
+              lengthSeconds?: number;
+              adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string | number }>;
+            };
+            if (json.title) title = json.title;
+            if (json.author) uploader = json.author;
+            durationSeconds = Number(json.lengthSeconds || 0);
+            const rawFormats = (json.adaptiveFormats || [])
+              .filter((f) => {
+                if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
+                const mime = (f.type || '').toLowerCase();
+                return (
+                  (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
+                  isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
+                );
+              })
+              .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+            for (const rf of rawFormats.slice(0, 3)) {
+              if (rf.url) {
+                streams.push({
+                  url: rf.url,
+                  type: rf.type || 'audio/mp4',
+                  bitrate: Number(rf.bitrate || 128000),
+                });
+              }
+            }
+          }
+        } catch {
+          // still probe Invidious ?local=true server-proxied endpoints below
+        }
+
+        // Always append server-proxied Invidious URLs (?local=true) so IP-locked CDN links never cause 403
+        streams.push(
+          {
+            url: `${nodeUrl}/latest_version?id=${videoId}&itag=140&local=true`,
+            type: 'audio/mp4',
+            bitrate: 128000,
+          },
+          {
+            url: `${nodeUrl}/latest_version?id=${videoId}&itag=251&local=true`,
+            type: 'audio/webm',
+            bitrate: 160000,
+          }
+        );
+
+        for (const cand of streams) {
+          if (isAllowedUpstreamAudioUrl(cand.url, configuredBase, nodeUrl) && (await probeUpstreamAudioCandidate(cand.url))) {
+            const isWebm = cand.type.includes('webm') || cand.type.includes('opus');
+            return {
+              videoId,
+              title,
+              uploader,
+              durationSeconds,
+              thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+              audioUrl: cand.url,
+              mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+              bitrate: cand.bitrate || 128000,
+              playbackMode: 'direct' as const,
+              provider: nodeUrl,
+              candidates: streams.map((s) => ({
+                url: s.url,
+                mimeType: s.type.includes('webm') || s.type.includes('opus') ? 'audio/webm' : 'audio/mp4',
+                bitrate: s.bitrate || 128000,
+              })),
+            };
+          }
+        }
+        throw new Error('Invidious streams unusable');
+      }),
+    ]);
   } catch {
-    // fallback to embed
+    // fallback to server-side yt-dlp
+  }
+
+  // Server-side yt-dlp resolver (extracts playable URL or buffers audio directly when all CDN probes fail)
+  const ytdlpInfo = await resolveViaServerYtdlp(videoId, forceFallback);
+  if (ytdlpInfo) {
+    return ytdlpInfo;
   }
 
   // Fallback: fetch track metadata from oEmbed so UI never stores or invents fake track data
@@ -1109,8 +1633,12 @@ async function createApp() {
 
   app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Range');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, Range, Access-Control-Request-Private-Network'
+    );
     res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
     if (req.method === 'OPTIONS') {
       return res.status(204).end();
@@ -3201,10 +3729,11 @@ async function createApp() {
   app.get('/api/newpipe/streams/:videoId', async (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const forceFallback = req.query.fallback === '1' || req.query.fallback === 'true';
     if (!VIDEO_ID_RE.test(videoId)) {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
-    const info = await resolveNewpipeStream(videoId, preset);
+    const info = await resolveNewpipeStream(videoId, preset, forceFallback);
     res.json({
       videoId: info.videoId,
       title: info.title,
@@ -3215,23 +3744,73 @@ async function createApp() {
       bitrate: info.bitrate,
       playbackMode: info.playbackMode,
       provider: info.provider,
-      streamProxyUrl: info.audioUrl ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}` : null,
+      streamProxyUrl: info.audioUrl
+        ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`
+        : null,
     });
   });
 
   app.get('/api/newpipe/stream-audio/:videoId', async (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const forceFallback = req.query.fallback === '1' || req.query.fallback === 'true';
     if (!VIDEO_ID_RE.test(videoId)) {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
 
-    const info = await resolveNewpipeStream(videoId, preset);
+    const serveBufferedAudio = (buf: Buffer, mimeType: string) => {
+      const total = buf.byteLength;
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', mimeType);
+
+      const rangeHdr = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+      const rangeMatch = rangeHdr.match(/^bytes=(\d+)-(\d*)$/i);
+      if (rangeMatch) {
+        const start = Number(rangeMatch[1]);
+        const end = rangeMatch[2] ? Math.min(Number(rangeMatch[2]), total - 1) : total - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || end < start) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${total}`);
+          return res.end();
+        }
+        const slice = buf.subarray(start, end + 1);
+        res.status(206);
+        res.setHeader('Content-Length', String(slice.byteLength));
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+        return res.end(slice);
+      }
+
+      res.status(200);
+      res.setHeader('Content-Length', String(total));
+      return res.end(buf);
+    };
+
+    const cachedBufEarly = getCachedServerAudioBuffer(videoId);
+    if (cachedBufEarly) {
+      return serveBufferedAudio(cachedBufEarly.buffer, cachedBufEarly.mimeType);
+    }
+
+    const info = await resolveNewpipeStream(videoId, preset, forceFallback);
     if (!info.audioUrl) {
       return res.status(424).json({
         code: 'STREAM_REQUIRES_NEWPIPE_INSTANCE',
-        message: 'Direct raw audio extraction was blocked by upstream YouTube from this server IP. Configure NEWPIPE_API_URL in server environment or run via Tauri on Windows desktop.',
+        message: 'Direct raw audio extraction was blocked by upstream YouTube from this server IP.',
       });
+    }
+
+    if (info.audioUrl.startsWith('buffer://')) {
+      let cachedBuf = getCachedServerAudioBuffer(videoId);
+      if (!cachedBuf) {
+        await resolveViaServerYtdlp(videoId, true);
+        cachedBuf = getCachedServerAudioBuffer(videoId);
+      }
+      if (cachedBuf) {
+        return serveBufferedAudio(cachedBuf.buffer, cachedBuf.mimeType);
+      }
+      return res.status(502).json({ error: 'Buffered audio stream unavailable' });
     }
 
     const candidatesToTry =
@@ -3268,24 +3847,34 @@ async function createApp() {
             'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
             Range: req.headers.range,
           };
-          const resp = await fetch(candidate.url, {
-            headers: upstreamHeaders,
-            signal: AbortSignal.timeout(45000),
-          });
-          if (resp.ok || resp.status === 206) {
-            upstream = resp;
-            break;
+          try {
+            const resp = await fetch(candidate.url, {
+              headers: upstreamHeaders,
+              signal: AbortSignal.timeout(45000),
+            });
+            if (resp.ok || resp.status === 206) {
+              upstream = resp;
+              break;
+            }
+            lastStatus = resp.status;
+            await resp.body?.cancel().catch(() => {});
+          } catch {
+            // try next candidate
           }
-          lastStatus = resp.status;
-          await resp.body?.cancel().catch(() => {});
         }
 
         if (!upstream) {
+          const ytdlpFallback = await resolveViaServerYtdlp(videoId, true);
+          if (ytdlpFallback?.audioUrl?.startsWith('buffer://')) {
+            const bufEntry = getCachedServerAudioBuffer(videoId);
+            if (bufEntry) return serveBufferedAudio(bufEntry.buffer, bufEntry.mimeType);
+          }
           return res.status(502).json({ error: `Upstream audio returned HTTP ${lastStatus}` });
         }
 
         res.status(upstream.status);
         res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Private-Network', 'true');
         res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
         const passHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
         for (const h of passHeaders) {
@@ -3318,23 +3907,32 @@ async function createApp() {
       let lastStatus = 502;
 
       for (const candidate of candidatesToTry) {
-        const resp = await fetch(candidate.url, {
-          headers: {
-            'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            Range: `bytes=0-${PROBE_END}`,
-          },
-          signal: AbortSignal.timeout(20000),
-        });
-        if (resp.ok || resp.status === 206) {
-          matchedCandidate = candidate;
-          probeResp = resp;
-          break;
+        try {
+          const resp = await fetch(candidate.url, {
+            headers: {
+              'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+              Range: `bytes=0-${PROBE_END}`,
+            },
+            signal: AbortSignal.timeout(20000),
+          });
+          if (resp.ok || resp.status === 206) {
+            matchedCandidate = candidate;
+            probeResp = resp;
+            break;
+          }
+          lastStatus = resp.status;
+          await resp.body?.cancel().catch(() => {});
+        } catch {
+          // try next candidate
         }
-        lastStatus = resp.status;
-        await resp.body?.cancel().catch(() => {});
       }
 
       if (!probeResp || !matchedCandidate) {
+        const ytdlpFallback = await resolveViaServerYtdlp(videoId, true);
+        if (ytdlpFallback?.audioUrl?.startsWith('buffer://')) {
+          const bufEntry = getCachedServerAudioBuffer(videoId);
+          if (bufEntry) return serveBufferedAudio(bufEntry.buffer, bufEntry.mimeType);
+        }
         return res.status(502).json({ error: `Upstream audio returned HTTP ${lastStatus}` });
       }
 

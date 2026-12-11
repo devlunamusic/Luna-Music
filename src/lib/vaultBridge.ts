@@ -6,6 +6,8 @@ import type {
   LyricsProviderId,
   Track,
   VaultStats,
+  YoutubeAuthStatus,
+  YoutubeCookieSource,
 } from '../types/music';
 import { getArtistImage, getStreamAudioBlob } from './apiClient';
 
@@ -1744,7 +1746,135 @@ export async function getCachedAssetsForTracks(
   return result;
 }
 
+export async function resolveNativeStreamInfo(
+  trackId: string,
+  preset: AppSettings['instancePreset'] = 'auto',
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  customProxyUrl?: string,
+  forceFallback = false
+): Promise<{
+  playbackMode: 'direct' | 'embed';
+  streamProxyUrl: string | null;
+  mimeType: string;
+  durationSeconds: number;
+  provider: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  const cleanId = assertValidId(trackId);
+  try {
+    const res = await invoke<{
+      playback_mode: string;
+      stream_url: string | null;
+      mime_type: string;
+      duration_seconds: number;
+      provider: string;
+    }>('vault_resolve_stream_info', {
+      trackId: cleanId,
+      preset,
+      audioQuality,
+      customProxyUrl: customProxyUrl || null,
+      forceFallback,
+    });
+    if (res?.playback_mode === 'direct' && res.stream_url) {
+      return {
+        playbackMode: 'direct',
+        streamProxyUrl: res.stream_url,
+        mimeType: res.mime_type || 'audio/mp4',
+        durationSeconds: Number(res.duration_seconds || 0),
+        provider: res.provider || 'native_stream',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
+const VALID_COOKIE_SOURCES: YoutubeCookieSource[] = [
+  'auto',
+  'in_app',
+  'edge',
+  'chrome',
+  'firefox',
+  'brave',
+  'none',
+];
 
+function normalizeCookieSource(raw?: string | null): YoutubeCookieSource {
+  return VALID_COOKIE_SOURCES.includes(raw as YoutubeCookieSource)
+    ? (raw as YoutubeCookieSource)
+    : 'auto';
+}
 
+export async function getYoutubeAuthStatusNative(): Promise<YoutubeAuthStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{
+      connected: boolean;
+      source: string;
+      cookie_count: number;
+      has_in_app_cookies: boolean;
+    }>('vault_get_youtube_auth_status');
+    return {
+      connected: Boolean(res.connected),
+      source: normalizeCookieSource(res.source),
+      cookieCount: Number(res.cookie_count || 0),
+      hasInAppCookies: Boolean(res.has_in_app_cookies),
+    };
+  } catch {
+    return null;
+  }
+}
 
+export async function setYoutubeCookieSourceNative(
+  source: YoutubeCookieSource
+): Promise<YoutubeCookieSource> {
+  const safe = normalizeCookieSource(source);
+  if (!isTauriRuntime()) return safe;
+  try {
+    const res = await invoke<string>('vault_set_youtube_cookie_source', { source: safe });
+    return normalizeCookieSource(res);
+  } catch {
+    return safe;
+  }
+}
+
+export async function openYoutubeSigninNative(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    await invoke('vault_open_youtube_signin');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncYoutubeWebviewCookiesNative(): Promise<YoutubeAuthStatus | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    const res = await invoke<{
+      connected: boolean;
+      source: string;
+      cookie_count: number;
+      has_in_app_cookies: boolean;
+    }>('vault_sync_youtube_webview_cookies');
+    return {
+      connected: Boolean(res.connected),
+      source: normalizeCookieSource(res.source),
+      cookieCount: Number(res.cookie_count || 0),
+      hasInAppCookies: Boolean(res.has_in_app_cookies),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function clearYoutubeSigninNative(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  try {
+    await invoke('vault_clear_youtube_signin');
+    return true;
+  } catch {
+    return false;
+  }
+}

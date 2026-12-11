@@ -1,5 +1,6 @@
 import type {
   ApiStatus,
+  AppSettings,
   ArtistDetails,
   ArtistSummary,
   LyricsCandidate,
@@ -22,6 +23,7 @@ import {
   fetchYouTubePlaylistNative,
   isTauriRuntime,
   isValidAudioPayload,
+  resolveNativeStreamInfo,
   sniffAudioMime,
 } from './vaultBridge';
 
@@ -1062,25 +1064,141 @@ export async function getArtistImage(
   return { url: '' };
 }
 
-/**
- * Resolves audio playback stream info
- */
+async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
+  try {
+    const resp = await fetch(url, {
+      headers: { Range: 'bytes=0-1023' },
+      signal: AbortSignal.timeout(3500),
+    });
+    if (!resp.ok && resp.status !== 206) {
+      await resp.body?.cancel().catch(() => {});
+      return false;
+    }
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    await resp.body?.cancel().catch(() => {});
+    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function getStreamInfo(
   videoId: string,
-  preset: string = 'auto',
-  customProxyUrl?: string
-): Promise<{ playbackMode: 'direct' | 'embed'; streamProxyUrl: string | null; durationSeconds?: number }> {
+  preset: AppSettings['instancePreset'] = 'auto',
+  customProxyUrl?: string,
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  forceFallback = false
+): Promise<{
+  playbackMode: 'direct' | 'embed';
+  streamProxyUrl: string | null;
+  durationSeconds?: number;
+  provider?: string;
+}> {
+  if (isTauriRuntime()) {
+    const nativeStream = await resolveNativeStreamInfo(
+      videoId,
+      preset,
+      audioQuality,
+      customProxyUrl,
+      forceFallback
+    );
+    if (nativeStream?.playbackMode === 'direct' && nativeStream.streamProxyUrl) {
+      return nativeStream;
+    }
+  }
+
   const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+  if (!isTauriRuntime() || Boolean(base)) {
+    const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
+    const result = await safeFetchJson<{
+      playbackMode: 'direct' | 'embed';
+      streamProxyUrl: string | null;
+      durationSeconds?: number;
+      provider?: string;
+    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 48000 : 25000) });
 
-  const result = await safeFetchJson<{
-    playbackMode: 'direct' | 'embed';
-    streamProxyUrl: string | null;
-    durationSeconds?: number;
-  }>(targetUrl);
+    if (result.ok && result.data) {
+      if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
+        const resolvedUrl = result.data.streamProxyUrl.startsWith('/')
+          ? `${base}${result.data.streamProxyUrl}`
+          : result.data.streamProxyUrl;
+        return {
+          ...result.data,
+          streamProxyUrl: resolvedUrl,
+        };
+      }
+    }
+  }
 
-  if (result.ok && result.data) {
-    return result.data;
+  // Browser direct Piped / Invidious mirror fallback (verify URL actually plays from current VPN IP before returning)
+  const pipedMirrors = [
+    ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
+    ...(preset === 'piped_adminforge' ? ['https://pipedapi.adminforge.de'] : []),
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party',
+    'https://pipedapi.adminforge.de',
+    'https://pipedapi.kavin.rocks',
+  ].filter((v, i, a) => a.indexOf(v) === i);
+
+  const invidiousNodes = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be',
+  ];
+
+  try {
+    return await Promise.any([
+      ...pipedMirrors.map(async (mirror) => {
+        const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!resp.ok) throw new Error('Mirror failed');
+        const json = (await resp.json()) as {
+          duration?: number;
+          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+        };
+        const streams = (json.audioStreams || [])
+          .filter((s) => {
+            if (!s.url || s.url.includes('sabr=1')) return false;
+            const m = (s.mimeType || '').toLowerCase();
+            return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
+          })
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        for (const cand of streams.slice(0, 2)) {
+          if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
+            return {
+              playbackMode: 'direct' as const,
+              streamProxyUrl: cand.url,
+              durationSeconds: Number(json.duration || 0) || undefined,
+              provider: mirror,
+            };
+          }
+        }
+        throw new Error('No reachable audio stream from current IP');
+      }),
+      ...invidiousNodes.map(async (nodeUrl) => {
+        const proxyUrls = [
+          `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`,
+          `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=251&local=true`,
+        ];
+        for (const proxyUrl of proxyUrls) {
+          if (await probeBrowserAudioStreamUrl(proxyUrl)) {
+            return {
+              playbackMode: 'direct' as const,
+              streamProxyUrl: proxyUrl,
+              provider: nodeUrl,
+            };
+          }
+        }
+        throw new Error('Invidious local proxy unavailable');
+      }),
+    ]);
+  } catch {
+    // final fallback to embed player
   }
 
   return {
@@ -1131,13 +1249,14 @@ export async function prefetchLyricsForTrack(
 export async function getStreamAudioBlob(
   videoId: string,
   preset: string = 'auto',
-  customProxyUrl?: string
+  customProxyUrl?: string,
+  forceFallback = false
 ): Promise<{ ok: boolean; buffer?: ArrayBuffer; mimeType?: string; error?: string }> {
   const base = getCleanBaseUrl(customProxyUrl);
   if (!isTauriRuntime() || Boolean(base)) {
-    const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}`;
+    const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
     try {
-      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(45000) });
+      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(55000) });
       const contentType = resp.headers.get('content-type') || '';
       const expectedLen = Number(resp.headers.get('content-length') || 0);
       if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
@@ -1152,7 +1271,7 @@ export async function getStreamAudioBlob(
         }
       }
     } catch {
-      // continue to Piped browser fallback
+      // continue to Piped / Invidious browser fallback
     }
   }
 
@@ -1163,9 +1282,15 @@ export async function getStreamAudioBlob(
     'https://pipedapi-libre.kavin.rocks',
   ];
 
+  const invidiousNodes = [
+    'https://inv.nadeko.net',
+    'https://invidious.nerdvpn.de',
+    'https://yewtu.be',
+  ];
+
   try {
-    return await Promise.any(
-      mirrors.map(async (mirror) => {
+    return await Promise.any([
+      ...mirrors.map(async (mirror) => {
         const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
           headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(5000),
@@ -1209,8 +1334,27 @@ export async function getStreamAudioBlob(
           }
         }
         throw new Error('No playable audio stream candidate');
-      })
-    );
+      }),
+      ...invidiousNodes.map(async (nodeUrl) => {
+        for (const itag of ['140', '251']) {
+          const audioResp = await fetch(
+            `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
+            { signal: AbortSignal.timeout(45000) }
+          );
+          if (!audioResp.ok) continue;
+          const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('text/html') || ct.includes('application/json')) continue;
+          const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+          const buffer = await audioResp.arrayBuffer();
+          const u8 = new Uint8Array(buffer);
+          if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
+            const mime = sniffAudioMime(u8, ct || (itag === '251' ? 'audio/webm' : 'audio/mp4'));
+            return { ok: true as const, buffer, mimeType: mime };
+          }
+        }
+        throw new Error('Invidious blob unavailable');
+      }),
+    ]);
   } catch {
     return { ok: false, error: 'Audio stream unavailable in current browser environment' };
   }
