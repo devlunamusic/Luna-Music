@@ -1,3 +1,4 @@
+import { listen } from '@tauri-apps/api/event';
 import { AlertCircle, ChevronLeft, ChevronRight, Minus, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { evictArtistAvatarCache } from './components/ArtistAvatar';
@@ -63,6 +64,7 @@ import {
   listCachedAudioTracks,
   loadCachedTrackLyrics,
   loadEncryptedState,
+  openYoutubeSigninNative,
   purgeAllEncryptedCache,
   removeEncryptedAudio,
   removeTrackArtistImageOnly,
@@ -74,6 +76,7 @@ import {
   saveEncryptedState,
   saveTrackMetadataToCache,
   setYoutubeCookieSourceNative,
+  syncYoutubeWebviewCookiesNative,
   verifyVaultRoundtrip,
   type CachedAudioEntryInfo,
   type TrackAssetCacheFlags,
@@ -708,6 +711,10 @@ export default function App() {
   vaultStatsRef.current = vaultStats;
   const [apiStatus, setApiStatus] = useState<ApiStatus | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [ytSigninPending, setYtSigninPending] = useState(false);
+  const [ytSigninBusy, setYtSigninBusy] = useState(false);
+  const ytSigninPendingRef = useRef(false);
+  ytSigninPendingRef.current = ytSigninPending;
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
   const queueSuggestSeqRef = useRef(0);
   const queueSuggestAbortRef = useRef<AbortController | null>(null);
@@ -742,6 +749,13 @@ export default function App() {
   playerTrackRef.current = player.currentTrack;
   const playerTimeRef = useRef<number>(player.currentTime);
   playerTimeRef.current = player.currentTime;
+  const playerPlayingRef = useRef<boolean>(player.isPlaying);
+  playerPlayingRef.current = player.isPlaying;
+  const playerQueueRef = useRef<Track[]>(player.queue);
+  playerQueueRef.current = player.queue;
+  const playerClearErrorRef = useRef(player.clearError);
+  playerClearErrorRef.current = player.clearError;
+  const retryTrackAfterSigninRef = useRef<(track: Track, queue?: Track[]) => void>(() => {});
   const storageScopeRef = useRef<string>(storageScope);
   storageScopeRef.current = storageScope;
 
@@ -1291,6 +1305,47 @@ export default function App() {
     void saveEncryptedState('app_settings_v2', settings);
     void setYoutubeCookieSourceNative(settings.youtubeCookieSource || 'auto');
   }, [settings, vaultReady]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    void listen<{
+      connected?: boolean;
+      cookie_count?: number;
+    }>('youtube-auth-updated', (event) => {
+      if (!active) return;
+      const p = event.payload;
+      if (!p?.connected || !ytSigninPendingRef.current) return;
+
+      setYtSigninPending(false);
+      playerClearErrorRef.current();
+      if (settingsRef.current.youtubeCookieSource === 'none') {
+        setSettings((prev) => ({ ...prev, youtubeCookieSource: 'in_app' }));
+      }
+
+      const count = Number(p.cookie_count || 0);
+      const current = playerTrackRef.current;
+      if (current && !playerPlayingRef.current) {
+        setNotice(`YouTube session saved (${count} cookies). Retrying playback...`);
+        retryTrackAfterSigninRef.current(current, playerQueueRef.current);
+      } else {
+        setNotice(`YouTube session saved (${count} cookies).`);
+      }
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!vaultReady || !downloadsLoadedRef.current) return;
@@ -2289,6 +2344,7 @@ export default function App() {
     },
     [effectiveOffline, player, settings.instancePreset, settings.proxyServerUrl]
   );
+  retryTrackAfterSigninRef.current = handlePlayTrack;
 
   const handleAddTracksToQueue = useCallback(
     (tracksToAdd: Track[]) => {
@@ -2826,13 +2882,67 @@ export default function App() {
     setAuthModalOpen(false);
   }, []);
 
+  const handleOpenYoutubeSigninBanner = useCallback(async () => {
+    if (!isTauriRuntime() || ytSigninBusy) return;
+    setYtSigninBusy(true);
+    try {
+      const opened = await openYoutubeSigninNative();
+      if (opened) {
+        setYtSigninPending(true);
+        player.clearError();
+        setNotice(
+          'Finish signing in to YouTube in the popup window, then click Save Session or close the popup.'
+        );
+      } else {
+        setNotice('Could not open the YouTube sign-in window.');
+      }
+    } finally {
+      setYtSigninBusy(false);
+    }
+  }, [player, ytSigninBusy]);
+
+  const handleSaveYoutubeSessionBanner = useCallback(async () => {
+    if (!isTauriRuntime() || ytSigninBusy) return;
+    setYtSigninBusy(true);
+    try {
+      const status = await syncYoutubeWebviewCookiesNative();
+      if (status?.connected) {
+        setYtSigninPending(false);
+        player.clearError();
+        if (settings.youtubeCookieSource === 'none') {
+          setSettings((prev) => ({ ...prev, youtubeCookieSource: 'in_app' }));
+        }
+        if (player.currentTrack && !player.isPlaying) {
+          setNotice(`YouTube session saved (${status.cookieCount} cookies). Retrying playback...`);
+          handlePlayTrack(player.currentTrack, player.queue);
+        } else {
+          setNotice(`YouTube session saved (${status.cookieCount} cookies).`);
+        }
+      } else {
+        setNotice(
+          'No signed-in YouTube cookies found yet. Finish signing in inside the popup window, then click Save Session.'
+        );
+      }
+    } finally {
+      setYtSigninBusy(false);
+    }
+  }, [handlePlayTrack, player, settings.youtubeCookieSource, ytSigninBusy]);
+
   useEffect(() => {
     if (settings.fullplayer === false && nowPlayingOpen) {
       setNowPlayingOpen(false);
     }
   }, [settings.fullplayer, nowPlayingOpen]);
 
+  const desktopRuntime = isTauriRuntime();
   const activeAlert = player.playbackError || notice;
+  const showYoutubeSigninAction =
+    desktopRuntime &&
+    Boolean(activeAlert) &&
+    (ytSigninPending ||
+      /bot|sign in to confirm|confirm you.?re not a bot|embed|restricted|403|unable to stream|stream track|age[- ]?restricted|login required/i.test(
+        activeAlert || ''
+      ));
 
   return (
     <div
@@ -2994,21 +3104,57 @@ export default function App() {
           <div className="flex-1 flex flex-col min-w-0 bg-[var(--luna-surface)] rounded-xl overflow-hidden relative transition-colors duration-200">
             {activeAlert && (
               <div className="px-6 py-2.5 bg-[#1A1A1A] border-b border-white/10 flex items-center justify-between gap-4 text-xs text-zinc-200 shrink-0">
-                <span className="flex items-center gap-2">
+                <span className="flex items-center gap-2 min-w-0">
                   <AlertCircle className="w-4 h-4 text-white shrink-0" />
-                  <span>{activeAlert}</span>
+                  <span className="min-w-0">{activeAlert}</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    player.clearError();
-                    setNotice(null);
-                  }}
-                  aria-label="Dismiss alert"
-                  className="text-zinc-400 hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {showYoutubeSigninAction && (
+                    <>
+                      {ytSigninPending ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={ytSigninBusy}
+                            onClick={() => void handleSaveYoutubeSessionBanner()}
+                            className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            {ytSigninBusy ? 'Saving...' : 'Save Session'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={ytSigninBusy}
+                            onClick={() => void handleOpenYoutubeSigninBanner()}
+                            className="px-2.5 py-1 rounded-md bg-white/10 text-zinc-200 hover:bg-white/20 disabled:opacity-50 transition-colors cursor-pointer"
+                          >
+                            Reopen Sign-In
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={ytSigninBusy}
+                          onClick={() => void handleOpenYoutubeSigninBanner()}
+                          className="px-2.5 py-1 rounded-md bg-white text-black font-medium hover:bg-zinc-200 disabled:opacity-50 transition-colors cursor-pointer"
+                        >
+                          {ytSigninBusy ? 'Opening...' : 'Sign in to YouTube'}
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      player.clearError();
+                      setNotice(null);
+                      setYtSigninPending(false);
+                    }}
+                    aria-label="Dismiss alert"
+                    className="text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
 
