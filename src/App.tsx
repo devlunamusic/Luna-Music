@@ -2847,7 +2847,7 @@ export default function App() {
       {/* Hidden YouTube Audio Bridge */}
       <div
         aria-hidden="true"
-        className="fixed -left-[9999px] -top-[9999px] w-48 h-48 opacity-0 pointer-events-none -z-50 overflow-hidden"
+        className="fixed left-0 top-0 w-48 h-48 opacity-[0.001] pointer-events-none -z-50 overflow-hidden"
       >
         <div ref={player.ytContainerRef} />
       </div>

@@ -251,11 +251,13 @@ function isUrlBufferedAhead(audio: HTMLAudioElement, targetSec: number): boolean
 }
 
 function shouldAttachCorsAttribute(url: string): boolean {
-  if (!url || url.startsWith('blob:') || url.startsWith('/')) return false;
+  if (!url || url.startsWith('blob:') || url.startsWith('/') || url.startsWith('data:')) {
+    return false;
+  }
   try {
     const parsed = new URL(url, window.location.href);
     if (parsed.origin === window.location.origin) return false;
-    return parsed.pathname.includes('/api/newpipe/stream-audio/');
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
   }
@@ -439,6 +441,7 @@ export function useAudioPlayer(
   const activeOnlineTrackRef = useRef<{ track: Track; seq: number; crossfadeInMs: number } | null>(null);
   const resolvedAudioIdCacheRef = useRef<Map<string, string>>(new Map());
   const html5RecoveredSeqRef = useRef(0);
+  const html5RecoveryPromiseRef = useRef<{ seq: number; promise: Promise<boolean> } | null>(null);
   const ytRecoveryStateRef = useRef<{
     seq: number;
     directTried: boolean;
@@ -608,6 +611,41 @@ export function useAudioPlayer(
     crossfadeInProgressRef.current = false;
   }, [cancelStopEcho]);
 
+  const unlockAudioContext = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    try {
+      if (!audioCtxRef.current) {
+        audioCtxRef.current = new AudioCtx();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+    } catch {
+      // Keep direct HTML5 playback uninterrupted if AudioContext cannot unlock
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onGesture = () => {
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener('pointerdown', onGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', onGesture, { passive: true, capture: true });
+    window.addEventListener('touchstart', onGesture, { passive: true, capture: true });
+    return () => {
+      window.removeEventListener('pointerdown', onGesture, true);
+      window.removeEventListener('keydown', onGesture, true);
+      window.removeEventListener('touchstart', onGesture, true);
+    };
+  }, []);
+
   const ensureAudioGraph = useCallback(
     (gains: number[], forceConnect: boolean = false) => {
       if (typeof window === 'undefined' || !decksRef.current) return;
@@ -627,6 +665,9 @@ export function useAudioPlayer(
           if (!AudioCtx) return;
 
           const ctx = audioCtxRef.current || new AudioCtx();
+          if (ctx.state === 'suspended') {
+            void ctx.resume().catch(() => {});
+          }
           const filters = EQ_BANDS_HZ.map((freq, idx) => {
             const f = ctx.createBiquadFilter();
             f.type = idx === 0 ? 'lowshelf' : idx === EQ_BANDS_HZ.length - 1 ? 'highshelf' : 'peaking';
@@ -720,10 +761,8 @@ export function useAudioPlayer(
         audioCtxRef.current.currentTime,
         0.05
       );
-    } else if (settings.audioNormalization !== false && decksRef.current && !eqConnectedRef.current) {
-      ensureAudioGraph(eqGains);
     }
-  }, [settings.audioNormalization, ensureAudioGraph, eqGains]);
+  }, [settings.audioNormalization]);
 
 
 
@@ -1438,9 +1477,14 @@ export function useAudioPlayer(
       if (seq !== playSeqRef.current) return false;
 
       if (sourceFailureReason === 'html5') {
+        if (html5RecoveryPromiseRef.current?.seq === seq) {
+          return html5RecoveryPromiseRef.current.promise;
+        }
         if (html5RecoveredSeqRef.current === seq) return false;
         html5RecoveredSeqRef.current = seq;
       }
+
+      const runRecovery = async (): Promise<boolean> => {
 
       if (ytRecoveryStateRef.current.seq !== seq) {
         ytRecoveryStateRef.current = {
@@ -1662,6 +1706,14 @@ export function useAudioPlayer(
       }
 
       return false;
+      };
+
+      if (sourceFailureReason === 'html5') {
+        const promise = runRecovery();
+        html5RecoveryPromiseRef.current = { seq, promise };
+        return promise;
+      }
+      return runRecovery();
     },
     [clearDeckAudio, ensureAudioGraph, rampDeckGain, setDeckLevel, stopAllEngines]
   );
@@ -1717,6 +1769,7 @@ export function useAudioPlayer(
       }
     ) => {
       const seq = ++playSeqRef.current;
+      html5RecoveryPromiseRef.current = null;
       ytRecoveryStateRef.current = {
         seq,
         directTried: false,
@@ -2220,6 +2273,9 @@ export function useAudioPlayer(
         if (activeEngineRef.current !== 'html5' || activeDeckRef.current !== deckId) {
           return;
         }
+        if (audioCtxRef.current?.state === 'suspended') {
+          void audioCtxRef.current.resume().catch(() => {});
+        }
         setIsPlaying(true);
         setIsBuffering(false);
       };
@@ -2385,6 +2441,7 @@ export function useAudioPlayer(
 
   const playTrack = useCallback(
     (track: Track, newQueue?: Track[]) => {
+      unlockAudioContext();
       clearTransitionTimers();
       needsInitialLoadRef.current = false;
       pendingSeekRef.current = 0;
@@ -2406,7 +2463,7 @@ export function useAudioPlayer(
       }
       void startTrack(track);
     },
-    [clearTransitionTimers, startTrack]
+    [clearTransitionTimers, startTrack, unlockAudioContext]
   );
 
   const addToQueue = useCallback((tracksToAdd: Track[]) => {
@@ -2420,6 +2477,7 @@ export function useAudioPlayer(
   }, []);
 
   const nextTrack = useCallback(() => {
+    unlockAudioContext();
     const q = queueRef.current;
     const idx = currentIndexRef.current;
     const rep = repeatRef.current;
@@ -2557,6 +2615,7 @@ export function useAudioPlayer(
     getStandbyDeckId,
     rampDeckGain,
     startTrack,
+    unlockAudioContext,
   ]);
 
   useEffect(() => {
@@ -2565,6 +2624,7 @@ export function useAudioPlayer(
   }, [nextTrack]);
 
   const prevTrack = useCallback(() => {
+    unlockAudioContext();
     const q = queueRef.current;
     const idx = currentIndexRef.current;
     if (q.length === 0) return;
@@ -2593,9 +2653,10 @@ export function useAudioPlayer(
     const prevIdx = idx - 1 < 0 ? q.length - 1 : idx - 1;
     setCurrentIndex(prevIdx);
     void startTrack(q[prevIdx]);
-  }, [clearTransitionTimers, currentTime, getDeck, startTrack]);
+  }, [clearTransitionTimers, currentTime, getDeck, startTrack, unlockAudioContext]);
 
   const togglePlay = useCallback(() => {
+    unlockAudioContext();
     const q = queueRef.current;
     const idx = currentIndexRef.current;
     const track = idx >= 0 && idx < q.length ? q[idx] : null;
@@ -2706,10 +2767,11 @@ export function useAudioPlayer(
         setIsPlaying(true);
       }
     }
-  }, [cancelStopEcho, clearDeckAudio, clearTransitionTimers, ensureAudioGraph, getDeck, getStandbyDeckId, isPlaying, setDeckLevel, startTrack]);
+  }, [cancelStopEcho, clearDeckAudio, clearTransitionTimers, ensureAudioGraph, getDeck, getStandbyDeckId, isPlaying, setDeckLevel, startTrack, unlockAudioContext]);
 
   const seek = useCallback(
     (seconds: number) => {
+      unlockAudioContext();
       setCurrentTime(seconds);
       trailingSilenceSinceRef.current = null;
       crossfadeTriggeredRef.current = false;
@@ -2737,7 +2799,7 @@ export function useAudioPlayer(
         }
       }
     },
-    [cancelStopEcho, clearDeckAudio, clearTransitionTimers, getDeck, getStandbyDeckId, setDeckLevel]
+    [cancelStopEcho, clearDeckAudio, clearTransitionTimers, getDeck, getStandbyDeckId, setDeckLevel, unlockAudioContext]
   );
 
   const setVolume = useCallback(
@@ -2787,16 +2849,18 @@ export function useAudioPlayer(
 
   const applyEqPreset = useCallback(
     (preset: Exclude<EqPresetId, 'custom'>) => {
+      unlockAudioContext();
       const gains = [...EQ_PRESETS[preset].gains];
       setEqPresetState(preset);
       setEqGainsState(gains);
       ensureAudioGraph(gains, true);
     },
-    [ensureAudioGraph]
+    [ensureAudioGraph, unlockAudioContext]
   );
 
   const setEqBand = useCallback(
     (bandIdx: number, gainDb: number) => {
+      unlockAudioContext();
       const clamped = Math.max(-12, Math.min(12, Math.round(gainDb)));
       setEqPresetState('custom');
       setEqGainsState((prev) => {
@@ -2806,7 +2870,7 @@ export function useAudioPlayer(
         return next;
       });
     },
-    [ensureAudioGraph]
+    [ensureAudioGraph, unlockAudioContext]
   );
 
   useEffect(() => {

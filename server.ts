@@ -140,6 +140,27 @@ function unwrapImageProxyUrl(rawUrl: string): string {
   return trimmed;
 }
 
+function upgradeGoogleCdnUrl(rawUrl: string, eqToken: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    let pathname = parsed.pathname;
+    if (/=[^/]+$/.test(pathname)) {
+      pathname = pathname.replace(/=[^/]+$/, `=${eqToken}`);
+    } else if (/\/(?:s\d+|w\d+-h\d+)[^/]*(?:\/|$)/.test(pathname)) {
+      pathname = pathname.replace(/\/(?:s\d+|w\d+-h\d+)[^/]*(\/|$)/, `/${eqToken}$1`);
+    } else {
+      pathname = `${pathname}=${eqToken}`;
+    }
+    parsed.pathname = pathname;
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    const base = rawUrl.split(/[?#]/)[0].replace(/=[^/?#]+$/, '');
+    return `${base}=${eqToken}`;
+  }
+}
+
 function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
   const unwrapped = unwrapImageProxyUrl(url);
   if (!unwrapped) {
@@ -149,14 +170,18 @@ function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
     return '';
   }
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    const clean = unwrapped.replace(/=[^/?#]+$/, '');
-    return `${clean}=w1080-h1080-l90-rj`;
+    return upgradeGoogleCdnUrl(unwrapped, 'w1080-h1080-l90-rj');
   }
-  if (unwrapped.includes('ytimg.com/vi_webp/') && fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId)) {
-    return `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`;
-  }
-  if (unwrapped.includes('ytimg.com/vi/')) {
-    return unwrapped.replace(/\/(mqdefault|default)\.jpg/g, '/hqdefault.jpg');
+  const ytMatch = unwrapped.match(/ytimg\.com\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
+  const ytId = ytMatch?.[1] || (fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId) ? fallbackVideoId : '');
+  if (ytId && (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))) {
+    if (/\/maxresdefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
+      return `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`;
+    }
+    if (/\/sddefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
+      return `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`;
+    }
+    return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   }
   return unwrapped;
 }
@@ -165,8 +190,7 @@ function cleanArtistAvatarUrl(rawUrl: string): string {
   const unwrapped = unwrapImageProxyUrl(rawUrl);
   if (!unwrapped) return '';
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    const clean = unwrapped.replace(/=[^/?#]+$/, '');
-    return `${clean}=s800-c-k-c0x00ffffff-no-rj`;
+    return upgradeGoogleCdnUrl(unwrapped, 's800-c-k-c0x00ffffff-no-rj');
   }
   return unwrapped;
 }

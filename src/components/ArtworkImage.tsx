@@ -45,21 +45,29 @@ function buildThumbnailCandidates(
     return candidates;
   }
 
-  if (src) {
-    pushUnique(upgradeThumbnailUrl(src, trackId));
-    pushUnique(unwrapImageProxyUrl(src));
-  } else if (trackId && YT_VIDEO_ID_RE.test(trackId)) {
-    pushUnique(upgradeThumbnailUrl(undefined, trackId));
+  const unwrapped = src ? unwrapImageProxyUrl(src) : '';
+  const isYtImgSrc = Boolean(
+    unwrapped && (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))
+  );
+  const ytId =
+    extractYouTubeIdFromThumbnail(unwrapped) ||
+    (trackId && YT_VIDEO_ID_RE.test(trackId) ? trackId : null);
+
+  if (unwrapped && !isYtImgSrc) {
+    pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+    pushUnique(unwrapped);
   }
 
-  const ytId =
-    (trackId && YT_VIDEO_ID_RE.test(trackId) ? trackId : null) ||
-    extractYouTubeIdFromThumbnail(src);
-
   if (ytId) {
+    pushUnique(`https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`);
     pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
     pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
     pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+  }
+
+  if (unwrapped && isYtImgSrc) {
+    pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+    pushUnique(unwrapped);
   }
 
   return candidates;
@@ -153,6 +161,17 @@ export function ArtworkImage({
         onError={advanceFallback}
         onLoad={(e) => {
           const { naturalWidth, naturalHeight } = e.currentTarget;
+          if (
+            cachedSrc &&
+            naturalWidth > 0 &&
+            naturalHeight > 0 &&
+            (naturalWidth < 300 || naturalHeight < 300) &&
+            candidates.length > 0 &&
+            (typeof navigator === 'undefined' || navigator.onLine !== false)
+          ) {
+            setCachedSrc(null);
+            return;
+          }
           if (
             !cachedSrc &&
             activeRemoteSrc.includes('ytimg.com/vi/') &&

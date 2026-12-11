@@ -282,16 +282,27 @@ export function FullPlayer({
       const c = u?.trim();
       if (c && !out.includes(c)) out.push(c);
     };
-    if (thumb) {
-      pushUnique(upgradeThumbnailUrl(thumb, trackId));
-      pushUnique(unwrapImageProxyUrl(thumb));
-    }
+    const unwrapped = thumb ? unwrapImageProxyUrl(thumb) : '';
+    const isYtImg = Boolean(
+      unwrapped && (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))
+    );
     const ytId =
-      (trackId && /^[a-zA-Z0-9_-]{11}$/.test(trackId) ? trackId : null) ||
-      extractYouTubeIdFromThumbnail(thumb);
+      extractYouTubeIdFromThumbnail(unwrapped) ||
+      (trackId && /^[a-zA-Z0-9_-]{11}$/.test(trackId) ? trackId : null);
+
+    if (unwrapped && !isYtImg) {
+      pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+      pushUnique(unwrapped);
+    }
     if (ytId) {
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
       pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
       pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+    }
+    if (unwrapped && isYtImg) {
+      pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+      pushUnique(unwrapped);
     }
     return out;
   }, [ambientCachedSrc, currentTrack?.id, currentTrack?.thumbnail]);

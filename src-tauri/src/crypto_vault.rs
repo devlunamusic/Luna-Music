@@ -75,6 +75,8 @@ pub struct NativeStreamInfoResult {
 static LOCAL_STREAM_SERVER: OnceLock<tokio::sync::OnceCell<(u16, String)>> = OnceLock::new();
 static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, CachedStreamEntry>>> =
     OnceLock::new();
+static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, reqwest::Client>>> =
+    OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -454,6 +456,37 @@ async fn build_http1_ipv4_client(timeout_secs: u64, hosts_to_pin: &[&str]) -> Re
     builder.build().map_err(|e| format!("HTTP client error: {e}"))
 }
 
+async fn get_cached_http1_ipv4_client(
+    timeout_secs: u64,
+    hosts_to_pin: &[&str],
+) -> Result<reqwest::Client, String> {
+    let mut sorted_hosts: Vec<String> = hosts_to_pin
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
+    sorted_hosts.sort();
+    sorted_hosts.dedup();
+    let cache_key = format!("{timeout_secs}:{}", sorted_hosts.join(","));
+
+    let cache = HTTP1_IPV4_CLIENT_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    {
+        let guard = cache.read().await;
+        if let Some(client) = guard.get(&cache_key) {
+            return Ok(client.clone());
+        }
+    }
+
+    let host_refs: Vec<&str> = sorted_hosts.iter().map(|s| s.as_str()).collect();
+    let client = build_http1_ipv4_client(timeout_secs, &host_refs).await?;
+    let mut guard = cache.write().await;
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    guard.insert(cache_key, client.clone());
+    Ok(client)
+}
+
 fn build_binary_download_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
@@ -535,20 +568,66 @@ fn unwrap_proxy_image_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+fn is_google_size_path_segment(seg: &str) -> bool {
+    let mut chars = seg.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == 's' {
+        let rest: String = chars.collect();
+        return rest
+            .split('-')
+            .next()
+            .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false);
+    }
+    if first == 'w' && seg.contains("-h") {
+        let parts: Vec<&str> = seg.split('-').collect();
+        return parts.len() >= 2
+            && parts[0].strip_prefix('w').map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)
+            && parts[1].strip_prefix('h').map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false);
+    }
+    false
+}
+
+fn upgrade_google_cdn_url(raw: &str, eq_token: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(raw) {
+        let path = parsed.path().to_string();
+        let new_path = if let Some((prefix, last)) = path.rsplit_once('/') {
+            if let Some(pos) = last.rfind('=') {
+                let updated_last = format!("{}={eq_token}", &last[..pos]);
+                format!("{prefix}/{updated_last}")
+            } else if is_google_size_path_segment(last) {
+                format!("{prefix}/{eq_token}")
+            } else {
+                format!("{path}={eq_token}")
+            }
+        } else {
+            format!("{path}={eq_token}")
+        };
+        parsed.set_path(&new_path);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return parsed.to_string();
+    }
+    let before_q = raw.split(['?', '#']).next().unwrap_or(raw);
+    let base = if let Some(pos) = before_q.rfind('=') {
+        let after = &before_q[pos..];
+        if !after.contains('/') {
+            &before_q[..pos]
+        } else {
+            before_q
+        }
+    } else {
+        before_q
+    };
+    format!("{base}={eq_token}")
+}
+
 fn normalize_avatar_url(raw: &str) -> String {
     let unwrapped = unwrap_proxy_image_url(raw);
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        let base = if let Some(pos) = unwrapped.rfind('=') {
-            let after = &unwrapped[pos..];
-            if !after.contains('/') && !after.contains('?') && !after.contains('#') {
-                &unwrapped[..pos]
-            } else {
-                &unwrapped
-            }
-        } else {
-            &unwrapped
-        };
-        return format!("{base}=s800-c-k-c0x00ffffff-no-rj");
+        return upgrade_google_cdn_url(&unwrapped, "s800-c-k-c0x00ffffff-no-rj");
     }
     unwrapped
 }
@@ -847,11 +926,16 @@ fn crop_artwork_to_square(bytes: &[u8]) -> Option<(Vec<u8>, String)> {
     let crop_y = top + (ch - side) / 2;
 
     let cropped = image::imageops::crop_imm(&rgb, crop_x, crop_y, side, side).to_image();
-    let out_dyn = image::DynamicImage::ImageRgb8(cropped);
     let mut cursor = Cursor::new(Vec::new());
-    out_dyn
-        .write_to(&mut cursor, image::ImageFormat::Jpeg)
-        .ok()?;
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 92);
+    <image::codecs::jpeg::JpegEncoder<_> as image::ImageEncoder>::write_image(
+        encoder,
+        cropped.as_raw(),
+        cropped.width(),
+        cropped.height(),
+        image::ExtendedColorType::Rgb8,
+    )
+    .ok()?;
     let encoded = cursor.into_inner();
     if encoded.is_empty() {
         None
@@ -3597,7 +3681,7 @@ async fn write_http_status_response(
     extra_headers: &str,
 ) {
     let payload = format!(
-        "HTTP/1.1 {status_line}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n{extra_headers}\r\n"
+        "HTTP/1.1 {status_line}\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n{extra_headers}\r\n"
     );
     let _ = writer.write_all(payload.as_bytes()).await;
     let _ = writer.flush().await;
@@ -3610,7 +3694,7 @@ async fn probe_stream_source(
     let parsed = validate_external_url(&src.url, src.allow_local).ok()?;
     let active_client = if is_googlevideo_url(&parsed) {
         if let Some(host) = parsed.host_str() {
-            build_http1_ipv4_client(12, &[host]).await.ok()
+            get_cached_http1_ipv4_client(12, &[host]).await.ok()
         } else {
             None
         }
@@ -3687,12 +3771,19 @@ async fn probe_stream_source(
     Some(out)
 }
 
+struct UpstreamSliceResult {
+    total_opt: Option<u64>,
+    slice: Vec<u8>,
+    mime_type: String,
+    full_body_for_cache: Option<Vec<u8>>,
+}
+
 async fn fetch_upstream_slice(
     client: &reqwest::Client,
     src: &LocalStreamSource,
     start: u64,
     end_incl: u64,
-) -> Result<(u16, Option<u64>, Vec<u8>, String), String> {
+) -> Result<UpstreamSliceResult, String> {
     let parsed = validate_external_url(&src.url, src.allow_local)?;
     let mut req = client
         .get(parsed)
@@ -3762,7 +3853,12 @@ async fn fetch_upstream_slice(
         let total = parse_content_range_total(content_range_hdr.as_deref())
             .map(|(_, _, t)| t)
             .or(src.content_length);
-        return Ok((206, total, bytes.to_vec(), resolved_mime));
+        return Ok(UpstreamSliceResult {
+            total_opt: total,
+            slice: bytes.to_vec(),
+            mime_type: resolved_mime,
+            full_body_for_cache: None,
+        });
     }
 
     let full_total = resp_cl.unwrap_or(bytes.len() as u64);
@@ -3771,8 +3867,19 @@ async fn fetch_upstream_slice(
         return Err("Requested range past upstream EOF".into());
     }
     let slice_end = end_incl.min(len_u64.saturating_sub(1));
-    let sliced = bytes[start as usize..=slice_end as usize].to_vec();
-    Ok((200, Some(full_total), sliced, resolved_mime))
+    let full_vec = bytes.to_vec();
+    let sliced = full_vec[start as usize..=slice_end as usize].to_vec();
+    let cache_body = if !looks_like_html_or_json(&full_vec) && is_valid_audio_payload(&full_vec) {
+        Some(full_vec)
+    } else {
+        None
+    };
+    Ok(UpstreamSliceResult {
+        total_opt: Some(full_total),
+        slice: sliced,
+        mime_type: resolved_mime,
+        full_body_for_cache: cache_body,
+    })
 }
 
 async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_token: String) {
@@ -3810,7 +3917,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
     }
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type, Access-Control-Request-Private-Network\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type, Access-Control-Request-Private-Network\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n";
         let _ = writer.write_all(resp.as_bytes()).await;
         let _ = writer.flush().await;
         return;
@@ -3873,7 +3980,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 let end_incl = end_opt.unwrap_or(total - 1).min(total - 1);
                 let slice_len = end_incl - start + 1;
                 let hdr = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime_type}\r\nContent-Length: {slice_len}\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {mime_type}\r\nContent-Length: {slice_len}\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                 );
                 if writer.write_all(hdr.as_bytes()).await.is_err() {
                     return;
@@ -3889,7 +3996,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 let _ = writer.flush().await;
             } else {
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {mime_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime_type}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                 );
                 if writer.write_all(hdr.as_bytes()).await.is_err() {
                     return;
@@ -3904,7 +4011,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 let _ = writer.flush().await;
             }
         }
-        CachedStreamEntry::Remote { sources, .. } => {
+        CachedStreamEntry::Remote { sources, provider, .. } => {
             if sources.is_empty() {
                 write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
                 return;
@@ -3917,7 +4024,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     .map(|n| format!("Content-Length: {n}\r\n"))
                     .unwrap_or_default();
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{cl_hdr}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\n{cl_hdr}Accept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n",
                     first.mime_type
                 );
                 let _ = writer.write_all(hdr.as_bytes()).await;
@@ -3937,44 +4044,68 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 }
             }
             let host_refs: Vec<&str> = host_storage.iter().map(|s| s.as_str()).collect();
-            let Ok(proxy_client) = build_http1_ipv4_client(30, &host_refs).await else {
+            let Ok(proxy_client) = get_cached_http1_ipv4_client(30, &host_refs).await else {
                 write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
                 return;
             };
 
             const SLICE_SIZE: u64 = 524_288;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
-            let first_fetch_end = match req_end_opt {
-                Some(e) => e.min(start + SLICE_SIZE - 1),
-                None => start + SLICE_SIZE - 1,
-            };
+            let primary_total_hint = sources[0].content_length;
 
             let mut active_source: Option<LocalStreamSource> = None;
-            let mut first_data: Option<(Option<u64>, Vec<u8>, String)> = None;
+            let mut first_res: Option<UpstreamSliceResult> = None;
 
-            for src in &sources {
+            for (idx, src) in sources.iter().enumerate() {
+                if start > 0 && idx > 0 {
+                    if let (Some(len0), Some(len_i)) = (primary_total_hint, src.content_length) {
+                        if len_i != len0 {
+                            continue;
+                        }
+                    }
+                }
+                let mut src_fetch_end = match req_end_opt {
+                    Some(e) => e.min(start + SLICE_SIZE - 1),
+                    None => start + SLICE_SIZE - 1,
+                };
                 if let Some(known_total) = src.content_length {
                     if start >= known_total {
                         continue;
                     }
+                    src_fetch_end = src_fetch_end.min(known_total.saturating_sub(1));
                 }
-                if let Ok((_, total_opt, bytes, resolved_mime)) =
-                    fetch_upstream_slice(&proxy_client, src, start, first_fetch_end).await
+                if let Ok(slice_res) =
+                    fetch_upstream_slice(&proxy_client, src, start, src_fetch_end).await
                 {
-                    if !bytes.is_empty() {
+                    if !slice_res.slice.is_empty() {
                         active_source = Some(src.clone());
-                        first_data = Some((total_opt.or(src.content_length), bytes, resolved_mime));
+                        first_res = Some(slice_res);
                         break;
                     }
                 }
             }
 
-            let (Some(src), Some((total_opt, first_bytes, resolved_mime))) =
-                (active_source, first_data)
-            else {
+            let (Some(src), Some(slice_res)) = (active_source, first_res) else {
                 write_http_status_response(&mut writer, "502 Bad Gateway", "Content-Length: 0\r\n").await;
                 return;
             };
+
+            let resolved_mime = slice_res.mime_type;
+            let total_opt = slice_res.total_opt.or(src.content_length);
+            let first_bytes = slice_res.slice;
+
+            if let Some(full_bytes) = slice_res.full_body_for_cache {
+                upsert_stream_registry(
+                    track_id,
+                    CachedStreamEntry::Bytes {
+                        data: Arc::new(full_bytes),
+                        mime_type: resolved_mime.clone(),
+                        provider,
+                        created_ms: now_millis(),
+                    },
+                )
+                .await;
+            }
 
             if req_range.is_some() {
                 if let Some(req_end) = req_end_opt {
@@ -3991,7 +4122,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let clamped_end = req_end.min(total.saturating_sub(1)).max(start);
                     let resp_len = clamped_end.saturating_sub(start) + 1;
                     let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                     );
                     if writer.write_all(hdr.as_bytes()).await.is_err() {
                         return;
@@ -4004,9 +4135,9 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     while offset <= clamped_end {
                         let next_end = (offset + SLICE_SIZE - 1).min(clamped_end);
                         match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
-                            Ok((_, _, chunk, _)) if !chunk.is_empty() => {
-                                let take_len = chunk.len().min((clamped_end - offset + 1) as usize);
-                                if writer.write_all(&chunk[..take_len]).await.is_err() {
+                            Ok(next_res) if !next_res.slice.is_empty() => {
+                                let take_len = next_res.slice.len().min((clamped_end - offset + 1) as usize);
+                                if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
                                     return;
                                 }
                                 offset += take_len as u64;
@@ -4016,11 +4147,22 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     let _ = writer.flush().await;
                 } else if let Some(total) = total_opt {
-                    // Open-ended range with known total: return exact bounded 512 KB 206 chunk immediately
                     let chunk_end = start + first_bytes.len() as u64 - 1;
                     let chunk_len = first_bytes.len();
                     let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{chunk_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{chunk_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    );
+                    if writer.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = writer.write_all(&first_bytes).await;
+                    let _ = writer.flush().await;
+                } else if start > 0 {
+                    // Open-ended range past byte 0 without known total: MUST send 206 Partial Content with wildcard total
+                    let chunk_end = start + first_bytes.len() as u64 - 1;
+                    let chunk_len = first_bytes.len();
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{chunk_end}/*\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                     );
                     if writer.write_all(hdr.as_bytes()).await.is_err() {
                         return;
@@ -4028,9 +4170,9 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.write_all(&first_bytes).await;
                     let _ = writer.flush().await;
                 } else {
-                    // Open-ended range without known upstream Content-Length: stream 200 OK slices instead of faking a 512 KB total
+                    // Range bytes=0- without known upstream Content-Length: stream 200 OK slices from byte 0
                     let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                     );
                     if writer.write_all(hdr.as_bytes()).await.is_err() {
                         return;
@@ -4038,15 +4180,15 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     if writer.write_all(&first_bytes).await.is_err() {
                         return;
                     }
-                    let mut offset = start + first_bytes.len() as u64;
+                    let mut offset = first_bytes.len() as u64;
                     loop {
                         let next_end = offset + SLICE_SIZE - 1;
                         match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
-                            Ok((_, _, chunk, _)) if !chunk.is_empty() => {
-                                if writer.write_all(&chunk).await.is_err() {
+                            Ok(next_res) if !next_res.slice.is_empty() => {
+                                if writer.write_all(&next_res.slice).await.is_err() {
                                     return;
                                 }
-                                offset += chunk.len() as u64;
+                                offset += next_res.slice.len() as u64;
                             }
                             _ => break,
                         }
@@ -4054,10 +4196,9 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.flush().await;
                 }
             } else {
-                // Full GET without Range header
                 let total = total_opt.unwrap_or(first_bytes.len() as u64);
                 let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                 );
                 if writer.write_all(hdr.as_bytes()).await.is_err() {
                     return;
@@ -4069,11 +4210,11 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 while offset < total {
                     let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
                     match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
-                        Ok((_, _, chunk, _)) if !chunk.is_empty() => {
-                            if writer.write_all(&chunk).await.is_err() {
+                        Ok(next_res) if !next_res.slice.is_empty() => {
+                            if writer.write_all(&next_res.slice).await.is_err() {
                                 return;
                             }
-                            offset += chunk.len() as u64;
+                            offset += next_res.slice.len() as u64;
                         }
                         _ => break,
                     }
@@ -4875,6 +5016,14 @@ async fn download_and_save_artwork(
         return Err("Artwork URL returned HTML or JSON".into());
     }
 
+    if unwrapped.contains("ytimg.com/") {
+        if let Ok(decoded) = image::load_from_memory(&bytes) {
+            if decoded.width() == 120 && decoded.height() == 90 {
+                return Err("YouTube returned 120x90 placeholder thumbnail".into());
+            }
+        }
+    }
+
     let (final_bytes, final_mime) = match crop_artwork_to_square(&bytes) {
         Some((cropped, cropped_mime)) => (cropped, cropped_mime),
         None => (bytes.to_vec(), sniff_image_mime(&bytes, header_mime.as_deref())),
@@ -4907,23 +5056,35 @@ pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadA
     let bin_path = confined_path(&target_dir, &format!("{file_prefix}{key}.bin"))?;
     let mime_path = confined_path(&target_dir, &format!("{file_prefix}{key}.mime"))?;
 
+    let mut fallback_existing: Option<ReadArtworkResult> = None;
     if !is_artist && bin_path.exists() {
         if let Ok(existing) = fs::read(&bin_path) {
             if !existing.is_empty() {
-                if let Some((cropped, cropped_mime)) = crop_artwork_to_square(&existing) {
-                    let tmp_bin = bin_path.with_extension("bin.tmp");
-                    if fs::write(&tmp_bin, &cropped).is_ok() {
-                        let _ = fs::rename(&tmp_bin, &bin_path);
-                        let _ = fs::write(&mime_path, &cropped_mime);
+                let is_hd_enough = image::load_from_memory(&existing)
+                    .map(|img| img.width() >= 320 && img.height() >= 320)
+                    .unwrap_or(false);
+                if is_hd_enough {
+                    if let Some((cropped, cropped_mime)) = crop_artwork_to_square(&existing) {
+                        let tmp_bin = bin_path.with_extension("bin.tmp");
+                        if fs::write(&tmp_bin, &cropped).is_ok() {
+                            let _ = fs::rename(&tmp_bin, &bin_path);
+                            let _ = fs::write(&mime_path, &cropped_mime);
+                        }
+                        return Ok(ReadArtworkResult {
+                            base64: B64.encode(cropped),
+                            mime_type: cropped_mime,
+                        });
                     }
+                    let stored_mime = fs::read_to_string(&mime_path).ok();
+                    let mime = sniff_image_mime(&existing, stored_mime.as_deref());
                     return Ok(ReadArtworkResult {
-                        base64: B64.encode(cropped),
-                        mime_type: cropped_mime,
+                        base64: B64.encode(existing),
+                        mime_type: mime,
                     });
                 }
                 let stored_mime = fs::read_to_string(&mime_path).ok();
                 let mime = sniff_image_mime(&existing, stored_mime.as_deref());
-                return Ok(ReadArtworkResult {
+                fallback_existing = Some(ReadArtworkResult {
                     base64: B64.encode(existing),
                     mime_type: mime,
                 });
@@ -4932,7 +5093,16 @@ pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadA
     }
 
     let client = build_http_client(15)?;
-    download_and_save_artwork(&client, &url, &bin_path, &mime_path).await
+    match download_and_save_artwork(&client, &url, &bin_path, &mime_path).await {
+        Ok(res) => Ok(res),
+        Err(e) => {
+            if let Some(fb) = fallback_existing {
+                Ok(fb)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -5382,6 +5552,19 @@ fn format_seconds_label(sec: u64) -> String {
     }
 }
 
+fn extract_yt_id_from_thumb_url(url: &str) -> Option<String> {
+    let after = url
+        .split("/vi/")
+        .nth(1)
+        .or_else(|| url.split("/vi_webp/").nth(1))?;
+    let candidate = after.split('/').next()?;
+    if is_valid_yt_video_id(candidate) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 fn upgrade_playlist_thumb(raw: &str, fallback_video_id: Option<&str>) -> String {
     let unwrapped = unwrap_proxy_image_url(raw);
     if unwrapped.is_empty() || !unwrapped.starts_with("https://") {
@@ -5391,27 +5574,21 @@ fn upgrade_playlist_thumb(raw: &str, fallback_video_id: Option<&str>) -> String 
         return String::new();
     }
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        let base = if let Some(pos) = unwrapped.rfind('=') {
-            let after = &unwrapped[pos..];
-            if !after.contains('/') && !after.contains('?') && !after.contains('#') {
-                &unwrapped[..pos]
-            } else {
-                &unwrapped
-            }
-        } else {
-            &unwrapped
-        };
-        return format!("{base}=w1080-h1080-l90-rj");
+        return upgrade_google_cdn_url(&unwrapped, "w1080-h1080-l90-rj");
     }
-    if unwrapped.contains("ytimg.com/vi_webp/") {
-        if let Some(vid) = fallback_video_id.filter(|v| is_valid_yt_video_id(v)) {
+    let extracted_id = extract_yt_id_from_thumb_url(&unwrapped)
+        .or_else(|| fallback_video_id.filter(|v| is_valid_yt_video_id(v)).map(|v| v.to_string()));
+    if let Some(vid) = extracted_id {
+        if unwrapped.contains("ytimg.com/vi/") || unwrapped.contains("ytimg.com/vi_webp/") {
+            let path_part = unwrapped.split(['?', '#']).next().unwrap_or(&unwrapped);
+            if path_part.contains("maxresdefault.") {
+                return format!("https://i.ytimg.com/vi/{vid}/maxresdefault.jpg");
+            }
+            if path_part.contains("sddefault.") {
+                return format!("https://i.ytimg.com/vi/{vid}/sddefault.jpg");
+            }
             return format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
         }
-    }
-    if unwrapped.contains("ytimg.com/vi/") {
-        return unwrapped
-            .replace("/mqdefault.jpg", "/hqdefault.jpg")
-            .replace("/default.jpg", "/hqdefault.jpg");
     }
     unwrapped
 }
