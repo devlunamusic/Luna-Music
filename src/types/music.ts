@@ -136,22 +136,6 @@ export interface VaultStats {
   total_encrypted_bytes: number;
 }
 
-export type YoutubeCookieSource =
-  | 'auto'
-  | 'in_app'
-  | 'edge'
-  | 'chrome'
-  | 'firefox'
-  | 'brave'
-  | 'none';
-
-export interface YoutubeAuthStatus {
-  connected: boolean;
-  source: YoutubeCookieSource;
-  cookieCount: number;
-  hasInAppCookies: boolean;
-}
-
 export interface AppSettings {
   offlineMode: boolean;
   audioQuality: 'best' | 'balanced' | 'saver';
@@ -162,13 +146,13 @@ export interface AppSettings {
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;
   proxyServerUrl?: string;
-  youtubeCookieSource?: YoutubeCookieSource;
   downloadLimitGb?: 2 | 5 | 20 | null;
   maxCacheLimitGb?: 1 | 3 | 10 | null;
   showCachedInLibrary?: boolean;
   theme?: 'dark' | 'midnight' | 'solar' | 'synth';
   miniplayer?: boolean;
   fullplayer?: boolean;
+  liquidGlassMiniplayer?: boolean;
 }
 
 export interface ApiStatus {

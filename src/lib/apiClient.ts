@@ -145,7 +145,7 @@ export async function getHomeFeed(
       hasMore?: boolean;
     }>(targetUrl, {
       cache: forceRefresh ? 'no-store' : 'default',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(22000),
     });
 
     if (result.ok && result.data) {
@@ -179,7 +179,7 @@ export async function getHomeFeed(
     }
   }
 
-  // 3. Direct client-side Piped music-only fallback (active mirrors, music_songs filter only)
+  // 3. Direct client-side Piped music-only fallback (songs + playlists mirrors)
   const mirrors =
     preset === 'piped_kavin'
       ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.ducks.party']
@@ -196,14 +196,20 @@ export async function getHomeFeed(
 
   for (const mirror of mirrors) {
     try {
-      const musicSearchResp = await fetch(
-        `${mirror}/search?q=${encodeURIComponent(directQuery)}&filter=music_songs`,
-        {
+      const [musicSearchResp, playlistSearchResp] = await Promise.all([
+        fetch(`${mirror}/search?q=${encodeURIComponent(directQuery)}&filter=music_songs`, {
           cache: 'no-store',
           headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(4500),
-        }
-      ).catch(() => null);
+        }).catch(() => null),
+        batch <= 1
+          ? fetch(`${mirror}/search?q=${encodeURIComponent('Top Pop Hits')}&filter=music_playlists`, {
+              cache: 'no-store',
+              headers: { Accept: 'application/json' },
+              signal: AbortSignal.timeout(4500),
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
       if (!musicSearchResp?.ok) continue;
 
@@ -242,15 +248,53 @@ export async function getHomeFeed(
         });
       }
 
-      if (tracks.length > 0) {
+      const playlists: PlaylistSummary[] = [];
+      const seenPlaylists = new Set<string>();
+      if (playlistSearchResp?.ok) {
+        try {
+          const plJson = (await playlistSearchResp.json()) as {
+            items?: Array<{
+              url?: string;
+              name?: string;
+              title?: string;
+              uploaderName?: string;
+              thumbnail?: string;
+              videos?: number;
+            }>;
+          };
+          for (const item of plJson.items || []) {
+            const listMatch = item.url?.match(/[?&]list=([a-zA-Z0-9_-]+)/);
+            const id = listMatch?.[1];
+            const title = (item.name || item.title || '').trim();
+            if (!id || !title || seenPlaylists.has(id)) continue;
+            seenPlaylists.add(id);
+            playlists.push({
+              id: id.startsWith('VL') ? id : `VL${id}`,
+              title,
+              subtitle:
+                item.uploaderName?.trim() ||
+                (item.videos ? `${item.videos} tracks` : 'Curated Playlist'),
+              thumbnail: upgradeThumbnailUrl(item.thumbnail),
+            });
+          }
+        } catch {
+          // ignore playlist mirror parse error
+        }
+      }
+
+      if (tracks.length > 0 || playlists.length > 0) {
         for (let i = tracks.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));
           [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
         }
+        const playlistRows: PlaylistRow[] =
+          playlists.length > 0
+            ? [{ id: 'row-curated-playlists', title: 'Curated Playlists', items: playlists.slice(0, 20) }]
+            : [];
         return {
           tracks: tracks.slice(0, 48),
-          playlists: [],
-          playlistRows: [],
+          playlists: playlists.slice(0, 20),
+          playlistRows,
           hasMore: false,
           source: 'piped_direct',
         };
@@ -1118,7 +1162,7 @@ export async function getStreamInfo(
       streamProxyUrl: string | null;
       durationSeconds?: number;
       provider?: string;
-    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 48000 : 25000) });
+    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 30000 : 12000) });
 
     if (result.ok && result.data) {
       if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
@@ -1130,10 +1174,18 @@ export async function getStreamInfo(
           streamProxyUrl: resolvedUrl,
         };
       }
+      if (!forceFallback && result.data.playbackMode === 'embed') {
+        return {
+          playbackMode: 'embed',
+          streamProxyUrl: null,
+          durationSeconds: result.data.durationSeconds || 180,
+          provider: result.data.provider,
+        };
+      }
     }
   }
 
-  // Browser direct Piped / Invidious mirror fallback (verify URL actually plays from current VPN IP before returning)
+  // Browser direct Piped / Invidious mirror fallback (verify URL actually plays from current IP before returning)
   const pipedMirrors = [
     ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
     ...(preset === 'piped_adminforge' ? ['https://pipedapi.adminforge.de'] : []),
@@ -1154,7 +1206,7 @@ export async function getStreamInfo(
       ...pipedMirrors.map(async (mirror) => {
         const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
           headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(4500),
+          signal: AbortSignal.timeout(3500),
         });
         if (!resp.ok) throw new Error('Mirror failed');
         const json = (await resp.json()) as {
@@ -1181,18 +1233,13 @@ export async function getStreamInfo(
         throw new Error('No reachable audio stream from current IP');
       }),
       ...invidiousNodes.map(async (nodeUrl) => {
-        const proxyUrls = [
-          `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`,
-          `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=251&local=true`,
-        ];
-        for (const proxyUrl of proxyUrls) {
-          if (await probeBrowserAudioStreamUrl(proxyUrl)) {
-            return {
-              playbackMode: 'direct' as const,
-              streamProxyUrl: proxyUrl,
-              provider: nodeUrl,
-            };
-          }
+        const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+        if (await probeBrowserAudioStreamUrl(proxyUrl)) {
+          return {
+            playbackMode: 'direct' as const,
+            streamProxyUrl: proxyUrl,
+            provider: nodeUrl,
+          };
         }
         throw new Error('Invidious local proxy unavailable');
       }),
@@ -1256,7 +1303,9 @@ export async function getStreamAudioBlob(
   if (!isTauriRuntime() || Boolean(base)) {
     const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
     try {
-      const resp = await fetch(targetUrl, { signal: AbortSignal.timeout(55000) });
+      const resp = await fetch(targetUrl, {
+        signal: AbortSignal.timeout(55000),
+      });
       const contentType = resp.headers.get('content-type') || '';
       const expectedLen = Number(resp.headers.get('content-length') || 0);
       if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
@@ -1524,4 +1573,6 @@ export async function getPersonalizedTopTracks(
 
   return combined;
 }
+
+
 

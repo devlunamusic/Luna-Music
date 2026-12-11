@@ -469,21 +469,26 @@ export function subscribeLikedTracksFromCloud(
 ): Unsubscribe {
   const uid = sanitizeId(uidRaw);
   const likedPath = `users/${uid}/likedTracks`;
-  const q = query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250));
-  return onSnapshot(
-    q,
-    (snap) => {
-      onData(snap.docs.map(parseLikedTrackDoc));
-    },
-    (error) => {
-      if (isFirestoreOfflineError(error)) return;
-      try {
-        handleFirestoreError(error, OperationType.LIST, likedPath);
-      } catch (wrapped) {
-        onError?.(wrapped);
+  try {
+    const q = query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onData(snap.docs.map(parseLikedTrackDoc));
+      },
+      (error) => {
+        if (isFirestoreOfflineError(error)) return;
+        try {
+          handleFirestoreError(error, OperationType.LIST, likedPath);
+        } catch (wrapped) {
+          onError?.(wrapped);
+        }
       }
-    }
-  );
+    );
+  } catch (err) {
+    onError?.(err);
+    return () => {};
+  }
 }
 
 export async function saveLikedTrackToCloud(

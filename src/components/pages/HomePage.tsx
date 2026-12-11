@@ -14,6 +14,7 @@ interface HomePageProps {
   playlistRows: PlaylistRow[];
   playlists: PlaylistSummary[];
   isLoggedIn: boolean;
+  hasPersonalHistory?: boolean;
   forYouTracks: Track[];
   loading: boolean;
   loadingMore: boolean;
@@ -151,6 +152,7 @@ export function HomePage({
   playlistRows,
   playlists,
   isLoggedIn,
+  hasPersonalHistory,
   forYouTracks,
   loading,
   loadingMore,
@@ -403,8 +405,8 @@ export function HomePage({
         )}
       </section>
 
-      {/* Personalized For You (visible only when signed in, online, and after 10 played songs) */}
-      {isLoggedIn && !isOffline && forYouTracks.length >= 10 && (
+      {/* Personalized For You (visible only when signed in or YouTube data active, online, and after 10 played songs) */}
+      {(hasPersonalHistory ?? isLoggedIn) && !isOffline && forYouTracks.length >= 10 && (
         loading ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
@@ -569,23 +571,7 @@ export function HomePage({
             </div>
           ))}
         </div>
-      ) : effectiveRows.length === 0 ? (
-        <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
-          <div>
-            <p className="text-sm font-medium text-white">Playlist collections unavailable</p>
-            <p className="text-xs text-zinc-400 mt-1">
-              Curated collections could not be loaded right now.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer shrink-0"
-          >
-            Retry
-          </button>
-        </div>
-      ) : (
+      ) : effectiveRows.length === 0 ? null : (
         effectiveRows.map((row) => (
           <PlaylistCollectionRow
             key={row.id}

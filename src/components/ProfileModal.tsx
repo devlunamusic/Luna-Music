@@ -1,13 +1,9 @@
 import {
-  Check,
   Disc3,
-  Edit3,
   ListMusic,
   LogIn,
-  LogOut,
   Pause,
   Play,
-  Share2,
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -68,26 +64,17 @@ export function ProfileModal({
   onNavigatePlaylists,
   monochromeArtwork = false,
 }: ProfileModalProps) {
-  const [copiedShare, setCopiedShare] = useState(false);
-  const [editModalOpen, setEditModalOpen] = useState(false);
-  const [editNameInput, setEditNameInput] = useState(user?.displayName || '');
-  const [savingName, setSavingName] = useState(false);
-
   // Close modal on Escape
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (editModalOpen) {
-          setEditModalOpen(false);
-        } else {
-          onClose();
-        }
+        onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, editModalOpen, onClose]);
+  }, [isOpen, onClose]);
 
   const effectiveStats: StreamHistoryStat[] = useMemo(() => {
     if (!user) return [];
@@ -164,39 +151,8 @@ export function ProfileModal({
     return list.slice(0, 5);
   }, [effectiveStats]);
 
-  const displayName =
-    user?.displayName?.trim() || (user?.email ? user.email.split('@')[0] : 'Guest Listener');
-  const handle = (user?.email ? user.email.split('@')[0] : 'guest').toLowerCase();
+  const displayName = user?.displayName?.trim() || 'Guest Listener';
   const initial = displayName.charAt(0).toUpperCase() || 'G';
-
-  const handleShare = () => {
-    if (!user) return;
-    const lines = [`Luna Music Listening Stats for ${displayName}`];
-    if (topArtists[0]) lines.push(`Top Artist: ${topArtists[0].artist}`);
-    if (topTracks[0]) lines.push(`Top Track: ${topTracks[0].track.title}`);
-    lines.push(`Listening Time: ${formatListeningTime(totalSeconds)}`);
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText(lines.join('\n')).catch(() => {});
-    }
-    setCopiedShare(true);
-    setTimeout(() => setCopiedShare(false), 2000);
-  };
-
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editNameInput.trim()) return;
-    setSavingName(true);
-    try {
-      if (onUpdateDisplayName) {
-        await onUpdateDisplayName(editNameInput.trim());
-      }
-      setEditModalOpen(false);
-    } catch {
-      // ignore
-    } finally {
-      setSavingName(false);
-    }
-  };
 
   // Widget Track (Current or most recently played from signed-in user's history)
   const widgetTrack: Track | null = user ? currentTrack || recentList[0]?.track || null : null;
@@ -242,15 +198,9 @@ export function ProfileModal({
                   </span>
                 )}
               </div>
-              {user && (
-                <span
-                  className="absolute -bottom-1 -left-1 w-3.5 h-3.5 bg-emerald-500 rounded-full border-2 border-[#141414] shadow-md"
-                  title="Online"
-                />
-              )}
             </div>
 
-            {/* User display name and handle */}
+            {/* User display name */}
             <div className="min-w-0 flex-1">
               <h2
                 className="text-xl sm:text-2xl font-bold text-white tracking-tight truncate leading-tight"
@@ -258,47 +208,12 @@ export function ProfileModal({
               >
                 {displayName}
               </h2>
-              <p className="text-xs text-zinc-400 truncate mt-0.5 font-mono">
-                @{handle}
-              </p>
             </div>
           </div>
 
-          {/* Action buttons (Share & Edit Profile / Sign in) */}
+          {/* Action buttons (Sign in) */}
           <div className="flex items-center gap-2 pr-8 shrink-0">
-            {user && (
-              <button
-                type="button"
-                onClick={handleShare}
-                className="h-8 px-3.5 rounded-full bg-[#222222] hover:bg-[#2C2C2C] text-white text-xs font-semibold flex items-center gap-1.5 border border-white/5 transition-colors cursor-pointer"
-              >
-                {copiedShare ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-emerald-400">Copied</span>
-                  </>
-                ) : (
-                  <>
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>Share</span>
-                  </>
-                )}
-              </button>
-            )}
-
-            {user ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setEditNameInput(user.displayName || '');
-                  setEditModalOpen(true);
-                }}
-                className="h-8 px-3.5 rounded-full bg-[#222222] hover:bg-[#2C2C2C] text-white text-xs font-semibold flex items-center gap-1.5 border border-white/5 transition-colors cursor-pointer"
-              >
-                <Edit3 className="w-3.5 h-3.5" />
-                <span>Edit profile</span>
-              </button>
-            ) : (
+            {!user && (
               <button
                 type="button"
                 onClick={() => {
@@ -309,20 +224,6 @@ export function ProfileModal({
               >
                 <LogIn className="w-3.5 h-3.5" />
                 <span>Sign in</span>
-              </button>
-            )}
-
-            {user && (
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onSignOut();
-                }}
-                title="Sign out"
-                className="h-8 w-8 rounded-full bg-[#222222] hover:bg-red-950/40 hover:text-red-400 text-zinc-400 flex items-center justify-center border border-white/5 transition-colors cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
               </button>
             )}
           </div>
@@ -723,56 +624,6 @@ export function ProfileModal({
           </>
         )}
 
-        {/* Edit Profile Submodal */}
-        {editModalOpen && (
-          <div className="fixed inset-0 z-60 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="w-full max-w-sm bg-[#1A1A1A] border border-zinc-800 rounded-2xl p-5 shadow-2xl flex flex-col gap-4">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-white">Edit Profile Name</h3>
-                <button
-                  type="button"
-                  onClick={() => setEditModalOpen(false)}
-                  className="w-6 h-6 rounded-full flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              <form onSubmit={handleSaveProfile} className="flex flex-col gap-3">
-                <label htmlFor="modal-profile-display-name" className="text-xs text-zinc-400 font-medium">
-                  Display Name
-                </label>
-                <input
-                  id="modal-profile-display-name"
-                  type="text"
-                  value={editNameInput}
-                  onChange={(e) => setEditNameInput(e.target.value)}
-                  maxLength={60}
-                  placeholder="Enter your name"
-                  className="h-9 px-3 rounded-lg bg-zinc-900 border border-zinc-700 text-white text-xs focus:outline-none focus:border-white"
-                  autoFocus
-                />
-
-                <div className="flex items-center justify-end gap-2 mt-1">
-                  <button
-                    type="button"
-                    onClick={() => setEditModalOpen(false)}
-                    className="px-3 py-1.5 rounded-lg text-xs font-semibold text-zinc-400 hover:text-white cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingName || !editNameInput.trim()}
-                    className="px-3.5 py-1.5 rounded-lg bg-white text-black text-xs font-bold hover:bg-zinc-200 disabled:opacity-50 cursor-pointer"
-                  >
-                    {savingName ? 'Saving...' : 'Save'}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
       </div>
     </div>
   );

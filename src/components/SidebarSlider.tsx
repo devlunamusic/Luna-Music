@@ -195,12 +195,6 @@ export function SidebarSlider({
           ) : (
             <UserIcon className="w-4 h-4" />
           )}
-          {user && (
-            <span
-              className="absolute bottom-1 right-1 w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-black"
-              title="Online"
-            />
-          )}
         </button>
       </div>
     </aside>

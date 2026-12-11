@@ -15,11 +15,10 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::{Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 const KEYRING_SERVICE: &str = "luna-music-vault";
@@ -34,20 +33,9 @@ static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static DENO_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (String, u64)>>> =
     OnceLock::new();
-static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
-    OnceLock::new();
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> =
     OnceLock::new();
-static YOUTUBE_COOKIE_SOURCE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct YoutubeAuthStatus {
-    pub connected: bool,
-    pub source: String,
-    pub cookie_count: usize,
-    pub has_in_app_cookies: bool,
-}
 
 #[derive(Clone)]
 struct LocalStreamSource {
@@ -2038,52 +2026,7 @@ fn pick_innertube_audio_candidates(
     out
 }
 
-async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> String {
-    const TTL_MS: u64 = 6 * 60 * 60 * 1000;
-    let now = now_millis();
-    let cache = INNERTUBE_API_KEY_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
-    {
-        let guard = cache.read().await;
-        if let Some((ref key, ts)) = *guard {
-            if now.saturating_sub(ts) < TTL_MS {
-                return key.clone();
-            }
-        }
-    }
-
-    let embed_url = format!("https://www.youtube.com/embed/{track_id}");
-    if let Ok(resp) = tokio::time::timeout(
-        Duration::from_secs(3),
-        client
-            .get(&embed_url)
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-            )
-            .send(),
-    )
-    .await
-    {
-        if let Ok(r) = resp {
-            if r.status().is_success() {
-                if let Ok(html) = r.text().await {
-                    if let Some(pos) = html.find("\"INNERTUBE_API_KEY\":\"") {
-                        let rest = &html[pos + "\"INNERTUBE_API_KEY\":\"".len()..];
-                        if let Some(end) = rest.find('"') {
-                            let extracted = rest[..end].trim();
-                            if extracted.starts_with("AIza") && extracted.len() <= 64 {
-                                let key_str = extracted.to_string();
-                                let mut guard = cache.write().await;
-                                *guard = Some((key_str.clone(), now));
-                                return key_str;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+async fn fetch_innertube_api_key(_client: &reqwest::Client, _track_id: &str) -> String {
     DEFAULT_INNERTUBE_API_KEY.to_string()
 }
 
@@ -2238,6 +2181,20 @@ fn build_innertube_client_obj(
     obj
 }
 
+fn apply_yt_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    origin: &str,
+    force_web_headers: bool,
+) -> reqwest::RequestBuilder {
+    if force_web_headers {
+        req = req
+            .header("Origin", origin)
+            .header("Referer", format!("{origin}/"))
+            .header("X-Origin", origin);
+    }
+    req
+}
+
 async fn fetch_youtube_visitor_data_for_profile(
     client: &reqwest::Client,
     profile: &InnertubeClientProfile,
@@ -2274,19 +2231,17 @@ async fn fetch_youtube_visitor_data_for_profile(
         .header("User-Agent", profile.user_agent)
         .header("X-Goog-Api-Format-Version", "2");
     if profile.use_music_host {
-        req = req
-            .header("Origin", "https://music.youtube.com")
-            .header("Referer", "https://music.youtube.com/");
+        req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(4), req.json(&body).send())
+    let resp = tokio::time::timeout(Duration::from_millis(1800), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = tokio::time::timeout(Duration::from_secs(4), resp.text())
+    let text = tokio::time::timeout(Duration::from_millis(1800), resp.text())
         .await
         .ok()?
         .ok()?;
@@ -2343,15 +2298,13 @@ async fn fetch_innertube_player_candidates(
             .header("X-YouTube-Client-Name", profile.client_name_num)
             .header("X-YouTube-Client-Version", profile.client_version);
         if profile.use_music_host {
-            req = req
-                .header("Origin", "https://music.youtube.com")
-                .header("Referer", "https://music.youtube.com/");
+            req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
         }
         if let Some(ref vd) = visitor_data {
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_secs(10), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_secs(5), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 last_transport_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
@@ -2375,7 +2328,7 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
+        match tokio::time::timeout(Duration::from_secs(5), resp.text()).await {
             Ok(Ok(txt)) => {
                 body_text_opt = Some(txt);
                 break;
@@ -2855,7 +2808,7 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
     let err_lines: Vec<String> = outcome
         .logs
         .iter()
-        .filter(|l| l.contains("ERROR:") || l.contains("WARNING:") || l.contains("403") || l.contains("Sign in"))
+        .filter(|l| l.contains("ERROR:") || l.contains("WARNING:") || l.contains("403"))
         .rev()
         .take(2)
         .cloned()
@@ -2924,27 +2877,6 @@ async fn try_ytdlp_download(
     let _staging_guard = StagingDirGuard(tmp_dir.clone());
     let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().to_string();
-
-    let cookie_source = read_saved_cookie_source();
-    let in_app_cookie_path: Option<String> = if cookie_source == "in_app" || cookie_source == "auto" {
-        if let Some(cookies_txt) = load_decrypted_yt_cookies() {
-            let cookie_dir = tmp_dir.join("_auth");
-            if fs::create_dir_all(&cookie_dir).is_ok() {
-                let cpath = cookie_dir.join("yt_cookies.txt");
-                if fs::write(&cpath, cookies_txt.as_bytes()).is_ok() {
-                    Some(cpath.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let clear_staging = |dir: &Path| {
         if let Ok(entries) = fs::read_dir(dir) {
@@ -3024,60 +2956,32 @@ async fn try_ytdlp_download(
     };
 
     let mut attempt_errors: Vec<String> = Vec::new();
-    let mut needs_cookies = false;
-    let explicit_cookie_mode = matches!(
-        cookie_source.as_str(),
-        "in_app" | "edge" | "chrome" | "firefox" | "brave"
-    );
 
-    // Attempt 1: Fast zero-JS android_vr client over IPv4 when not explicitly configured to use session cookies
-    if !explicit_cookie_mode {
-        let args1 = build_args(&["--extractor-args", "youtube:player_client=android_vr"], false);
-        let att1 = run_ytdlp_streaming(&bin_path, &args1, 35).await?;
-        if att1.success {
-            if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                if let Ok(bytes) = fs::read(&target_file) {
-                    if is_valid_audio_payload(&bytes) {
-                        clear_staging(&tmp_dir);
-                        let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                        return Ok((bytes, mime, "yt-dlp".to_string()));
-                    }
+    // Attempt 1: Fast zero-JS android_vr client over IPv4
+    let args1 = build_args(&["--extractor-args", "youtube:player_client=android_vr"], false);
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 35).await?;
+    if att1.success {
+        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
+            if let Ok(bytes) = fs::read(&target_file) {
+                if is_valid_audio_payload(&bytes) {
+                    clear_staging(&tmp_dir);
+                    let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                    return Ok((bytes, mime, "yt-dlp".to_string()));
                 }
             }
         }
-        let joined1 = att1.logs.join(" ");
-        if joined1.contains("Sign in") || joined1.contains("bot") || joined1.contains("403") {
-            needs_cookies = true;
-        }
-        attempt_errors.push(format_ytdlp_failure(&att1, "android_vr"));
     }
+    attempt_errors.push(format_ytdlp_failure(&att1, "android_vr"));
 
-    // Attempt 2: Full EJS-backed clients + user-selected or encrypted in-app cookies
+    // Attempt 2: EJS-backed clients without cookies
     clear_staging(&tmp_dir);
-    let mut ejs_extra: Vec<&str> = vec![
-        "--extractor-args",
-        "youtube:player_client=web_embedded,web,mweb,tv_simply",
-    ];
-    match cookie_source.as_str() {
-        "in_app" => {
-            if let Some(ref cp) = in_app_cookie_path {
-                ejs_extra.push("--cookies");
-                ejs_extra.push(cp.as_str());
-            }
-        }
-        "edge" | "chrome" | "firefox" | "brave" => {
-            ejs_extra.push("--cookies-from-browser");
-            ejs_extra.push(cookie_source.as_str());
-        }
-        "auto" => {
-            if let Some(ref cp) = in_app_cookie_path {
-                ejs_extra.push("--cookies");
-                ejs_extra.push(cp.as_str());
-            }
-        }
-        _ => {}
-    }
-    let args2 = build_args(&ejs_extra, true);
+    let args2 = build_args(
+        &[
+            "--extractor-args",
+            "youtube:player_client=web_embedded,web,mweb,tv_simply",
+        ],
+        true,
+    );
     let att2 = run_ytdlp_streaming(&bin_path, &args2, 80).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
@@ -3090,74 +2994,7 @@ async fn try_ytdlp_download(
             }
         }
     }
-    let joined2 = att2.logs.join(" ");
-    if joined2.contains("Sign in") || joined2.contains("bot") || joined2.contains("403") {
-        needs_cookies = true;
-    }
     attempt_errors.push(format_ytdlp_failure(&att2, "fallback"));
-
-    // Attempt 2b: Default yt-dlp client set with cookies (lets yt-dlp pick tv/visionos automatically)
-    if cookie_source != "none" && (explicit_cookie_mode || in_app_cookie_path.is_some()) {
-        clear_staging(&tmp_dir);
-        let mut default_extra: Vec<&str> = Vec::new();
-        match cookie_source.as_str() {
-            "in_app" | "auto" => {
-                if let Some(ref cp) = in_app_cookie_path {
-                    default_extra.push("--cookies");
-                    default_extra.push(cp.as_str());
-                }
-            }
-            "edge" | "chrome" | "firefox" | "brave" => {
-                default_extra.push("--cookies-from-browser");
-                default_extra.push(cookie_source.as_str());
-            }
-            _ => {}
-        }
-        if !default_extra.is_empty() {
-            let args2b = build_args(&default_extra, true);
-            let att2b = run_ytdlp_streaming(&bin_path, &args2b, 60).await?;
-            if att2b.success {
-                if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                    if let Ok(bytes) = fs::read(&target_file) {
-                        if is_valid_audio_payload(&bytes) {
-                            clear_staging(&tmp_dir);
-                            let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                            return Ok((bytes, mime, "yt-dlp".to_string()));
-                        }
-                    }
-                }
-            }
-            let joined2b = att2b.logs.join(" ");
-            if joined2b.contains("Sign in") || joined2b.contains("bot") || joined2b.contains("403") {
-                needs_cookies = true;
-            }
-            attempt_errors.push(format_ytdlp_failure(&att2b, "session"));
-        }
-    }
-
-    // Attempt 3: Auto-detect desktop browser cookies when previous attempts failed
-    #[cfg(target_os = "windows")]
-    if cookie_source == "auto" {
-        for browser in ["edge", "chrome", "firefox", "brave"] {
-            clear_staging(&tmp_dir);
-            let args3 = build_args(&["--cookies-from-browser", browser], true);
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 50).await {
-                if att3.success {
-                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                        if let Ok(bytes) = fs::read(&target_file) {
-                            if is_valid_audio_payload(&bytes) {
-                                clear_staging(&tmp_dir);
-                                let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                                return Ok((bytes, mime, format!("yt-dlp ({browser})")));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    let _ = needs_cookies;
 
     clear_staging(&tmp_dir);
     Err(attempt_errors.join(" | "))
@@ -4422,13 +4259,17 @@ pub async fn vault_resolve_stream_info(
     let wave1_len = profiles.len().min(3);
     let (wave1, rest_profiles) = profiles.split_at(wave1_len);
 
-    // 4. Wave 1: Fast concurrent Innertube + Piped probe (when not forcing fallback)
+    // 4. Wave 1: Fast concurrent Innertube + bounded Piped probe (when not forcing fallback)
     if !force_fb {
-        let mirror_client = build_http1_ipv4_client(6, &[]).await?;
-        let ((wave1_winners, _), piped_results) = tokio::join!(
+        let mirror_client = build_http1_ipv4_client(4, &[]).await?;
+        let ((wave1_winners, _), piped_opt) = tokio::join!(
             resolve_innertube_wave(&api_client, wave1, &api_key, id, &quality_val),
-            probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val),
+            tokio::time::timeout(
+                Duration::from_millis(3200),
+                probe_all_piped_nodes(&mirror_client, id, &preset_val, &quality_val),
+            ),
         );
+        let piped_results = piped_opt.unwrap_or_default();
 
         let mut candidate_groups: Vec<(String, Vec<LocalStreamSource>)> = Vec::new();
         for (profile, cands) in wave1_winners {
@@ -6276,13 +6117,17 @@ pub async fn vault_fetch_youtube_playlist(
         },
         "browseId": browse_id
     });
-    if let Ok(resp) = client
-        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&ytm_body)
-        .send()
-        .await
+    if let Ok(resp) = apply_yt_auth_headers(
+        client
+            .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9"),
+        "https://music.youtube.com",
+        true,
+    )
+    .json(&ytm_body)
+    .send()
+    .await
     {
         if resp.status().is_success() {
             if let Ok(mut page_json) = resp.json::<serde_json::Value>().await {
@@ -6358,12 +6203,16 @@ pub async fn vault_fetch_youtube_playlist(
                             }
                         }
                     });
-                    let Ok(cresp) = client
-                        .post(url)
-                        .header("Content-Type", "application/json")
-                        .json(&cont_body)
-                        .send()
-                        .await
+                    let Ok(cresp) = apply_yt_auth_headers(
+                        client
+                            .post(url)
+                            .header("Content-Type", "application/json"),
+                        "https://music.youtube.com",
+                        true,
+                    )
+                    .json(&cont_body)
+                    .send()
+                    .await
                     else {
                         break;
                     };
@@ -6397,13 +6246,17 @@ pub async fn vault_fetch_youtube_playlist(
             },
             "browseId": web_browse_id
         });
-        if let Ok(resp) = client
-            .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .json(&web_body)
-            .send()
-            .await
+        if let Ok(resp) = apply_yt_auth_headers(
+            client
+                .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .header("Accept-Language", "en-US,en;q=0.9"),
+            "https://www.youtube.com",
+            true,
+        )
+        .json(&web_body)
+        .send()
+        .await
         {
             if resp.status().is_success() {
                 if let Ok(mut page_json) = resp.json::<serde_json::Value>().await {
@@ -6437,12 +6290,16 @@ pub async fn vault_fetch_youtube_playlist(
                             },
                             "continuation": cont_tok
                         });
-                        let Ok(cresp) = client
-                            .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-                            .header("Content-Type", "application/json")
-                            .json(&cont_body)
-                            .send()
-                            .await
+                        let Ok(cresp) = apply_yt_auth_headers(
+                            client
+                                .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+                                .header("Content-Type", "application/json"),
+                            "https://www.youtube.com",
+                            true,
+                        )
+                        .json(&cont_body)
+                        .send()
+                        .await
                         else {
                             break;
                         };
@@ -6472,13 +6329,17 @@ pub async fn vault_fetch_youtube_playlist(
             },
             "playlistId": clean_id
         });
-        if let Ok(resp) = client
-            .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .json(&next_body)
-            .send()
-            .await
+        if let Ok(resp) = apply_yt_auth_headers(
+            client
+                .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .header("Accept-Language", "en-US,en;q=0.9"),
+            "https://www.youtube.com",
+            true,
+        )
+        .json(&next_body)
+        .send()
+        .await
         {
             if resp.status().is_success() {
                 if let Ok(next_json) = resp.json::<serde_json::Value>().await {
@@ -6740,13 +6601,17 @@ pub async fn vault_fetch_queue_suggestions(
         "playlistId": format!("RDAMVM{clean_id}"),
         "isAudioOnly": true
     });
-    if let Ok(resp) = client
-        .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&ytm_body)
-        .send()
-        .await
+    if let Ok(resp) = apply_yt_auth_headers(
+        client
+            .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9"),
+        "https://music.youtube.com",
+        true,
+    )
+    .json(&ytm_body)
+    .send()
+    .await
     {
         if resp.status().is_success() {
             if let Ok(next_json) = resp.json::<serde_json::Value>().await {
@@ -6777,13 +6642,17 @@ pub async fn vault_fetch_queue_suggestions(
             "videoId": clean_id,
             "playlistId": format!("RD{clean_id}")
         });
-        if let Ok(resp) = client
-            .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
-            .header("Content-Type", "application/json")
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .json(&web_body)
-            .send()
-            .await
+        if let Ok(resp) = apply_yt_auth_headers(
+            client
+                .post("https://www.youtube.com/youtubei/v1/next?prettyPrint=false")
+                .header("Content-Type", "application/json")
+                .header("Accept-Language", "en-US,en;q=0.9"),
+            "https://www.youtube.com",
+            true,
+        )
+        .json(&web_body)
+        .send()
+        .await
         {
             if resp.status().is_success() {
                 if let Ok(next_json) = resp.json::<serde_json::Value>().await {
@@ -6935,14 +6804,18 @@ async fn fetch_ytm_browse_json(
             map.insert("params".into(), serde_json::json!(p));
         }
     }
-    let resp = client
-        .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
+    let resp = apply_yt_auth_headers(
+        client
+            .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9"),
+        "https://music.youtube.com",
+        true,
+    )
+    .json(&body)
+    .send()
+    .await
+    .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -7229,7 +7102,7 @@ pub async fn vault_fetch_home_feed(
 ) -> Result<HomeFeedResult, String> {
     let batch_num = batch.unwrap_or(1);
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
-    let client = build_http_client(7)?;
+    let client = build_http_client(12)?;
 
     // 0. Optional custom proxy backend if configured by user
     if let Some(proxy_raw) = custom_proxy_url {
@@ -7264,19 +7137,16 @@ pub async fn vault_fetch_home_feed(
     let mut seen_tracks: HashSet<String> = HashSet::new();
     let mut playlist_rows: Vec<HomePlaylistRow> = Vec::new();
 
-    let mut charts_extra_page = serde_json::Value::Null;
-    let mut viral_extra_page = serde_json::Value::Null;
-
     if batch_num <= 1 {
         let (top_opt, moods_opt, charts_opt, fallback_pl_opt) = tokio::join!(
             fetch_ytm_browse_json(&client, "VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks", None),
             fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres", None),
             fetch_ytm_browse_json(&client, "FEmusic_charts", None),
-            fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None)
+            fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None),
         );
 
-        charts_extra_page = charts_opt.unwrap_or(serde_json::Value::Null);
-        viral_extra_page = fallback_pl_opt.unwrap_or(serde_json::Value::Null);
+        let charts_extra_page = charts_opt.unwrap_or(serde_json::Value::Null);
+        let viral_extra_page = fallback_pl_opt.unwrap_or(serde_json::Value::Null);
 
         let mut us_top_page = top_opt.unwrap_or(serde_json::Value::Null);
         let mut chart_nodes = Vec::new();
@@ -7299,34 +7169,62 @@ pub async fn vault_fetch_home_feed(
         let mut nav_buttons = Vec::new();
         collect_objects_by_key(&moods_page, "musicNavigationButtonRenderer", &mut nav_buttons);
 
-        let find_category_params = |target: &str| -> Option<String> {
-            let t_lower = target.to_ascii_lowercase();
-            nav_buttons.iter().find_map(|b| {
-                let txt = extract_yt_text(b.get("buttonText"))
-                    .trim()
-                    .to_ascii_lowercase();
-                if txt == t_lower {
-                    b.get("clickCommand")
-                        .and_then(|c| c.get("browseEndpoint"))
-                        .and_then(|e| e.get("params"))
-                        .and_then(|p| p.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
+        let normalize_cat = |s: &str| -> String {
+            s.to_ascii_lowercase()
+                .replace('&', " and ")
+                .replace('-', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
 
-        let pop_params = find_category_params("Pop");
-        let chill_params = find_category_params("Chill");
-        let dance_params = find_category_params("Dance & electronic");
-        let (fourth_title, fourth_params) = if let Some(p) = find_category_params("Hip-hop") {
+        let find_category_params = |targets: &[&str]| -> Option<String> {
+            let norm_targets: Vec<String> = targets.iter().map(|t| normalize_cat(t)).collect();
+            for target in &norm_targets {
+                if let Some(p) = nav_buttons.iter().find_map(|b| {
+                    let txt = normalize_cat(&extract_yt_text(b.get("buttonText")));
+                    if txt == *target {
+                        b.get("clickCommand")
+                            .and_then(|c| c.get("browseEndpoint"))
+                            .and_then(|e| e.get("params"))
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                }) {
+                    return Some(p);
+                }
+            }
+            for target in &norm_targets {
+                if let Some(p) = nav_buttons.iter().find_map(|b| {
+                    let txt = normalize_cat(&extract_yt_text(b.get("buttonText")));
+                    if txt.contains(target.as_str()) || target.contains(txt.as_str()) {
+                        b.get("clickCommand")
+                            .and_then(|c| c.get("browseEndpoint"))
+                            .and_then(|e| e.get("params"))
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                }) {
+                    return Some(p);
+                }
+            }
+            None
+        };
+
+        let pop_params = find_category_params(&["Pop", "Top Pop"]);
+        let chill_params = find_category_params(&["Chill", "R&B & soul", "R&B"]);
+        let dance_params = find_category_params(&["Dance & electronic", "Dance", "Electronic"]);
+        let (fourth_title, fourth_params) = if let Some(p) = find_category_params(&["Hip-hop", "Hip hop"]) {
             ("Hip-Hop Hits", Some(p))
-        } else if let Some(p) = find_category_params("Feel good") {
+        } else if let Some(p) = find_category_params(&["Feel good"]) {
             ("Feel Good", Some(p))
-        } else if let Some(p) = find_category_params("Workout") {
+        } else if let Some(p) = find_category_params(&["Workout", "Fitness"]) {
             ("Workout", Some(p))
-        } else if let Some(p) = find_category_params("Party") {
+        } else if let Some(p) = find_category_params(&["Party"]) {
             ("Party Mix", Some(p))
         } else {
             ("Curated Mixes", None)
@@ -7470,6 +7368,43 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
+        // Backfill missing curated playlist rows directly via YouTube Music playlist search
+        if playlist_rows.len() < 4 {
+            let existing_ids: HashSet<String> = playlist_rows.iter().map(|r| r.id.clone()).collect();
+            let queries: Vec<(&str, &str, &str)> = [
+                ("row-pop-hits", "Pop Hits", "top pop hits playlist"),
+                ("row-feel-good-rnb", "Feel-Good R&B", "feel good r&b chill playlist"),
+                ("row-dance-electronic", "Dance & Electronic", "dance electronic hits playlist"),
+                ("row-genre-highlights", "Chill & Focus", "chill beats focus playlist"),
+            ]
+            .into_iter()
+            .filter(|(rid, _, _)| !existing_ids.contains(*rid))
+            .take(4 - playlist_rows.len())
+            .collect();
+
+            if !queries.is_empty() {
+                let mut futs = Vec::with_capacity(queries.len());
+                for (rid, rtitle, rquery) in queries {
+                    let c = client.clone();
+                    futs.push(async move {
+                        let (_, pls, _) = execute_ytm_search_json(&c, rquery, "playlists").await;
+                        (rid, rtitle, pls)
+                    });
+                }
+                let results = futures_util_or_join_search(futs).await;
+                for (rid, rtitle, mut pls) in results {
+                    if !pls.is_empty() && playlist_rows.len() < 4 {
+                        pls.truncate(16);
+                        playlist_rows.push(HomePlaylistRow {
+                            id: rid.to_string(),
+                            title: rtitle.to_string(),
+                            items: pls,
+                        });
+                    }
+                }
+            }
+        }
+
         for page in [
             &us_top_page,
             &charts_extra_page,
@@ -7503,7 +7438,7 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
-    // Music-only Piped fallback if YouTube Music browse returned 0 tracks (never general /trending)
+    // Music-only Piped fallback for tracks if YouTube Music browse returned 0 tracks
     if tracks.is_empty() {
         let queries = [
             "Top+Hits+Music",
@@ -7578,6 +7513,83 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
+    // Music-only Piped fallback for curated playlists if playlist_rows is still empty on initial batch
+    if batch_num <= 1 && playlist_rows.is_empty() {
+        for node in piped_nodes_for_preset(&preset_val) {
+            let endpoint = format!("{node}/search?q=top+music+hits&filter=music_playlists");
+            let Ok(resp) = client
+                .get(&endpoint)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(json) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            let Some(items) = json.get("items").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let mut row_items: Vec<HomePlaylistSummary> = Vec::new();
+            let mut seen_piped_pl: HashSet<String> = HashSet::new();
+            for item in items {
+                let raw_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let pid = if let Some(idx) = raw_url.find("list=") {
+                    raw_url[idx + 5..]
+                        .split('&')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                } else {
+                    raw_url
+                        .trim_start_matches("/playlist/")
+                        .trim()
+                };
+                if pid.is_empty() || validate_playlist_id(pid).is_err() || !seen_piped_pl.insert(pid.to_string()) {
+                    continue;
+                }
+                let title = item
+                    .get("name")
+                    .or_else(|| item.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if title.is_empty() {
+                    continue;
+                }
+                let subtitle = item
+                    .get("uploaderName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Curated Playlist")
+                    .trim()
+                    .to_string();
+                let raw_thumb = item.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("");
+                row_items.push(HomePlaylistSummary {
+                    id: pid.to_string(),
+                    title,
+                    subtitle,
+                    thumbnail: upgrade_playlist_thumb(raw_thumb, None),
+                });
+                if row_items.len() >= 16 {
+                    break;
+                }
+            }
+            if !row_items.is_empty() {
+                playlist_rows.push(HomePlaylistRow {
+                    id: "row-curated-playlists".to_string(),
+                    title: "Curated Playlists".to_string(),
+                    items: row_items,
+                });
+                break;
+            }
+        }
+    }
+
     if tracks.len() > 1 {
         for i in (1..tracks.len()).rev() {
             let j = (OsRng.next_u64() as usize) % (i + 1);
@@ -7609,6 +7621,25 @@ pub async fn vault_fetch_home_feed(
         has_more: false,
         source: "ytmusic_native".to_string(),
     })
+}
+
+async fn futures_util_or_join_search<F>(
+    futs: Vec<F>,
+) -> Vec<(&'static str, &'static str, Vec<HomePlaylistSummary>)>
+where
+    F: std::future::Future<Output = (&'static str, &'static str, Vec<HomePlaylistSummary>)> + Send + 'static,
+{
+    let mut handles = Vec::with_capacity(futs.len());
+    for fut in futs {
+        handles.push(tokio::spawn(fut));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(res) = h.await {
+            out.push(res);
+        }
+    }
+    out
 }
 
 async fn execute_ytm_search_json(
@@ -7649,13 +7680,17 @@ async fn execute_ytm_search_json(
     let mut playlists = Vec::new();
     let mut artists = Vec::new();
 
-    let Ok(resp) = client
-        .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-        .header("Content-Type", "application/json")
-        .header("Accept-Language", "en-US,en;q=0.9")
-        .json(&body)
-        .send()
-        .await
+    let Ok(resp) = apply_yt_auth_headers(
+        client
+            .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .header("Content-Type", "application/json")
+            .header("Accept-Language", "en-US,en;q=0.9"),
+        "https://music.youtube.com",
+        true,
+    )
+    .json(&body)
+    .send()
+    .await
     else {
         return (tracks, playlists, artists);
     };
@@ -8421,356 +8456,4 @@ pub async fn vault_fetch_artist_details(
         source: "ytmusic_native".to_string(),
     })
 }
-
-fn validate_cookie_source(raw: &str) -> Result<&'static str, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "auto" => Ok("auto"),
-        "in_app" => Ok("in_app"),
-        "edge" => Ok("edge"),
-        "chrome" => Ok("chrome"),
-        "firefox" => Ok("firefox"),
-        "brave" => Ok("brave"),
-        "none" => Ok("none"),
-        _ => Err("Invalid YouTube cookie source".to_string()),
-    }
-}
-
-fn read_saved_cookie_source() -> String {
-    let lock = YOUTUBE_COOKIE_SOURCE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = lock.read() {
-        if let Some(ref val) = *guard {
-            return val.clone();
-        }
-    }
-    let resolved = cache_sub_dir("auth")
-        .ok()
-        .and_then(|dir| fs::read_to_string(dir.join("yt_cookie_source.txt")).ok())
-        .and_then(|raw| validate_cookie_source(&raw).ok().map(|s| s.to_string()))
-        .unwrap_or_else(|| "auto".to_string());
-    if let Ok(mut guard) = lock.write() {
-        *guard = Some(resolved.clone());
-    }
-    resolved
-}
-
-fn write_saved_cookie_source(source: &str) -> Result<String, String> {
-    let clean = validate_cookie_source(source)?.to_string();
-    let dir = cache_sub_dir("auth")?;
-    fs::write(dir.join("yt_cookie_source.txt"), clean.as_bytes())
-        .map_err(|e| format!("Failed saving cookie source: {e}"))?;
-    let lock = YOUTUBE_COOKIE_SOURCE.get_or_init(|| RwLock::new(None));
-    if let Ok(mut guard) = lock.write() {
-        *guard = Some(clean.clone());
-    }
-    Ok(clean)
-}
-
-fn save_encrypted_yt_cookies(netscape_txt: &str) -> Result<(), String> {
-    let master_key = load_or_create_master_key()?;
-    let encrypted = encrypt_bytes(&master_key, b"yt_cookies_v1", netscape_txt.as_bytes())?;
-    let auth_dir = cache_sub_dir("auth")?;
-    let file_path = confined_path(&auth_dir, "yt_cookies.enc")?;
-    fs::write(file_path, encrypted).map_err(|e| format!("Failed saving YouTube cookies: {e}"))?;
-    Ok(())
-}
-
-fn load_decrypted_yt_cookies() -> Option<String> {
-    let auth_dir = cache_sub_dir("auth").ok()?;
-    let file_path = confined_path(&auth_dir, "yt_cookies.enc").ok()?;
-    if !file_path.is_file() {
-        return None;
-    }
-    let blob = fs::read(&file_path).ok()?;
-    let master_key = load_or_create_master_key().ok()?;
-    let plain = decrypt_bytes(&master_key, b"yt_cookies_v1", &blob).ok()?;
-    let text = String::from_utf8(plain).ok()?;
-    if text.trim().is_empty() {
-        None
-    } else {
-        Some(text)
-    }
-}
-
-fn count_netscape_cookies(raw: &str) -> usize {
-    raw.lines()
-        .filter(|line| {
-            let t = line.trim();
-            !t.is_empty() && !t.starts_with('#') && t.split('\t').count() >= 7
-        })
-        .count()
-}
-
-fn has_yt_auth_cookies(raw: &str) -> bool {
-    const AUTH_COOKIE_NAMES: [&str; 8] = [
-        "SID",
-        "HSID",
-        "SSID",
-        "APISID",
-        "SAPISID",
-        "__Secure-1PSID",
-        "__Secure-3PSID",
-        "LOGIN_INFO",
-    ];
-    raw.lines().any(|line| {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            return false;
-        }
-        let cols: Vec<&str> = t.split('\t').collect();
-        cols.len() >= 7 && AUTH_COOKIE_NAMES.contains(&cols[5].trim()) && !cols[6].trim().is_empty()
-    })
-}
-
-fn is_allowed_yt_cookie_domain(domain: &str) -> bool {
-    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
-    d == "youtube.com"
-        || d.ends_with(".youtube.com")
-        || d == "google.com"
-        || d.ends_with(".google.com")
-        || d == "googlevideo.com"
-        || d.ends_with(".googlevideo.com")
-        || d == "youtu.be"
-}
-
-fn sanitize_cookie_field(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| *c != '\r' && *c != '\n' && *c != '\t')
-        .collect()
-}
-
-fn build_yt_auth_status() -> YoutubeAuthStatus {
-    let source = read_saved_cookie_source();
-    if let Some(decrypted) = load_decrypted_yt_cookies() {
-        let count = count_netscape_cookies(&decrypted);
-        let auth_ok = has_yt_auth_cookies(&decrypted);
-        YoutubeAuthStatus {
-            connected: auth_ok && count > 0,
-            source,
-            cookie_count: count,
-            has_in_app_cookies: auth_ok && count > 0,
-        }
-    } else {
-        YoutubeAuthStatus {
-            connected: false,
-            source,
-            cookie_count: 0,
-            has_in_app_cookies: false,
-        }
-    }
-}
-
-fn sync_youtube_cookies_from_app(app: &tauri::AppHandle) -> Result<YoutubeAuthStatus, String> {
-    let Some(win) = app
-        .get_webview_window("youtube-signin")
-        .or_else(|| app.get_webview_window("main"))
-    else {
-        return Ok(build_yt_auth_status());
-    };
-
-    let mut seen: HashSet<(String, String, String)> = HashSet::new();
-    let mut lines: Vec<String> = vec!["# Netscape HTTP Cookie File".to_string()];
-
-    for target in [
-        "https://www.youtube.com",
-        "https://music.youtube.com",
-        "https://accounts.google.com",
-    ] {
-        let Ok(parsed_url) = tauri::Url::parse(target) else {
-            continue;
-        };
-        let Ok(cookies) = win.cookies_for_url(parsed_url) else {
-            continue;
-        };
-        for c in cookies {
-            let raw_domain = c.domain().unwrap_or(".youtube.com");
-            let domain = sanitize_cookie_field(raw_domain);
-            if !is_allowed_yt_cookie_domain(&domain) {
-                continue;
-            }
-            let name = sanitize_cookie_field(c.name());
-            let value = sanitize_cookie_field(c.value());
-            if name.is_empty() || value.is_empty() {
-                continue;
-            }
-            let path = {
-                let p = sanitize_cookie_field(c.path().unwrap_or("/"));
-                if p.is_empty() {
-                    "/".to_string()
-                } else {
-                    p
-                }
-            };
-            let dedup_key = (domain.to_ascii_lowercase(), name.clone(), path.clone());
-            if !seen.insert(dedup_key) {
-                continue;
-            }
-            let include_subdomains = if domain.starts_with('.') { "TRUE" } else { "FALSE" };
-            let secure = if c.secure().unwrap_or(false) { "TRUE" } else { "FALSE" };
-            let expiry: i64 = c
-                .expires_datetime()
-                .map(|dt| dt.unix_timestamp().max(0))
-                .unwrap_or(0);
-            lines.push(format!(
-                "{domain}\t{include_subdomains}\t{path}\t{secure}\t{expiry}\t{name}\t{value}"
-            ));
-        }
-    }
-
-    let netscape_body = lines.join("\n");
-    if has_yt_auth_cookies(&netscape_body) {
-        save_encrypted_yt_cookies(&netscape_body)?;
-    }
-
-    Ok(build_yt_auth_status())
-}
-
-#[tauri::command]
-pub fn vault_get_youtube_auth_status() -> Result<YoutubeAuthStatus, String> {
-    Ok(build_yt_auth_status())
-}
-
-#[tauri::command]
-pub fn vault_set_youtube_cookie_source(source: String) -> Result<String, String> {
-    write_saved_cookie_source(&source)
-}
-
-pub fn open_system_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-            .map_err(|e| format!("Failed launching default browser: {e}"))?;
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("Failed launching default browser: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| format!("Failed launching default browser: {e}"))?;
-        Ok(())
-    }
-}
-
-#[tauri::command]
-pub fn vault_open_system_url(url: String) -> Result<(), String> {
-    open_system_url(&url)
-}
-
-#[tauri::command]
-pub fn vault_open_youtube_browser() -> Result<(), String> {
-    open_system_url("https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com")
-}
-
-#[tauri::command]
-pub async fn vault_open_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(existing) = app.get_webview_window("youtube-signin") {
-        let _ = existing.destroy();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-
-    let was_connected = build_yt_auth_status().connected;
-    let target_url = if was_connected {
-        "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
-    } else {
-        "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com"
-    };
-    let url = tauri::Url::parse(target_url)
-        .map_err(|e| format!("Invalid sign-in URL: {e}"))?;
-
-    // Isolate WebView2 User Data Directory from "main" (which configures additionalBrowserArgs
-    // in tauri.conf.json). Sharing a data directory across mismatched args causes blank/failed
-    // WebView2 initialization on Windows.
-    let webview_data_dir = cache_sub_dir("yt-webview")?;
-
-    let app_for_load = app.clone();
-    let win = tauri::WebviewWindowBuilder::new(
-        &app,
-        "youtube-signin",
-        tauri::WebviewUrl::External(url),
-    )
-    .title("Sign in to YouTube — Luna Music")
-    .inner_size(520.0, 720.0)
-    .center()
-    .resizable(true)
-    .visible(true)
-    .focused(true)
-    .data_directory(webview_data_dir)
-    .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-    .on_page_load(move |window, payload| {
-        if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished) {
-            let host = payload.url().host_str().unwrap_or("");
-            if host == "www.youtube.com" || host == "music.youtube.com" || host == "m.youtube.com" {
-                if let Ok(status) = sync_youtube_cookies_from_app(&app_for_load) {
-                    if status.connected {
-                        let _ = app_for_load.emit("youtube-auth-updated", status);
-                        if !was_connected {
-                            let win_close = window.clone();
-                            tauri::async_runtime::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(450)).await;
-                                let _ = win_close.close();
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    })
-    .build()
-    .map_err(|e| format!("Failed opening YouTube sign-in window: {e}"))?;
-
-    let _ = win.show();
-    let _ = win.set_focus();
-
-    let app_clone = app.clone();
-    win.on_window_event(move |ev| {
-        if matches!(ev, tauri::WindowEvent::CloseRequested { .. }) {
-            if let Ok(status) = sync_youtube_cookies_from_app(&app_clone) {
-                let _ = app_clone.emit("youtube-auth-updated", status);
-            }
-        }
-    });
-
-    Ok(())
-}
-
-#[tauri::command]
-pub fn vault_sync_youtube_webview_cookies(app: tauri::AppHandle) -> Result<YoutubeAuthStatus, String> {
-    let status = sync_youtube_cookies_from_app(&app)?;
-    if status.connected {
-        if let Some(win) = app.get_webview_window("youtube-signin") {
-            let _ = win.close();
-        }
-    }
-    let _ = app.emit("youtube-auth-updated", status.clone());
-    Ok(status)
-}
-
-#[tauri::command]
-pub fn vault_clear_youtube_signin(app: tauri::AppHandle) -> Result<(), String> {
-    if let Ok(auth_dir) = cache_sub_dir("auth") {
-        if let Ok(path) = confined_path(&auth_dir, "yt_cookies.enc") {
-            let _ = fs::remove_file(path);
-        }
-    }
-    if let Some(win) = app.get_webview_window("youtube-signin") {
-        let _ = win.clear_all_browsing_data();
-        let _ = win.close();
-    } else if let Ok(webview_dir) = cache_sub_dir("yt-webview") {
-        let _ = fs::remove_dir_all(webview_dir);
-    }
-    let status = build_yt_auth_status();
-    let _ = app.emit("youtube-auth-updated", status);
-    Ok(())
-}
-
 

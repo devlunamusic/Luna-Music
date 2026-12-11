@@ -68,6 +68,7 @@ interface PlayerBarProps {
   onToggleQueue: () => void;
   onToggleNowPlaying: () => void;
   onOpenArtist?: (artistName: string) => void;
+  liquidGlass?: boolean;
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -169,6 +170,7 @@ export function PlayerBar({
   onToggleQueue,
   onToggleNowPlaying,
   onOpenArtist,
+  liquidGlass = false,
 }: PlayerBarProps) {
   const safeDuration = duration > 0 ? duration : 1;
   const progressRatio = Math.max(0, Math.min(1, currentTime / safeDuration));
@@ -217,8 +219,14 @@ export function PlayerBar({
         if (currentTrack && allowFullplayer) onToggleNowPlaying();
       }}
       title={currentTrack && allowFullplayer ? 'Open Fullplayer & Lyrics' : undefined}
-      className={`h-[74px] px-5 grid grid-cols-[1.05fr_1.5fr_1.05fr] items-center gap-4 shrink-0 relative transition-all duration-200 rounded-xl bg-[var(--luna-surface)] border border-transparent ${
-        currentTrack && allowFullplayer ? 'cursor-pointer hover:bg-[var(--luna-surface-hover)]' : ''
+      className={`h-[74px] px-5 grid grid-cols-[1.05fr_1.5fr_1.05fr] items-center gap-4 shrink-0 relative transition-all duration-300 rounded-xl ${
+        liquidGlass
+          ? 'bg-gradient-to-br from-white/15 via-white/10 to-white/5 backdrop-blur-2xl border border-white/[0.12] shadow-[0_18px_40px_rgba(0,0,0,0.45),inset_0_1px_1px_rgba(255,255,255,0.22)] ' +
+            (currentTrack && allowFullplayer
+              ? 'cursor-pointer hover:from-white/20 hover:via-white/14 hover:to-white/8 hover:border-white/[0.18]'
+              : '')
+          : 'bg-[var(--luna-surface)] border border-transparent ' +
+            (currentTrack && allowFullplayer ? 'cursor-pointer hover:bg-[var(--luna-surface-hover)]' : '')
       }`}
     >
       {/* Left: Cover + Auto-Marquee Title/Artist + Inline Heart */}

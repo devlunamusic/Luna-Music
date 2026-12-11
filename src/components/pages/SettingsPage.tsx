@@ -22,34 +22,13 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
-import { listen } from '@tauri-apps/api/event';
-import {
-  clearYoutubeSigninNative,
-  getYoutubeAuthStatusNative,
-  isTauriRuntime,
-  openYoutubeBrowserNative,
-  openYoutubeSigninNative,
-  setYoutubeCookieSourceNative,
-  syncYoutubeWebviewCookiesNative,
-} from '../../lib/vaultBridge';
+import { isTauriRuntime } from '../../lib/vaultBridge';
 import type {
   ApiStatus,
   AppSettings,
   VaultStats,
-  YoutubeAuthStatus,
-  YoutubeCookieSource,
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
-
-const COOKIE_SOURCE_OPTIONS = [
-  { id: 'auto', label: 'Auto' },
-  { id: 'in_app', label: 'In-App' },
-  { id: 'edge', label: 'Edge' },
-  { id: 'chrome', label: 'Chrome' },
-  { id: 'firefox', label: 'Firefox' },
-  { id: 'brave', label: 'Brave' },
-  { id: 'none', label: 'None' },
-] as const;
 
 export type SettingsSectionId =
   | 'account'
@@ -108,7 +87,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'account',
         label: 'Account',
         keywords:
-          'account profile email password google login sign out sync',
+          'account profile email password google login sign out sync database library',
         icon: UserIcon,
       },
     ],
@@ -132,7 +111,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'appearance',
         label: 'Appearance',
         keywords:
-          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual',
+          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual liquid glass ios 28 transparent',
         icon: Palette,
       },
     ],
@@ -243,59 +222,13 @@ export function SettingsPage({
   const [copiedPath, setCopiedPath] = useState(false);
   const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
-  const [ytAuthStatus, setYtAuthStatus] = useState<YoutubeAuthStatus | null>(null);
-  const [ytAuthBusy, setYtAuthBusy] = useState(false);
-  const [ytAuthNotice, setYtAuthNotice] = useState<string | null>(null);
   const desktopRuntime = isTauriRuntime();
+
   useEffect(() => {
     if (!requestedSection) return;
     setSearchQuery('');
     setActiveSection(requestedSection.id);
   }, [requestedSection]);
-
-  useEffect(() => {
-    if (!desktopRuntime) return;
-    let active = true;
-    const refreshAuthStatus = () => {
-      void getYoutubeAuthStatusNative().then((st) => {
-        if (active && st) setYtAuthStatus(st);
-      });
-    };
-    refreshAuthStatus();
-
-    let unlisten: (() => void) | undefined;
-    void listen<{
-      connected?: boolean;
-      source?: string;
-      cookie_count?: number;
-      has_in_app_cookies?: boolean;
-    }>('youtube-auth-updated', (event) => {
-      if (!active) return;
-      const p = event.payload;
-      if (p) {
-        setYtAuthStatus({
-          connected: Boolean(p.connected),
-          source: (p.source as YoutubeCookieSource) || settings.youtubeCookieSource || 'auto',
-          cookieCount: Number(p.cookie_count || 0),
-          hasInAppCookies: Boolean(p.has_in_app_cookies),
-        });
-        if (p.connected) {
-          setYtAuthNotice(`YouTube session saved locally (${Number(p.cookie_count || 0)} cookies).`);
-        }
-      } else {
-        refreshAuthStatus();
-      }
-    }).then((fn) => {
-      unlisten = fn;
-    });
-
-    window.addEventListener('focus', refreshAuthStatus);
-    return () => {
-      active = false;
-      window.removeEventListener('focus', refreshAuthStatus);
-      unlisten?.();
-    };
-  }, [desktopRuntime, settings.youtubeCookieSource]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -380,94 +313,6 @@ export function SettingsPage({
       await onSignOut();
     } finally {
       setAccountBusy(false);
-    }
-  };
-
-
-
-  const handleSelectCookieSource = (src: YoutubeCookieSource) => {
-    onUpdateSettings({ youtubeCookieSource: src });
-    if (desktopRuntime) {
-      void setYoutubeCookieSourceNative(src);
-    }
-  };
-
-  const handleOpenYoutubeBrowser = async () => {
-    setYtAuthNotice(null);
-    const res = await openYoutubeBrowserNative();
-    if (res.ok) {
-      setYtAuthNotice(
-        'Opened YouTube sign-in in your default browser. Once signed in, select Edge or Chrome above to use that session.'
-      );
-    } else {
-      setYtAuthNotice(res.error || 'Failed opening browser.');
-    }
-  };
-
-  const handleOpenYoutubeSignin = async () => {
-    if (!desktopRuntime || ytAuthBusy) return;
-    setYtAuthBusy(true);
-    setYtAuthNotice(null);
-    try {
-      const res = await openYoutubeSigninNative();
-      if (res.ok) {
-        setYtAuthNotice(
-          'Finish signing in to YouTube in the popup window, then close it or click Save Session.'
-        );
-      } else {
-        setYtAuthNotice(res.error || 'Unable to open the YouTube sign-in window.');
-      }
-    } finally {
-      setYtAuthBusy(false);
-    }
-  };
-
-  const handleSyncYoutubeSession = async () => {
-    if (!desktopRuntime || ytAuthBusy) return;
-    setYtAuthBusy(true);
-    setYtAuthNotice(null);
-    try {
-      const status = await syncYoutubeWebviewCookiesNative();
-      if (status) {
-        setYtAuthStatus(status);
-        if (status.connected) {
-          if (settings.youtubeCookieSource === 'none') {
-            handleSelectCookieSource('in_app');
-          }
-          setYtAuthNotice(
-            `YouTube session verified & encrypted locally (${status.cookieCount} cookies).`
-          );
-        } else {
-          setYtAuthNotice(
-            'No signed-in YouTube session found yet. Complete sign-in in the popup window first.'
-          );
-        }
-      } else {
-        setYtAuthNotice('Failed reading cookies from the YouTube sign-in window.');
-      }
-    } finally {
-      setYtAuthBusy(false);
-    }
-  };
-
-  const handleClearYoutubeSession = async () => {
-    if (!desktopRuntime || ytAuthBusy) return;
-    setYtAuthBusy(true);
-    setYtAuthNotice(null);
-    try {
-      await clearYoutubeSigninNative();
-      const status = await getYoutubeAuthStatusNative();
-      setYtAuthStatus(
-        status || {
-          connected: false,
-          source: settings.youtubeCookieSource || 'auto',
-          cookieCount: 0,
-          hasInAppCookies: false,
-        }
-      );
-      setYtAuthNotice('Cleared local YouTube sign-in cookies.');
-    } finally {
-      setYtAuthBusy(false);
     }
   };
 
@@ -1045,6 +890,32 @@ export function SettingsPage({
                       label="Toggle Fullplayer"
                       onToggle={() =>
                         onUpdateSettings({ fullplayer: !(settings.fullplayer ?? true) })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+
+              {/* Liquid Glass Style Sub-Settings */}
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">
+                  Liquid Glass Style
+                </h3>
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Liquid Glass for Miniplayer</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Enable transparent iOS 28 liquid glass aesthetic with backdrop blur and specular highlights for the miniplayer
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.liquidGlassMiniplayer ?? false}
+                      label="Toggle Liquid Glass for Miniplayer"
+                      onToggle={() =>
+                        onUpdateSettings({
+                          liquidGlassMiniplayer: !(settings.liquidGlassMiniplayer ?? false),
+                        })
                       }
                     />
                   </div>

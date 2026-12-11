@@ -21,6 +21,7 @@ import {
   isTrackFullyDownloaded,
   type LikedTrackEntry,
   type PageId,
+  type PlaylistSummary,
   type SubscribedArtist,
   type Track,
   type UserPlaylist,
@@ -49,6 +50,7 @@ interface LibraryPageProps {
   onNavigate: (page: PageId) => void;
   onOpenSearch: () => void;
   onSelectPlaylist: (playlistId: string) => void;
+  onOpenRemotePlaylist?: (playlist: PlaylistSummary) => void;
   onOpenArtist?: (artist: { id?: string; name: string }) => void;
   onRemoveFromRecent?: (trackId: string) => void;
   onClearAllRecent?: () => void;
@@ -89,6 +91,7 @@ export function LibraryPage({
   onNavigate,
   onOpenSearch,
   onSelectPlaylist,
+  onOpenRemotePlaylist,
   onOpenArtist,
   onRemoveFromRecent,
   onClearAllRecent,
@@ -172,6 +175,8 @@ export function LibraryPage({
     }
     return list;
   }, [filterText, sortMode, userPlaylists]);
+
+  const displayedPlaylistCount = userPlaylists.length;
 
   const filteredRecentTracks = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -264,7 +269,7 @@ export function LibraryPage({
               <p className="text-xs sm:text-sm text-zinc-300/85 mt-1 font-normal">
                 {visibleLikedEntries.length} liked
                 {' · '}
-                {userPlaylists.length} {userPlaylists.length === 1 ? 'playlist' : 'playlists'}
+                {displayedPlaylistCount} {displayedPlaylistCount === 1 ? 'playlist' : 'playlists'}
                 {' · '}
                 {subscribedArtists.length} {subscribedArtists.length === 1 ? 'artist' : 'artists'}
                 {' · '}

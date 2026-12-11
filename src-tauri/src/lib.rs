@@ -61,13 +61,6 @@ pub fn run() {
             crypto_vault::vault_fetch_search,
             crypto_vault::vault_fetch_artist_details,
             crypto_vault::vault_resolve_stream_info,
-            crypto_vault::vault_get_youtube_auth_status,
-            crypto_vault::vault_set_youtube_cookie_source,
-            crypto_vault::vault_open_youtube_signin,
-            crypto_vault::vault_open_youtube_browser,
-            crypto_vault::vault_open_system_url,
-            crypto_vault::vault_sync_youtube_webview_cookies,
-            crypto_vault::vault_clear_youtube_signin,
         ])
         .run(context)
         .expect("error while running Luna Music");
