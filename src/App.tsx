@@ -1623,7 +1623,6 @@ export default function App() {
         getHomeFeed(
           1,
           settings.instancePreset,
-          undefined,
           forceSpinner
         ),
         historySeeds.length > 0
@@ -1694,7 +1693,6 @@ export default function App() {
       const data = await getHomeFeed(
         2,
         settings.instancePreset,
-        undefined,
         false
       );
       setHomeTracks((prev) => {
@@ -1996,7 +1994,6 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
-          undefined,
           {
             title: track.title,
             artist: track.artist,
@@ -2434,7 +2431,6 @@ export default function App() {
         void getSuggestedQueueForTrack(
           track,
           settings.instancePreset,
-          undefined,
           controller.signal
         )
           .then((suggestions) => {
@@ -2585,7 +2581,7 @@ export default function App() {
         };
       }
       try {
-        const details = await getPlaylistDetails(ytPlaylistId, undefined, true);
+        const details = await getPlaylistDetails(ytPlaylistId, true);
         const dedupedTracks: Track[] = [];
         const seenIds = new Set<string>();
         for (const t of details.tracks || []) {

@@ -326,7 +326,6 @@ export async function downloadAndCacheTrackAudio(
   trackId: string,
   preset: AppSettings['instancePreset'],
   audioQuality: AppSettings['audioQuality'],
-  customProxyUrl?: string,
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
@@ -362,7 +361,7 @@ export async function downloadAndCacheTrackAudio(
   }
 
   // Web preview fallback via stream proxy — download the exact requested track ID directly
-  const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
+  const blobRes = await getStreamAudioBlob(cleanId, preset);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
       ok: false,
@@ -1628,8 +1627,7 @@ export async function cacheTrackArtwork(track: Track): Promise<boolean> {
 }
 
 export async function cacheTrackArtistImage(
-  track: Track,
-  customProxyUrl?: string
+  track: Track
 ): Promise<boolean> {
   const cleanArtist = cleanArtistLookupName(track.artist);
   if (!cleanArtist || /^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
@@ -1642,7 +1640,7 @@ export async function cacheTrackArtistImage(
     return true;
   }
 
-  const res = await getArtistImage(cleanArtist, customProxyUrl);
+  const res = await getArtistImage(cleanArtist);
   if (!res.url || res.authoritative === false) {
     return false;
   }
@@ -1822,7 +1820,6 @@ export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  _customProxyUrl?: string,
   forceFallback = false
 ): Promise<{
   playbackMode: 'direct' | 'embed';
@@ -1869,7 +1866,6 @@ export async function fetchNativeStreamBlob(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  _customProxyUrl?: string,
   forceFallback = true
 ): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
@@ -1881,7 +1877,6 @@ export async function fetchNativeStreamBlob(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: null,
       forceFallback,
     });
     const bytes = base64ToBytes(res.base64);

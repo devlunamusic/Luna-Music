@@ -88,7 +88,7 @@ export function SearchOverlay({
        setLoading(true);
        setError(null);
        try {
-         const data = await searchMusic(trimmed, 'all', undefined, controller.signal);
+         const data = await searchMusic(trimmed, 'all', controller.signal);
          setTracks(data.tracks || []);
          setPlaylists(data.playlists || []);
          setArtists(data.artists || []);

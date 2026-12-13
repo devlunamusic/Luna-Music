@@ -499,8 +499,14 @@ async fn get_cached_http1_ipv4_client(
     let host_refs: Vec<&str> = sorted_hosts.iter().map(|s| s.as_str()).collect();
     let client = build_http1_ipv4_client(timeout_secs, &host_refs).await?;
     let mut guard = cache.write().await;
-    if guard.len() >= 16 {
-        guard.clear();
+    if guard.len() >= 32 {
+        let oldest_key = guard
+            .iter()
+            .min_by_key(|(_, (_, created_ms))| *created_ms)
+            .map(|(k, _)| k.clone());
+        if let Some(ok) = oldest_key {
+            guard.remove(&ok);
+        }
     }
     guard.insert(cache_key, (client.clone(), now_millis()));
     Ok(client)
@@ -3205,7 +3211,14 @@ async fn try_ytdlp_stream_urls(
     let bin_path = tokio::time::timeout(Duration::from_secs(12), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary not ready yet".to_string())??;
-    let js_runtime = find_existing_js_runtime();
+    let js_runtime = if let Some(rt) = find_existing_js_runtime() {
+        Some(rt)
+    } else {
+        tokio::time::timeout(Duration::from_millis(1500), ensure_js_runtime(setup_client))
+            .await
+            .ok()
+            .flatten()
+    };
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -3223,14 +3236,14 @@ async fn try_ytdlp_stream_urls(
         std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
         std_cmd.args([
             "--extractor-args",
-            "youtube:player_client=android_vr,tv_simply,mweb,web",
+            "youtube:player_client=android_vr,tv,web_embedded,mweb,web",
             "--remote-components",
             "ejs:github",
         ]);
     } else {
         std_cmd.args([
             "--extractor-args",
-            "youtube:player_client=android_vr,tv_simply,web_embedded,mweb",
+            "youtube:player_client=android_vr,tv,web_embedded,mweb",
         ]);
     }
     std_cmd
@@ -3278,7 +3291,7 @@ async fn try_ytdlp_stream_urls(
                 } else {
                     "audio/mp4"
                 };
-                let cl = json.get("filesize").and_then(|v| v.as_u64());
+                let cl = json.get("filesize").and_then(|v| v.as_u64()).or_else(|| json.get("filesize_approx").and_then(|v| v.as_u64()));
                 raw_cands.push((u.to_string(), mime.to_string(), cl));
             }
         }
@@ -3297,7 +3310,7 @@ async fn try_ytdlp_stream_urls(
                     } else {
                         "audio/mp4"
                     };
-                    let cl = f.get("filesize").and_then(|v| v.as_u64());
+                    let cl = f.get("filesize").and_then(|v| v.as_u64()).or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
                     raw_cands.push((u.to_string(), mime.to_string(), cl));
                 }
             }
@@ -3336,7 +3349,7 @@ async fn try_ytdlp_download(
             if let Some(rt) = find_existing_js_runtime() {
                 return Some(rt);
             }
-            tokio::time::timeout(Duration::from_millis(1500), ensure_js_runtime(setup_client))
+            tokio::time::timeout(Duration::from_secs(10), ensure_js_runtime(setup_client))
                 .await
                 .ok()
                 .flatten()
@@ -3458,7 +3471,7 @@ async fn try_ytdlp_download(
     let args1 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=android_vr,tv_simply,mweb,web",
+            "youtube:player_client=android_vr,tv,web_embedded,mweb,web",
         ],
         true,
         true,
@@ -3877,7 +3890,6 @@ async fn download_audio_bytes_for_yt_id(
     source_id: &str,
     preset_val: &str,
     quality_val: &str,
-    _custom_proxy_url: Option<&str>,
     skip_mirrors_flag: bool,
     dl_client: &reqwest::Client,
     api_client: &reqwest::Client,
@@ -4024,7 +4036,7 @@ async fn download_audio_bytes_for_yt_id(
         let mut it_err_count: usize = 0;
         let mut it_bot_count: usize = 0;
         let it_total = if in_it_cooldown { 0 } else { wave1.len() };
-        let wave1_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let wave1_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
 
         loop {
             if !cand_open && active_workers == 0 {
@@ -4286,7 +4298,6 @@ pub async fn vault_download_liked_audio(
     track_id: String,
     preset: Option<String>,
     audio_quality: Option<String>,
-    _custom_proxy_url: Option<String>,
     skip_mirrors: Option<bool>,
     title: Option<String>,
     artist: Option<String>,
@@ -4334,12 +4345,11 @@ pub async fn vault_download_liked_audio(
 
     let mut failures: Vec<String> = Vec::new();
 
-    // Always download audio bytes for the exact primary track ID clicked first
+    // Always download audio bytes for the exact primary track ID clicked
     match download_audio_bytes_for_yt_id(
         id,
         &preset_val,
         &quality_val,
-        None,
         skip_mirrors_flag,
         &dl_client,
         &api_client,
@@ -4355,45 +4365,6 @@ pub async fn vault_download_liked_audio(
             });
         }
         Err(errs) => failures.extend(errs),
-    }
-
-    // Rescue ONLY via strictly matched audio-only version if primary MV/track failed due to playback/restriction (not pure network timeout)
-    let had_non_timeout_block = failures.iter().any(|e| {
-        let lower = e.to_ascii_lowercase();
-        lower.contains("403")
-            || lower.contains("forbidden")
-            || lower.contains("unavailable")
-            || lower.contains("bot")
-            || lower.contains("not a valid audio")
-            || lower.contains("no direct audio")
-    });
-    if is_audio == Some(false) && had_non_timeout_block && title.is_some() {
-        if let Some(song_id) =
-            resolve_audio_song_id_for_track(&api_client, id, title.as_deref(), artist.as_deref())
-                .await
-        {
-            match download_audio_bytes_for_yt_id(
-                &song_id,
-                &preset_val,
-                &quality_val,
-                None,
-                skip_mirrors_flag,
-                &dl_client,
-                &api_client,
-            )
-            .await
-            {
-                Ok((bytes, mime, provider)) => {
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-                    return Ok(DownloadAudioResult {
-                        encrypted_bytes,
-                        mime_type: mime,
-                        provider,
-                    });
-                }
-                Err(errs) => failures.extend(errs),
-            }
-        }
     }
 
     // Summarize non-bot errors alongside at most 1 collapsed bot-check notice so root cause stays visible
@@ -4952,7 +4923,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             // Fast-path: serve already-probed 0..64KB prefix immediately with zero upstream wait!
             if start == 0 && !sources.is_empty() {
                 if let Some(ref prefix_arc) = sources[0].prefetched_prefix {
-                    if !prefix_arc.is_empty() && sources[0].content_length.is_some() {
+                    if !prefix_arc.is_empty() {
                         active_source = Some(sources[0].clone());
                         let slice_data = match req_end_opt {
                             Some(e) => {
@@ -5014,8 +4985,36 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 return;
             };
 
-            let resolved_mime = slice_res.mime_type;
-            let total_opt = slice_res.total_opt.or(src.content_length);
+            let mut resolved_mime = slice_res.mime_type;
+            if resolved_mime == "video/mp4" {
+                resolved_mime = "audio/mp4".to_string();
+            } else if resolved_mime == "video/webm" {
+                resolved_mime = "audio/webm".to_string();
+            }
+            let mut total_opt = slice_res.total_opt.or(src.content_length);
+            if total_opt.is_none() {
+                if let Ok(probe_resp) = proxy_client
+                    .get(&src.url)
+                    .header(reqwest::header::RANGE, "bytes=0-0")
+                    .timeout(Duration::from_millis(1500))
+                    .send()
+                    .await
+                {
+                    if let Some(cr) = probe_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if let Some(slash_idx) = cr.rfind('/') {
+                            if let Ok(t) = cr[slash_idx + 1..].trim().parse::<u64>() {
+                                if t > 0 {
+                                    total_opt = Some(t);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let first_bytes = slice_res.slice;
 
             if let Some(full_bytes) = slice_res.full_body_for_cache {
@@ -5184,17 +5183,40 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     let _ = writer.shutdown().await;
                 } else if start > 0 {
-                    // Open-ended range past byte 0 without known total: MUST send 206 Partial Content with wildcard total
-                    let chunk_end = start + first_bytes.len() as u64 - 1;
-                    let chunk_len = first_bytes.len();
+                    // Open-ended range past byte 0 without known total: stream slices until EOF (never prematurely truncate!)
                     let hdr = format!(
-                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {chunk_len}\r\nContent-Range: bytes {start}-{chunk_end}/*\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Range: bytes {start}-*/*\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                     );
                     if writer.write_all(hdr.as_bytes()).await.is_err() {
                         return;
                     }
-                    let _ = writer.write_all(&first_bytes).await;
+                    if writer.write_all(&first_bytes).await.is_err() {
+                        return;
+                    }
                     let _ = writer.flush().await;
+                    let mut offset = start + first_bytes.len() as u64;
+                    loop {
+                        let next_end = offset + SLICE_SIZE - 1;
+                        match fetch_upstream_slice_with_retry(
+                            &proxy_client,
+                            &src,
+                            &sources,
+                            None,
+                            offset,
+                            next_end,
+                        )
+                        .await
+                        {
+                            Ok(next_res) if !next_res.slice.is_empty() => {
+                                if writer.write_all(&next_res.slice).await.is_err() {
+                                    return;
+                                }
+                                let _ = writer.flush().await;
+                                offset += next_res.slice.len() as u64;
+                            }
+                            _ => break,
+                        }
+                    }
                     let _ = writer.shutdown().await;
                 } else {
                     // Range bytes=0- without known upstream Content-Length: stream 200 OK slices from byte 0

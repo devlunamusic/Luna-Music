@@ -111,7 +111,6 @@ async function handleGenericFallback<T>(url: string): Promise<T> {
 export async function getHomeFeed(
   batch: number = 1,
   preset: string = 'auto',
-  customProxyUrl?: string,
   forceRefresh: boolean = false
 ): Promise<{
   tracks: Track[];
@@ -120,12 +119,21 @@ export async function getHomeFeed(
   hasMore: boolean;
   source: string;
 }> {
-  const base = getCleanBaseUrl(customProxyUrl);
+  // 1. Tauri Desktop native YouTube Music / Piped resolver (zero CORS, direct local engine)
+  if (isTauriRuntime()) {
+    const nativeFeed = await fetchHomeFeedNative(batch, preset);
+    if (
+      nativeFeed &&
+      (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
+    ) {
+      return nativeFeed;
+    }
+  }
 
-  // 1. Try local Express backend or user-configured custom proxy server
-  if (!isTauriRuntime() || Boolean(base)) {
+  // 2. Web browser: Try local Express backend or proxy server
+  if (!isTauriRuntime()) {
     const refreshParam = forceRefresh ? `&refresh=1&_ts=${Date.now()}` : '';
-    const targetUrl = `${base}/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}${refreshParam}`;
+    const targetUrl = `/api/newpipe/home?batch=${batch}&preset=${encodeURIComponent(preset)}${refreshParam}`;
     const result = await safeFetchJson<{
       tracks?: Track[];
       playlists?: PlaylistSummary[];
@@ -133,7 +141,7 @@ export async function getHomeFeed(
       hasMore?: boolean;
     }>(targetUrl, {
       cache: forceRefresh ? 'no-store' : 'default',
-      signal: AbortSignal.timeout(22000),
+      signal: AbortSignal.timeout(18000),
     });
 
     if (result.ok && result.data) {
@@ -150,20 +158,9 @@ export async function getHomeFeed(
           playlists,
           playlistRows: rows,
           hasMore: Boolean(result.data.hasMore),
-          source: 'proxy_server',
+          source: 'web_backend',
         };
       }
-    }
-  }
-
-  // 2. Tauri Desktop native YouTube Music / Piped resolver (zero CORS, no proxy server required)
-  if (isTauriRuntime()) {
-    const nativeFeed = await fetchHomeFeedNative(batch, preset, customProxyUrl);
-    if (
-      nativeFeed &&
-      (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
-    ) {
-      return nativeFeed;
     }
   }
 
@@ -304,16 +301,21 @@ export async function getHomeFeed(
 /**
  * Fetches status of the streaming engine or proxy
  */
-export async function getApiStatus(customProxyUrl?: string): Promise<ApiStatus> {
-  const base = getCleanBaseUrl(customProxyUrl);
-  if (!isTauriRuntime() || Boolean(base)) {
-    const result = await safeFetchJson<ApiStatus>(`${base}/api/newpipe/status`);
-    if (result.ok && result.data) {
-      return result.data;
-    }
+export async function getApiStatus(): Promise<ApiStatus> {
+  if (isTauriRuntime()) {
+    return {
+      newpipeConfigured: true,
+      apiKeyConfigured: true,
+      zeroServerStorage: true,
+      presets: ['auto', 'piped_private', 'piped_adminforge', 'piped_kavin'],
+    };
+  }
+  const result = await safeFetchJson<ApiStatus>('/api/newpipe/status');
+  if (result.ok && result.data) {
+    return result.data;
   }
   return {
-    newpipeConfigured: Boolean(customProxyUrl?.trim()),
+    newpipeConfigured: false,
     apiKeyConfigured: false,
     zeroServerStorage: true,
     presets: ['auto', 'piped_private', 'piped_adminforge', 'piped_kavin'],
@@ -331,17 +333,30 @@ function sortAudioFirst(tracks: Track[]): Track[] {
 export async function searchMusic(
   query: string,
   filter: string = 'all',
-  customProxyUrl?: string,
   signal?: AbortSignal
 ): Promise<{ tracks: Track[]; playlists: PlaylistSummary[]; artists: ArtistSummary[] }> {
   const trimmed = query.trim();
   if (!trimmed) return { tracks: [], playlists: [], artists: [] };
 
-  const base = getCleanBaseUrl(customProxyUrl);
+  // 1. Tauri Desktop native YouTube Music search (zero CORS, direct local engine)
+  if (isTauriRuntime() && !signal?.aborted) {
+    const native = await fetchSearchNative(trimmed, filter);
+    if (signal?.aborted) return { tracks: [], playlists: [], artists: [] };
+    if (native && (native.tracks.length > 0 || native.artists.length > 0)) {
+      return {
+        tracks: sortAudioFirst(native.tracks),
+        playlists: native.playlists,
+        artists: native.artists.map((a) => ({
+          ...a,
+          thumbnail: upgradeAvatarUrl(a.thumbnail),
+        })),
+      };
+    }
+  }
 
-  // 1. Try remote or local proxy
-  if (!isTauriRuntime() || Boolean(base)) {
-    const targetUrl = `${base}/api/newpipe/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(filter)}`;
+  // 2. Web browser: Try local Express backend
+  if (!isTauriRuntime() && !signal?.aborted) {
+    const targetUrl = `/api/newpipe/search?q=${encodeURIComponent(trimmed)}&filter=${encodeURIComponent(filter)}`;
     const result = await safeFetchJson<{
       tracks?: Track[];
       playlists?: PlaylistSummary[];
@@ -367,22 +382,6 @@ export async function searchMusic(
         artists: (result.data.artists || []).map((a) => ({
           ...a,
           name: stripTopicSuffix(a.name) || a.name,
-          thumbnail: upgradeAvatarUrl(a.thumbnail),
-        })),
-      };
-    }
-  }
-
-  // 2. Tauri Desktop native YouTube Music search (zero CORS, no proxy server required)
-  if (isTauriRuntime() && !signal?.aborted) {
-    const native = await fetchSearchNative(trimmed, filter, customProxyUrl);
-    if (signal?.aborted) return { tracks: [], playlists: [], artists: [] };
-    if (native && (native.tracks.length > 0 || native.artists.length > 0)) {
-      return {
-        tracks: sortAudioFirst(native.tracks),
-        playlists: native.playlists,
-        artists: native.artists.map((a) => ({
-          ...a,
           thumbnail: upgradeAvatarUrl(a.thumbnail),
         })),
       };
@@ -492,20 +491,32 @@ export async function searchMusic(
  * Fetches full artist page & discography via NewPipe API / YouTube Music
  */
 export async function getArtistDetails(
-  params: { id?: string; name?: string; preset?: string },
-  customProxyUrl?: string
+  params: { id?: string; name?: string; preset?: string }
 ): Promise<ArtistDetails> {
-  const base = getCleanBaseUrl(customProxyUrl);
   const cleanParamName = stripTopicSuffix(params.name) || params.name;
 
-  // 1. Try local Express backend or user-configured custom proxy server
-  if (!isTauriRuntime() || Boolean(base)) {
+  // 1. Tauri Desktop native YouTube Music artist resolver (zero CORS, direct local engine)
+  if (isTauriRuntime()) {
+    const native = await fetchArtistDetailsNative({ id: params.id, name: cleanParamName });
+    if (
+      native &&
+      (native.topTracks.length > 0 ||
+        native.albums.length > 0 ||
+        native.playlists.length > 0 ||
+        native.relatedArtists.length > 0)
+    ) {
+      return native;
+    }
+  }
+
+  // 2. Web browser: Try local Express backend
+  if (!isTauriRuntime()) {
     const qs = new URLSearchParams();
     if (params.id) qs.set('id', params.id);
     if (cleanParamName) qs.set('name', cleanParamName);
     if (params.preset) qs.set('preset', params.preset);
 
-    const result = await safeFetchJson<ArtistDetails>(`${base}/api/newpipe/artist?${qs.toString()}`);
+    const result = await safeFetchJson<ArtistDetails>(`/api/newpipe/artist?${qs.toString()}`);
     if (result.ok && result.data) {
       return {
         ...result.data,
@@ -531,23 +542,6 @@ export async function getArtistDetails(
           thumbnail: upgradeAvatarUrl(ra.thumbnail),
         })),
       };
-    }
-  }
-
-  // 2. Tauri Desktop native YouTube Music artist resolver (Top Songs, Albums & Singles, Featured On, Fans Might Also Like)
-  if (isTauriRuntime()) {
-    const native = await fetchArtistDetailsNative(
-      { id: params.id, name: cleanParamName },
-      customProxyUrl
-    );
-    if (
-      native &&
-      (native.topTracks.length > 0 ||
-        native.albums.length > 0 ||
-        native.playlists.length > 0 ||
-        native.relatedArtists.length > 0)
-    ) {
-      return native;
     }
   }
 
@@ -648,7 +642,7 @@ export async function getArtistDetails(
   }
 
   if (topTracks.length < 8 && resolvedName) {
-    const searchRes = await searchMusic(resolvedName, 'songs', customProxyUrl);
+    const searchRes = await searchMusic(resolvedName, 'songs');
     const seen = new Set(topTracks.map((t) => t.id));
     for (const t of searchRes.tracks) {
       if (!seen.has(t.id)) {
@@ -739,7 +733,6 @@ export function parseYouTubePlaylistId(input: string): string | null {
  */
 export async function getPlaylistDetails(
   playlistId: string,
-  customProxyUrl?: string,
   strict: boolean = false
 ): Promise<{
   id?: string;
@@ -750,35 +743,36 @@ export async function getPlaylistDetails(
 }> {
   const cleanId = playlistId.startsWith('VL') ? playlistId.slice(2) : playlistId;
 
-  // 1. Try proxy / local backend server
-  const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/newpipe/playlist/${encodeURIComponent(playlistId)}`;
-  const result = await safeFetchJson<{
-    id?: string;
-    title?: string;
-    subtitle?: string;
-    thumbnail?: string;
-    tracks?: Track[];
-  }>(targetUrl);
-  if (result.ok && result.data && Array.isArray(result.data.tracks) && result.data.tracks.length > 0) {
-    return {
-      id: result.data.id || cleanId,
-      title: result.data.title,
-      subtitle: result.data.subtitle,
-      thumbnail: upgradeThumbnailUrl(result.data.thumbnail),
-      tracks: result.data.tracks.map((t) => ({
-        ...t,
-        artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
-        thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
-      })),
-    };
-  }
-
-  // 2. Tauri Desktop native YouTube Innertube + Next + Invidious resolver (zero CORS)
+  // 1. Tauri Desktop native YouTube Innertube + Next + Invidious resolver (zero CORS, direct engine)
   if (isTauriRuntime()) {
-    const nativePlaylist = await fetchYouTubePlaylistNative(playlistId, customProxyUrl);
+    const nativePlaylist = await fetchYouTubePlaylistNative(playlistId);
     if (nativePlaylist && nativePlaylist.tracks.length > 0) {
       return nativePlaylist;
+    }
+  }
+
+  // 2. Web browser: Try local Express backend server
+  if (!isTauriRuntime()) {
+    const targetUrl = `/api/newpipe/playlist/${encodeURIComponent(playlistId)}`;
+    const result = await safeFetchJson<{
+      id?: string;
+      title?: string;
+      subtitle?: string;
+      thumbnail?: string;
+      tracks?: Track[];
+    }>(targetUrl);
+    if (result.ok && result.data && Array.isArray(result.data.tracks) && result.data.tracks.length > 0) {
+      return {
+        id: result.data.id || cleanId,
+        title: result.data.title,
+        subtitle: result.data.subtitle,
+        thumbnail: upgradeThumbnailUrl(result.data.thumbnail),
+        tracks: result.data.tracks.map((t) => ({
+          ...t,
+          artist: stripTopicSuffix(t.artist) || 'Unknown Artist',
+          thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
+        })),
+      };
     }
   }
 
@@ -910,20 +904,20 @@ export async function getPlaylistDetails(
  * Fetches lyrics using LRCLIB
  */
 export async function getLyrics(
-  params: URLSearchParams,
-  customProxyUrl?: string
+  params: URLSearchParams
 ): Promise<LyricsResponse> {
-  const base = getCleanBaseUrl(customProxyUrl);
-  const queryParams = new URLSearchParams(params);
-  queryParams.set('provider', 'lrclib');
-  const targetUrl = `${base}/api/lyrics?${queryParams.toString()}`;
+  if (!isTauriRuntime()) {
+    const queryParams = new URLSearchParams(params);
+    queryParams.set('provider', 'lrclib');
+    const targetUrl = `/api/lyrics?${queryParams.toString()}`;
 
-  const result = await safeFetchJson<LyricsResponse>(targetUrl);
-  if (result.ok && result.data && (result.data.syncedLyrics || result.data.plainLyrics)) {
-    return {
-      ...result.data,
-      provider: 'LRCLIB',
-    };
+    const result = await safeFetchJson<LyricsResponse>(targetUrl);
+    if (result.ok && result.data && (result.data.syncedLyrics || result.data.plainLyrics)) {
+      return {
+        ...result.data,
+        provider: 'LRCLIB',
+      };
+    }
   }
 
   const title = params.get('title') || 'Song';
@@ -984,8 +978,7 @@ export async function getLyrics(
  * Fetches artist image
  */
 export async function getArtistImage(
-  artist: string,
-  customProxyUrl?: string
+  artist: string
 ): Promise<{ url: string; authoritative?: boolean }> {
   const clean = cleanArtistLookupName(artist);
 
@@ -998,7 +991,7 @@ export async function getArtistImage(
   }
 
   // 1. Desktop Tauri native resolver (YouTube Music + Piped channels, zero CORS issues, saves to local cache/artists)
-  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+  if (isTauriRuntime()) {
     try {
       const { fetchAndCacheArtistImage } = await import('./vaultBridge');
       const dataUrl = await fetchAndCacheArtistImage(clean);
@@ -1010,16 +1003,16 @@ export async function getArtistImage(
     }
   }
 
-  // 2. Local Express backend or custom proxy server
-  const base = getCleanBaseUrl(customProxyUrl);
-  const targetUrl = `${base}/api/artist-image?artist=${encodeURIComponent(clean)}`;
-
-  const result = await safeFetchJson<{ url?: string; authoritative?: boolean }>(targetUrl);
-  if (result.ok && result.data?.url) {
-    return {
-      url: upgradeAvatarUrl(result.data.url),
-      authoritative: result.data.authoritative !== false,
-    };
+  // 2. Web browser: Try local Express backend
+  if (!isTauriRuntime()) {
+    const targetUrl = `/api/artist-image?artist=${encodeURIComponent(clean)}`;
+    const result = await safeFetchJson<{ url?: string; authoritative?: boolean }>(targetUrl);
+    if (result.ok && result.data?.url) {
+      return {
+        url: upgradeAvatarUrl(result.data.url),
+        authoritative: result.data.authoritative !== false,
+      };
+    }
   }
 
   // 3. Direct Piped mirrors (channel search - authoritative)
@@ -1153,13 +1146,12 @@ export function prewarmStreamInfo(
   const cached = STREAM_INFO_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > now) return;
 
-  void getStreamInfo(cleanId, preset, undefined, audioQuality, false).catch(() => {});
+  void getStreamInfo(cleanId, preset, audioQuality, false).catch(() => {});
 }
 
 export async function getStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  _customProxyUrl?: string,
   audioQuality: AppSettings['audioQuality'] = 'best',
   forceFallback = false
 ): Promise<StreamInfoResult> {
@@ -1181,7 +1173,6 @@ export async function getStreamInfo(
         videoId,
         preset,
         audioQuality,
-        undefined,
         forceFallback
       );
       if (nativeStream?.playbackMode === 'direct' && nativeStream.streamProxyUrl) {
@@ -1337,8 +1328,7 @@ export async function getStreamInfo(
  * Fetches LRCLIB lyrics for background offline caching
  */
 export async function prefetchLyricsForTrack(
-  track: Track,
-  customProxyUrl?: string
+  track: Track
 ): Promise<{ provider: 'lrclib'; candidate: LyricsCandidate } | null> {
   try {
     const params = new URLSearchParams({
@@ -1349,7 +1339,7 @@ export async function prefetchLyricsForTrack(
       provider: 'lrclib',
     });
     if (track.album) params.set('album', track.album);
-    const data = await getLyrics(params, customProxyUrl);
+    const data = await getLyrics(params);
     if (data.syncedLyrics || data.plainLyrics) {
       return {
         provider: 'lrclib',
@@ -1374,7 +1364,6 @@ export async function prefetchLyricsForTrack(
 export async function getStreamAudioBlob(
   videoId: string,
   preset: string = 'auto',
-  customProxyUrl?: string,
   forceFallback = false
 ): Promise<{ ok: boolean; buffer?: ArrayBuffer; mimeType?: string; error?: string }> {
   if (!isTauriRuntime()) {
@@ -1497,7 +1486,6 @@ export async function getStreamAudioBlob(
 export async function getSuggestedQueueForTrack(
   track: Track,
   preset: string = 'auto',
-  customProxyUrl?: string,
   signal?: AbortSignal
 ): Promise<Track[]> {
   if (!track?.id) return [];
@@ -1516,25 +1504,26 @@ export async function getSuggestedQueueForTrack(
     return out;
   };
 
-  // 1. Server backend / custom proxy (/api/newpipe/suggestions/:videoId uses NEWPIPE_API_KEY + YouTube Music Radio)
-  const base = getCleanBaseUrl(customProxyUrl);
-  const qs = new URLSearchParams({ preset });
-  if (track.title) qs.set('title', track.title);
-  if (track.artist) qs.set('artist', track.artist);
-  const targetUrl = `${base}/api/newpipe/suggestions/${encodeURIComponent(track.id)}?${qs.toString()}`;
-
-  const result = await safeFetchJson<{ tracks?: Track[] }>(targetUrl, { signal });
-  if (signal?.aborted) return [];
-  if (result.ok && Array.isArray(result.data?.tracks) && result.data.tracks.length > 0) {
-    return filterFresh(result.data.tracks);
-  }
-
-  // 2. Tauri Desktop native YouTube Music / YouTube / Piped Up Next resolver
+  // 1. Tauri Desktop native YouTube Music / YouTube / Piped Up Next resolver (zero CORS, direct local engine)
   if (isTauriRuntime()) {
-    const native = await fetchQueueSuggestionsNative(track, customProxyUrl);
+    const native = await fetchQueueSuggestionsNative(track);
     if (signal?.aborted) return [];
     if (native.length > 0) {
       return filterFresh(native);
+    }
+  }
+
+  // 2. Web browser: Try local Express backend
+  if (!isTauriRuntime()) {
+    const qs = new URLSearchParams({ preset });
+    if (track.title) qs.set('title', track.title);
+    if (track.artist) qs.set('artist', track.artist);
+    const targetUrl = `/api/newpipe/suggestions/${encodeURIComponent(track.id)}?${qs.toString()}`;
+
+    const result = await safeFetchJson<{ tracks?: Track[] }>(targetUrl, { signal });
+    if (signal?.aborted) return [];
+    if (result.ok && Array.isArray(result.data?.tracks) && result.data.tracks.length > 0) {
+      return filterFresh(result.data.tracks);
     }
   }
 
@@ -1600,7 +1589,7 @@ export async function getSuggestedQueueForTrack(
     : track.title;
   if (q && !signal?.aborted) {
     try {
-      const searchRes = await searchMusic(q, 'songs', customProxyUrl, signal);
+      const searchRes = await searchMusic(q, 'songs', signal);
       return filterFresh(searchRes.tracks).slice(0, 20);
     } catch {
       // ignore
@@ -1616,14 +1605,13 @@ export async function getSuggestedQueueForTrack(
 export async function getPersonalizedTopTracks(
   seeds: Track[],
   preset: string = 'auto',
-  customProxyUrl?: string,
   signal?: AbortSignal
 ): Promise<Track[]> {
   if (seeds.length === 0) return [];
   const chosenSeeds = seeds.slice(0, 3);
   const outcomes = await Promise.allSettled(
     chosenSeeds.map((seed) =>
-      getSuggestedQueueForTrack(seed, preset, customProxyUrl, signal)
+      getSuggestedQueueForTrack(seed, preset, signal)
     )
   );
   if (signal?.aborted) return [];
