@@ -1028,14 +1028,12 @@ export default function App() {
             echoOnStop: _legacyEcho,
             fadeOutOnStop: _legacyFade,
             echoStyle: _legacyStyle,
-            proxyServerUrl: _legacyProxy,
             ...cleanSavedSettings
           } = savedSettings as AppSettings & {
             liquidGlassStyle?: unknown;
             echoOnStop?: unknown;
             fadeOutOnStop?: unknown;
             echoStyle?: unknown;
-            proxyServerUrl?: unknown;
           };
           setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings });
         }

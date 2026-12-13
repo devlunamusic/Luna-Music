@@ -56,30 +56,6 @@ export interface NormalizedArtist {
   subscriberText?: string;
 }
 
-function getConfiguredNewpipeBase(): string | null {
-  const raw = process.env.NEWPIPE_API_URL?.trim();
-  if (!raw) return null;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-    return parsed.origin + parsed.pathname.replace(/\/+$/, '');
-  } catch {
-    return null;
-  }
-}
-
-function buildNewpipeHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    Accept: 'application/json',
-    'User-Agent': 'LunaMusic-Tauri/1.0',
-  };
-  const apiKey = process.env.NEWPIPE_API_KEY?.trim();
-  if (apiKey) {
-    headers['Authorization'] = `Bearer ${apiKey}`;
-    headers['X-API-Key'] = apiKey;
-  }
-  return headers;
-}
 
 function parseDurationToSeconds(text: string): number {
   if (!text) return 0;
@@ -899,7 +875,6 @@ async function fetchYtMusicSearch(
 
 function isAllowedUpstreamAudioUrl(
   candidateUrl: string,
-  configuredBase: string | null,
   extraAllowedOrigin?: string | null
 ): boolean {
   try {
@@ -918,10 +893,6 @@ function isAllowedUpstreamAudioUrl(
       return false;
     }
     if (host.endsWith('.googlevideo.com')) return true;
-    if (configuredBase) {
-      const baseHost = new URL(configuredBase).hostname.toLowerCase();
-      if (host === baseHost) return true;
-    }
     if (extraAllowedOrigin) {
       const extraHost = new URL(extraAllowedOrigin).hostname.toLowerCase();
       if (host === extraHost) return true;
@@ -1013,6 +984,14 @@ function resolveYtdlpCommand(): { cmd: string; prefixArgs: string[] } | null {
   const localExe = path.resolve(__dirname, 'yt-dlp.exe');
   if (fs.existsSync(localExe)) {
     return { cmd: localExe, prefixArgs: [] };
+  }
+  const binName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, binName);
+    if (fs.existsSync(candidate)) {
+      return { cmd: candidate, prefixArgs: [] };
+    }
   }
   return null;
 }
@@ -1106,7 +1085,7 @@ async function resolveViaServerYtdlp(
       const targetUrl = topIsAudioOnly ? parsed.url : audioFmt?.url;
       const ua = parsed.http_headers?.['User-Agent'];
       const probedSlice =
-        targetUrl && isAllowedUpstreamAudioUrl(targetUrl, null)
+        targetUrl && isAllowedUpstreamAudioUrl(targetUrl)
           ? await probeUpstreamAudioCandidate(targetUrl, ua, false, 2500)
           : null;
       if (targetUrl && probedSlice) {
@@ -1362,16 +1341,10 @@ async function resolveNewpipeStreamUncached(
   preset = 'auto',
   forceFallback = false
 ): Promise<ResolvedStreamInfo> {
-  const configuredBase = getConfiguredNewpipeBase();
-  const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-  const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-  const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
+  const candidates: Array<{ name: string; url: string }> = [];
 
-  if (configuredBase) {
-    candidates.push({ name: 'configured_newpipe', url: configuredBase, withKey: true });
-  }
   if (preset && PIPED_ALLOWLIST[preset]) {
-    candidates.push({ name: preset, url: PIPED_ALLOWLIST[preset], withKey: false });
+    candidates.push({ name: preset, url: PIPED_ALLOWLIST[preset] });
   }
 
   const fallbackEmbedResult: ResolvedStreamInfo = {
@@ -1388,10 +1361,10 @@ async function resolveNewpipeStreamUncached(
   };
 
   const candidateTasks = candidates.map(async (node) => {
-    const endpoint = `${node.url}/streams/${videoId}${node.withKey ? keyQuery : ''}`;
+    const endpoint = `${node.url}/streams/${videoId}`;
     const resp = await fetch(endpoint, {
-      headers: node.withKey ? buildNewpipeHeaders() : { Accept: 'application/json' },
-      signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(forceFallback ? 4500 : 3200),
     });
     if (!resp.ok) throw new Error('Candidate failed');
     const json = (await resp.json()) as {
@@ -1425,7 +1398,7 @@ async function resolveNewpipeStreamUncached(
         }
         return (
           (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4') || mime.includes('m4a')) &&
-          isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
+          isAllowedUpstreamAudioUrl(s.url, node.url)
         );
       })
       .sort((a, b) => {
@@ -1436,7 +1409,7 @@ async function resolveNewpipeStreamUncached(
 
     const best = streams[0];
     const probedSlice = best?.url
-      ? await probeUpstreamAudioCandidate(best.url, undefined, false, 1000)
+      ? await probeUpstreamAudioCandidate(best.url, undefined, false, 1800)
       : null;
     if (best?.url && probedSlice) {
       const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
@@ -1610,7 +1583,7 @@ async function resolveNewpipeStreamUncached(
             contentCheckOk: true,
             racyCheckOk: true,
           }),
-          signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
+          signal: AbortSignal.timeout(forceFallback ? 4500 : 3200),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
@@ -1637,7 +1610,7 @@ async function resolveNewpipeStreamUncached(
             ) {
               return false;
             }
-            return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+            return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url);
           })
           .sort((a, b) => {
             const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
@@ -1648,7 +1621,7 @@ async function resolveNewpipeStreamUncached(
 
         for (const cand of audio.slice(0, 2)) {
           const probedSlice = cand.url
-            ? await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 1100)
+            ? await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 1800)
             : null;
           if (cand.url && probedSlice) {
             const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
@@ -1680,7 +1653,7 @@ async function resolveNewpipeStreamUncached(
   const pipedTasks = publicPipedNodes.map(async (nodeUrl) => {
     const resp = await fetch(`${nodeUrl}/streams/${videoId}`, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
+      signal: AbortSignal.timeout(forceFallback ? 4500 : 3200),
     });
     if (!resp.ok) throw new Error('Piped HTTP error');
     const json = (await resp.json()) as {
@@ -1709,7 +1682,7 @@ async function resolveNewpipeStreamUncached(
         }
         return (
           (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
-          isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
+          isAllowedUpstreamAudioUrl(s.url, nodeUrl)
         );
       })
       .sort((a, b) => {
@@ -1719,7 +1692,7 @@ async function resolveNewpipeStreamUncached(
       });
     for (const cand of streams.slice(0, 2)) {
       const probedSlice = cand.url
-        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000)
+        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1800)
         : null;
       if (cand.url && probedSlice) {
         const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
@@ -1755,7 +1728,7 @@ async function resolveNewpipeStreamUncached(
     try {
       const resp = await fetch(`${nodeUrl}/api/v1/videos/${videoId}`, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
+        signal: AbortSignal.timeout(forceFallback ? 4500 : 3200),
       });
       if (resp.ok) {
         const json = (await resp.json()) as {
@@ -1786,7 +1759,7 @@ async function resolveNewpipeStreamUncached(
             }
             return (
               (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
-              isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
+              isAllowedUpstreamAudioUrl(f.url, nodeUrl)
             );
           })
           .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
@@ -1801,7 +1774,7 @@ async function resolveNewpipeStreamUncached(
         }
       }
     } catch {
-      // probe single local proxy candidate below
+      // probe single upstream candidate below
     }
 
     if (streams.length > 0 || forceFallback) {
@@ -1813,8 +1786,8 @@ async function resolveNewpipeStreamUncached(
     }
 
     for (const cand of streams) {
-      const probedSlice = isAllowedUpstreamAudioUrl(cand.url, configuredBase, nodeUrl)
-        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000)
+      const probedSlice = isAllowedUpstreamAudioUrl(cand.url, nodeUrl)
+        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1800)
         : null;
       if (probedSlice) {
         const isWebm = cand.type.includes('webm') || cand.type.includes('opus');
@@ -1852,7 +1825,7 @@ async function resolveNewpipeStreamUncached(
     ...innertubeTasks,
     ...pipedTasks,
     ...invidiousTasks,
-    ...(forceFallback ? [ytdlpTask()] : []),
+    ...(resolveYtdlpCommand() ? [ytdlpTask()] : []),
   ];
 
   if (allDirectTasks.length > 0) {
@@ -1860,7 +1833,7 @@ async function resolveNewpipeStreamUncached(
       const fastWinner = await Promise.race([
         Promise.any(allDirectTasks),
         new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), forceFallback ? 3400 : 1150)
+          setTimeout(() => resolve(null), forceFallback ? 8500 : 4500)
         ),
       ]);
       if (fastWinner?.audioUrl) {
@@ -1915,10 +1888,9 @@ async function createApp() {
   };
 
   app.get('/api/newpipe/status', (_req, res) => {
-    const configuredBase = getConfiguredNewpipeBase();
     res.json({
-      newpipeConfigured: Boolean(configuredBase),
-      apiKeyConfigured: Boolean(process.env.NEWPIPE_API_KEY?.trim()),
+      newpipeConfigured: true,
+      apiKeyConfigured: true,
       zeroServerStorage: true,
       presets: Object.keys(PIPED_ALLOWLIST),
     });
@@ -1949,7 +1921,6 @@ async function createApp() {
       }
 
       const buildPromise = (async (): Promise<HomeFeedPayload> => {
-        const configuredBase = getConfiguredNewpipeBase();
         const emptyObj = (): Record<string, unknown> => ({});
         const pages: Record<string, unknown>[] = [];
         const tracks: NormalizedTrack[] = [];
@@ -2159,13 +2130,10 @@ async function createApp() {
       // Music-only Piped fallback ONLY if YouTube Music returned zero tracks or zero playlists
       if (tracks.length === 0 || (batch <= 1 && playlistRows.length === 0)) {
         const musicMirrors = [
-          ...(configuredBase ? [configuredBase] : []),
           'https://api.piped.private.coffee',
           'https://pipedapi.adminforge.de',
           'https://pipedapi.kavin.rocks',
         ];
-        const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
 
         if (tracks.length === 0) {
           const mirrorQueries = [
@@ -2180,9 +2148,9 @@ async function createApp() {
             const mirrorTracks = await Promise.any(
               musicMirrors.map(async (mirror) => {
                 const npResp = await fetch(
-                  `${mirror}/search?q=${encodeURIComponent(pickedQuery)}&filter=music_songs${keyQuery}`,
+                  `${mirror}/search?q=${encodeURIComponent(pickedQuery)}&filter=music_songs`,
                   {
-                    headers: mirror === configuredBase ? buildNewpipeHeaders() : { Accept: 'application/json' },
+                    headers: { Accept: 'application/json' },
                     signal: AbortSignal.timeout(4500),
                   }
                 );
@@ -2238,9 +2206,9 @@ async function createApp() {
             const mirrorPlaylists = await Promise.any(
               musicMirrors.map(async (mirror) => {
                 const plResp = await fetch(
-                  `${mirror}/search?q=${encodeURIComponent('Top Pop Hits')}&filter=music_playlists${keyQuery}`,
+                  `${mirror}/search?q=${encodeURIComponent('Top Pop Hits')}&filter=music_playlists`,
                   {
-                    headers: mirror === configuredBase ? buildNewpipeHeaders() : { Accept: 'application/json' },
+                    headers: { Accept: 'application/json' },
                     signal: AbortSignal.timeout(4500),
                   }
                 );
@@ -2342,101 +2310,6 @@ async function createApp() {
     }
 
     try {
-      const configuredBase = getConfiguredNewpipeBase();
-      if (configuredBase) {
-        try {
-          const npFilter = filter === 'playlists' ? 'music_playlists' : 'music_songs';
-          const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-          const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-          const [npResp, npArtistsResp] = await Promise.all([
-            fetch(`${configuredBase}/search?q=${encodeURIComponent(q)}&filter=${npFilter}${keyQuery}`, {
-              headers: buildNewpipeHeaders(),
-              signal: AbortSignal.timeout(5500),
-            }),
-            filter === 'all' || filter === 'artists'
-              ? fetch(`${configuredBase}/search?q=${encodeURIComponent(q)}&filter=channels${keyQuery}`, {
-                  headers: buildNewpipeHeaders(),
-                  signal: AbortSignal.timeout(4500),
-                }).catch(() => null)
-              : Promise.resolve(null),
-          ]);
-
-          const artists: NormalizedArtist[] = [];
-          if (npArtistsResp?.ok) {
-            const aj = (await npArtistsResp.json()) as {
-              items?: Array<{
-                url?: string;
-                name?: string;
-                thumbnail?: string;
-                avatarUrl?: string;
-                subscribers?: number;
-              }>;
-            };
-            for (const ch of aj.items || []) {
-              const chMatch = ch.url?.match(/\/channel\/(UC[a-zA-Z0-9_-]{10,})/);
-              const chId = chMatch?.[1];
-              if (chId && ch.name) {
-                const subText =
-                  typeof ch.subscribers === 'number' && ch.subscribers > 0
-                    ? `${new Intl.NumberFormat('en', { notation: 'compact' }).format(ch.subscribers)} subscribers`
-                    : undefined;
-                artists.push({
-                  id: chId,
-                  name: ch.name,
-                  thumbnail: upgradeThumbnailUrl(ch.avatarUrl || ch.thumbnail || ''),
-                  ...(subText ? { subscriberText: subText } : {}),
-                });
-              }
-            }
-          }
-
-          if (npResp.ok) {
-            const json = (await npResp.json()) as {
-              items?: Array<{
-                url?: string;
-                title?: string;
-                name?: string;
-                uploaderName?: string;
-                duration?: number;
-                thumbnail?: string;
-                type?: string;
-              }>;
-            };
-            const tracks: NormalizedTrack[] = [];
-            const playlists: NormalizedPlaylist[] = [];
-            for (const item of json.items || []) {
-              const match = item.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-              const id = match?.[1];
-              if (id && VIDEO_ID_RE.test(id)) {
-                const isVideoItem = item.type === 'video' && npFilter !== 'music_songs';
-                tracks.push({
-                  id,
-                  title: item.title || item.name || 'Untitled',
-                  artist: item.uploaderName || 'Unknown Artist',
-                  durationSeconds: item.duration || 0,
-                  durationLabel: formatSeconds(item.duration || 0),
-                  thumbnail: upgradeThumbnailUrl(item.thumbnail || '', id),
-                  source: 'newpipe',
-                  isAudio: !isVideoItem,
-                });
-              }
-            }
-            if (tracks.length > 0 || playlists.length > 0 || artists.length > 0) {
-              const finalTracks =
-                filter === 'videos' ? tracks : prioritizeAudioTracks(tracks);
-              return res.json({
-                tracks: finalTracks,
-                playlists,
-                artists: filterRelevantArtists(artists, q, finalTracks),
-                source: 'newpipe',
-              });
-            }
-          }
-        } catch {
-          // fallback to direct YouTube Music search
-        }
-      }
-
       const result = await fetchYtMusicSearch(q, filter);
       res.json({ ...result, source: 'ytmusic' });
     } catch (err) {
@@ -3024,55 +2897,7 @@ async function createApp() {
     };
 
     try {
-      const configuredBase = getConfiguredNewpipeBase();
-      const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-      const newpipeHeaders = buildNewpipeHeaders();
-
-      // 1. Configured NewPipe API /streams/:videoId (relatedStreams) & radio playlist with NEWPIPE_API_KEY
-      if (configuredBase) {
-        const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-        try {
-          const npResp = await fetch(`${configuredBase}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
-            headers: newpipeHeaders,
-            signal: AbortSignal.timeout(5500),
-          });
-          if (npResp.ok) {
-            const json = (await npResp.json()) as {
-              relatedStreams?: Array<{
-                url?: string;
-                title?: string;
-                uploaderName?: string;
-                duration?: number;
-                thumbnail?: string;
-                type?: string;
-              }>;
-            };
-            for (const s of json.relatedStreams || []) {
-              if (s.type && s.type !== 'stream') continue;
-              const match = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-              const id = match?.[1];
-              if (!id) continue;
-              const dur = Number(s.duration || 0);
-              pushUnique({
-                id,
-                title: s.title?.trim() || 'Untitled Track',
-                artist: s.uploaderName?.trim() || 'Unknown Artist',
-                durationSeconds: dur,
-                durationLabel: formatSeconds(dur),
-                thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
-                source: 'newpipe',
-              });
-            }
-            if (tracks.length > 0) {
-              resolvedSource = 'newpipe_api';
-            }
-          }
-        } catch {
-          // continue to YouTube Music Up Next
-        }
-      }
-
-      // 2. YouTube Music WEB_REMIX /youtubei/v1/next (Up Next / Radio mix: RDAMVM + videoId)
+      // 1. YouTube Music WEB_REMIX /youtubei/v1/next (Up Next / Radio mix: RDAMVM + videoId)
       if (tracks.length < 10) {
         try {
           const ytmResp = await fetch('https://music.youtube.com/youtubei/v1/next?prettyPrint=false', {
@@ -3153,7 +2978,7 @@ async function createApp() {
         }
       }
 
-      // 4. Piped mirrors /streams/:videoId (with optional NEWPIPE_API_KEY)
+      // 3. Piped mirrors /streams/:videoId
       if (tracks.length === 0) {
         const orderedMirrors = [
           ...(preset && PIPED_ALLOWLIST[preset] ? [PIPED_ALLOWLIST[preset]] : []),
@@ -3162,11 +2987,10 @@ async function createApp() {
           PIPED_ALLOWLIST.piped_kavin,
         ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
-        const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
         for (const base of orderedMirrors) {
           try {
-            const pResp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
-              headers: newpipeHeaders,
+            const pResp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}`, {
+              headers: { Accept: 'application/json' },
               signal: AbortSignal.timeout(5000),
             });
             if (!pResp.ok) continue;
@@ -3464,15 +3288,10 @@ async function createApp() {
       });
     }
 
-    const configuredBase = getConfiguredNewpipeBase();
-    const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-    const newpipeHeaders = buildNewpipeHeaders();
-
     const newpipeNodes = [
-      ...(configuredBase ? [{ url: configuredBase, withKey: true }] : []),
-      { url: 'https://api.piped.private.coffee', withKey: true },
-      { url: 'https://pipedapi.adminforge.de', withKey: true },
-      { url: 'https://pipedapi.kavin.rocks', withKey: true },
+      'https://api.piped.private.coffee',
+      'https://pipedapi.adminforge.de',
+      'https://pipedapi.kavin.rocks',
     ];
 
     // 1. Try YouTube Music official artist search first (crisp verified artist portrait)
@@ -3487,16 +3306,15 @@ async function createApp() {
         }
       }
     } catch {
-      // continue to NewPipe / Piped
+      // continue to Piped
     }
 
-    // 2. Try NewPipe / Piped channels search with API Key
-    for (const node of newpipeNodes) {
+    // 2. Try Piped channels search
+    for (const nodeUrl of newpipeNodes) {
       try {
-        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-        const searchUrl = `${node.url}/search?q=${encodeURIComponent(cleanArtist)}&filter=channels${keyQuery}`;
+        const searchUrl = `${nodeUrl}/search?q=${encodeURIComponent(cleanArtist)}&filter=channels`;
         const resp = await fetch(searchUrl, {
-          headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+          headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(4500),
         });
         if (resp.ok) {
@@ -3519,7 +3337,7 @@ async function createApp() {
           if (rawUrl && typeof rawUrl === 'string' && rawUrl.startsWith('http')) {
             const finalUrl = cleanArtistAvatarUrl(rawUrl);
             artistAvatarCache.set(cacheKey, finalUrl);
-            return res.json({ url: finalUrl, source: 'newpipe', provider: node.url, authoritative: true });
+            return res.json({ url: finalUrl, source: 'newpipe', provider: nodeUrl, authoritative: true });
           }
         }
       } catch {
@@ -3527,13 +3345,12 @@ async function createApp() {
       }
     }
 
-    // 3. Try NewPipe / Piped music search (inspecting uploaderAvatar) with API Key (non-authoritative fallback)
-    for (const node of newpipeNodes) {
+    // 3. Try Piped music search (inspecting uploaderAvatar, non-authoritative fallback)
+    for (const nodeUrl of newpipeNodes) {
       try {
-        const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-        const searchUrl = `${node.url}/search?q=${encodeURIComponent(cleanArtist)}&filter=music_songs${keyQuery}`;
+        const searchUrl = `${nodeUrl}/search?q=${encodeURIComponent(cleanArtist)}&filter=music_songs`;
         const resp = await fetch(searchUrl, {
-          headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+          headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(4500),
         });
         if (resp.ok) {
@@ -3551,7 +3368,7 @@ async function createApp() {
             return res.json({
               url: finalUrl,
               source: 'newpipe_song_avatar',
-              provider: node.url,
+              provider: nodeUrl,
               authoritative: false,
             });
           }
@@ -3575,20 +3392,13 @@ async function createApp() {
 
     const cleanName = extractPrimaryLookupArtist(rawName) || stripTopicSuffix(rawName);
 
-    const configuredBase = getConfiguredNewpipeBase();
-    const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
-    const newpipeHeaders = buildNewpipeHeaders();
-    const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-    const keyAmp = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-
     const orderedNodes = [
-      ...(configuredBase ? [{ name: 'configured_newpipe', url: configuredBase, withKey: true }] : []),
       ...(preset && PIPED_ALLOWLIST[preset]
-        ? [{ name: preset, url: PIPED_ALLOWLIST[preset], withKey: true }]
+        ? [{ name: preset, url: PIPED_ALLOWLIST[preset] }]
         : []),
-      { name: 'piped_private', url: PIPED_ALLOWLIST.piped_private, withKey: true },
-      { name: 'piped_adminforge', url: PIPED_ALLOWLIST.piped_adminforge, withKey: true },
-      { name: 'piped_kavin', url: PIPED_ALLOWLIST.piped_kavin, withKey: true },
+      { name: 'piped_private', url: PIPED_ALLOWLIST.piped_private },
+      { name: 'piped_adminforge', url: PIPED_ALLOWLIST.piped_adminforge },
+      { name: 'piped_kavin', url: PIPED_ALLOWLIST.piped_kavin },
     ].filter((n, idx, arr) => Boolean(n.url) && arr.findIndex((x) => x.url === n.url) === idx);
 
     try {
@@ -3598,9 +3408,9 @@ async function createApp() {
       let bannerUrl = '';
       let description = '';
       let subscriberText = '';
-      let sourceLabel = 'ytmusic';
+      const sourceLabel = 'ytmusic';
 
-      // 1. If no channelId provided, resolve via NewPipe channels search + YouTube Music artists search
+      // 1. If no channelId provided, resolve via Piped channels search + YouTube Music artists search
       if (!channelId && cleanName) {
         const [ytmArtistSearch, newpipeChannelLookup] = await Promise.allSettled([
           executeYtMusicSearch(cleanName, 'artists'),
@@ -3608,9 +3418,9 @@ async function createApp() {
             for (const node of orderedNodes.slice(0, 3)) {
               try {
                 const resp = await fetch(
-                  `${node.url}/search?q=${encodeURIComponent(cleanName)}&filter=channels${keyAmp}`,
+                  `${node.url}/search?q=${encodeURIComponent(cleanName)}&filter=channels`,
                   {
-                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                    headers: { Accept: 'application/json' },
                     signal: AbortSignal.timeout(4500),
                   }
                 );
@@ -3668,7 +3478,6 @@ async function createApp() {
           if (!subscriberText && typeof npBest.subscribers === 'number' && npBest.subscribers > 0) {
             subscriberText = `${new Intl.NumberFormat('en', { notation: 'compact' }).format(npBest.subscribers)} subscribers`;
           }
-          if (npBest.source === 'configured_newpipe') sourceLabel = 'newpipe';
         }
       }
 
@@ -3699,14 +3508,14 @@ async function createApp() {
         topTracks.push(t);
       };
 
-      // 2. Fetch NewPipe /channel/:id AND YouTube Music browse/:id in parallel
+      // 2. Fetch Piped /channel/:id AND YouTube Music browse/:id in parallel
       const [npChannelData, ytmBrowseData] = await Promise.allSettled([
         channelId
           ? (async () => {
               for (const node of orderedNodes.slice(0, 3)) {
                 try {
-                  const resp = await fetch(`${node.url}/channel/${encodeURIComponent(channelId)}${keyQuery}`, {
-                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                  const resp = await fetch(`${node.url}/channel/${encodeURIComponent(channelId)}`, {
+                    headers: { Accept: 'application/json' },
                     signal: AbortSignal.timeout(5500),
                   });
                   if (!resp.ok) continue;
@@ -3851,7 +3660,6 @@ async function createApp() {
       // Extract & merge NewPipe /channel/:id text/streams first (defer avatarUrl/bannerUrl until after YTMusic artist portrait extraction)
       const npCh = npChannelData.status === 'fulfilled' ? npChannelData.value : null;
       if (npCh?.data) {
-        if (npCh.source === 'configured_newpipe') sourceLabel = 'newpipe';
         if (npCh.data.name && (!resolvedName || resolvedName === cleanName)) {
           resolvedName = stripTopicSuffix(npCh.data.name) || npCh.data.name;
         }
@@ -4008,9 +3816,9 @@ async function createApp() {
             for (const node of orderedNodes.slice(0, 2)) {
               try {
                 const stResp = await fetch(
-                  `${node.url}/streams/${encodeURIComponent(track.id)}${keyQuery}`,
+                  `${node.url}/streams/${encodeURIComponent(track.id)}`,
                   {
-                    headers: node.withKey ? newpipeHeaders : { Accept: 'application/json' },
+                    headers: { Accept: 'application/json' },
                     signal: AbortSignal.timeout(3000),
                   }
                 );
@@ -4082,7 +3890,7 @@ async function createApp() {
       bitrate: info.bitrate,
       playbackMode: info.playbackMode,
       provider: info.provider,
-      streamProxyUrl: info.audioUrl
+      streamUrl: info.audioUrl
         ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`
         : null,
     });
@@ -4549,7 +4357,7 @@ async function createApp() {
       return res.status(502).json({ error: 'Upstream audio stream unavailable' });
     } catch (err) {
       if (!res.headersSent) {
-        res.status(502).json({ error: err instanceof Error ? err.message : 'Audio stream proxy failed' });
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Audio stream failed' });
       } else if (!res.writableEnded) {
         res.end();
       }

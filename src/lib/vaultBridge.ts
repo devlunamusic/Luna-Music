@@ -359,7 +359,7 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via stream proxy — resolve official audio song ID if video-tagged
+  // Web browser fallback — resolve official audio song ID if video-tagged
   const sourceId = trackMeta
     ? await resolveBrowserAudioSongId({
         id: cleanId,
@@ -388,7 +388,7 @@ export async function downloadAndCacheTrackAudio(
   }
   const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
   const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
-  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
+  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'direct_stream' };
 }
 
 export async function readEncryptedAudio(
@@ -1200,8 +1200,7 @@ export async function verifyVaultRoundtrip(): Promise<{ ok: boolean; latencyMs: 
 }
 
 export async function fetchYouTubePlaylistNative(
-  playlistId: string,
-  customProxyUrl?: string
+  playlistId: string
 ): Promise<{
   id: string;
   title: string;
@@ -1229,7 +1228,6 @@ export async function fetchYouTubePlaylistNative(
       }>;
     }>('vault_fetch_youtube_playlist', {
       playlistId,
-      customProxyUrl: customProxyUrl || null,
     });
 
     if (!res || !Array.isArray(res.tracks) || res.tracks.length === 0) {
@@ -1261,8 +1259,7 @@ export async function fetchYouTubePlaylistNative(
 }
 
 export async function fetchQueueSuggestionsNative(
-  track: Track,
-  customProxyUrl?: string
+  track: Track
 ): Promise<Track[]> {
   if (!isTauriRuntime()) return [];
   try {
@@ -1282,7 +1279,6 @@ export async function fetchQueueSuggestionsNative(
       videoId: track.id,
       title: track.title || null,
       artist: track.artist || null,
-      customProxyUrl: customProxyUrl || null,
     });
 
     if (!Array.isArray(res) || res.length === 0) return [];
@@ -1306,8 +1302,7 @@ export async function fetchQueueSuggestionsNative(
 
 export async function fetchHomeFeedNative(
   batch: number = 1,
-  preset: string = 'auto',
-  customProxyUrl?: string
+  preset: string = 'auto'
 ): Promise<{
   tracks: Track[];
   playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
@@ -1344,7 +1339,6 @@ export async function fetchHomeFeedNative(
     }>('vault_fetch_home_feed', {
       batch,
       preset,
-      customProxyUrl: customProxyUrl || null,
     });
 
     if (!res) return null;
@@ -1390,8 +1384,7 @@ export async function fetchHomeFeedNative(
 
 export async function fetchSearchNative(
   query: string,
-  filter: string = 'all',
-  customProxyUrl?: string
+  filter: string = 'all'
 ): Promise<{
   tracks: Track[];
   playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
@@ -1421,7 +1414,6 @@ export async function fetchSearchNative(
     }>('vault_fetch_search', {
       query,
       filter,
-      customProxyUrl: customProxyUrl || null,
     });
 
     if (!res) return null;
@@ -1458,8 +1450,7 @@ export async function fetchSearchNative(
 }
 
 export async function fetchArtistDetailsNative(
-  params: { id?: string; name?: string },
-  customProxyUrl?: string
+  params: { id?: string; name?: string }
 ): Promise<ArtistDetails | null> {
   if (!isTauriRuntime()) return null;
   try {
@@ -1493,7 +1484,6 @@ export async function fetchArtistDetailsNative(
     }>('vault_fetch_artist_details', {
       id: params.id || null,
       name: params.name || null,
-      customProxyUrl: customProxyUrl || null,
     });
 
     if (!res) return null;
@@ -1777,7 +1767,7 @@ export async function openNativeOfflineStream(
   trackId: string
 ): Promise<{
   playbackMode: 'direct';
-  streamProxyUrl: string;
+  streamUrl: string;
   mimeType: string;
   durationSeconds: number;
   provider: string;
@@ -1797,7 +1787,7 @@ export async function openNativeOfflineStream(
     if (res?.playback_mode === 'direct' && res.stream_url) {
       return {
         playbackMode: 'direct',
-        streamProxyUrl: res.stream_url,
+        streamUrl: res.stream_url,
         mimeType: res.mime_type || 'audio/mp4',
         durationSeconds: Number(res.duration_seconds || 0),
         provider: res.provider || 'offline_vault',
@@ -1836,10 +1826,11 @@ export async function resolveNativeStreamInfo(
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
   forceFallback = false,
-  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean },
+  isPreload = false
 ): Promise<{
   playbackMode: 'direct' | 'embed';
-  streamProxyUrl: string | null;
+  streamUrl: string | null;
   mimeType: string;
   durationSeconds: number;
   provider: string;
@@ -1857,17 +1848,17 @@ export async function resolveNativeStreamInfo(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: null,
       forceFallback,
       title: trackMeta?.title || null,
       artist: trackMeta?.artist || null,
       isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
+      isPreload,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
       lastNativeStreamError = null;
       return {
         playbackMode: 'direct',
-        streamProxyUrl: res.stream_url,
+        streamUrl: res.stream_url,
         mimeType: res.mime_type || 'audio/mp4',
         durationSeconds: Number(res.duration_seconds || 0),
         provider: res.provider || 'native_stream',

@@ -823,13 +823,13 @@ export function useAudioPlayer(
         : null;
       if (!isStillValid()) return;
 
-      if (nativeOffline?.streamProxyUrl) {
+      if (nativeOffline?.streamUrl) {
         try {
           ensureAudioGraph(eqGainsRef.current, true);
           const standby = getDeck(standbyId);
           if (!standby) return;
 
-          assignAudioSource(standby.audio, nativeOffline.streamProxyUrl);
+          assignAudioSource(standby.audio, nativeOffline.streamUrl);
           standby.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(standbyId, 0);
 
@@ -952,7 +952,8 @@ export function useAudioPlayer(
             title: nextTrackObj.title,
             artist: nextTrackObj.artist,
             isAudio: nextTrackObj.isAudio,
-          }
+          },
+          true
         );
         if (!isStillValid()) return;
 
@@ -960,7 +961,7 @@ export function useAudioPlayer(
           state.durationSeconds = info.durationSeconds;
         }
 
-        if (info.playbackMode !== 'direct' || !info.streamProxyUrl) {
+        if (info.playbackMode !== 'direct' || !info.streamUrl) {
           state.ready = false;
           state.loading = false;
           return;
@@ -968,8 +969,8 @@ export function useAudioPlayer(
 
         state.mode = 'html5';
         state.origin = 'newpipe_stream';
-        state.streamUrl = info.streamProxyUrl;
-        assignAudioSource(standby.audio, info.streamProxyUrl);
+        state.streamUrl = info.streamUrl;
+        assignAudioSource(standby.audio, info.streamUrl);
         standby.audio.playbackRate = playbackRateRef.current;
         setDeckLevel(standbyId, 0);
 
@@ -1565,9 +1566,9 @@ export function useAudioPlayer(
               }
             );
             if (seq !== playSeqRef.current) return true;
-            if (nativeFallback?.playbackMode === 'direct' && nativeFallback.streamProxyUrl) {
+            if (nativeFallback?.playbackMode === 'direct' && nativeFallback.streamUrl) {
               try {
-                const played = await tryPlayDirectUrl(nativeFallback.streamProxyUrl, false);
+                const played = await tryPlayDirectUrl(nativeFallback.streamUrl, false);
                 if (played) return true;
               } catch (err) {
                 lastPlaybackErrorDetailRef.current =
@@ -1592,9 +1593,9 @@ export function useAudioPlayer(
               }
             );
             if (seq !== playSeqRef.current) return true;
-            if (streamFallback.playbackMode === 'direct' && streamFallback.streamProxyUrl) {
+            if (streamFallback.playbackMode === 'direct' && streamFallback.streamUrl) {
               try {
-                const played = await tryPlayDirectUrl(streamFallback.streamProxyUrl, false);
+                const played = await tryPlayDirectUrl(streamFallback.streamUrl, false);
                 if (played) return true;
               } catch (err) {
                 lastPlaybackErrorDetailRef.current =
@@ -1605,90 +1606,131 @@ export function useAudioPlayer(
           return false;
         };
 
+        const tryAltTracks = async (): Promise<boolean> => {
+          if (seq !== playSeqRef.current) return true;
+          if (ytState.altTracks === null) {
+            const query = `${cleanTrackTitleForFallback(track.title)} ${cleanArtistForFallback(track.artist)}`.trim();
+            if (!query) {
+              ytState.altTracks = [];
+            } else {
+              try {
+                const res = await searchMusic(query, 'all');
+                ytState.altTracks = (res.tracks || []).filter(
+                  (cand) => Boolean(cand.id) && cand.id !== track.id && matchesTrackStrictly(cand, track)
+                );
+              } catch {
+                ytState.altTracks = [];
+              }
+            }
+          }
+          if (seq !== playSeqRef.current) return true;
+          while (
+            ytState.altTracks &&
+            ytState.altIndex < ytState.altTracks.length &&
+            ytState.altIndex < 2
+          ) {
+            const alt = ytState.altTracks[ytState.altIndex++];
+            if (!alt?.id) continue;
+            const directAltOk = await tryResolveDirectForId(alt.id, true);
+            if (directAltOk || seq !== playSeqRef.current) {
+              return true;
+            }
+            const blobAltOk = await tryPlayBlobForId(alt.id, true);
+            if (blobAltOk || seq !== playSeqRef.current) {
+              return true;
+            }
+          }
+          return false;
+        };
+
         try {
           setIsBuffering(true);
           setPlaybackError(null);
 
           if (isTauriRuntime()) {
-            // In Tauri desktop: only fall back to force-fallback URL + RAM blob when an initial
-            // direct stream actually started and failed/stalled; if initial resolution already
-            // exhausted extractors and failed, avoid re-running multi-minute downloads.
-            if (sourceFailureReason === 'html5' && ytState.directTried) {
-              if (!ytState.fallbackDirectTried) {
-                ytState.fallbackDirectTried = true;
-                const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
-                if (fallbackDirectOk || seq !== playSeqRef.current) {
-                  return true;
-                }
-              }
-
-              if (!ytState.blobTried) {
-                ytState.blobTried = true;
-                const blobOk = await tryPlayBlobForId(track.id, false);
-                if (blobOk || seq !== playSeqRef.current) {
-                  return true;
-                }
+            if (!ytState.fallbackDirectTried) {
+              ytState.fallbackDirectTried = true;
+              ytState.directTried = true;
+              const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
+              if (fallbackDirectOk || seq !== playSeqRef.current) {
+                return true;
               }
             }
-          } else if (
-            sourceFailureReason === 'html5' &&
-            !ytState.fallbackDirectTried
-          ) {
-            ytState.fallbackDirectTried = true;
-            ytState.directTried = true;
-            const directOk = await tryResolveDirectForId(track.id, true);
-            if (directOk || seq !== playSeqRef.current) {
+
+            if (!ytState.blobTried) {
+              ytState.blobTried = true;
+              const blobOk = await tryPlayBlobForId(track.id, true);
+              if (blobOk || seq !== playSeqRef.current) {
+                return true;
+              }
+            }
+
+            const altOk = await tryAltTracks();
+            if (altOk || seq !== playSeqRef.current) {
               return true;
             }
-          }
 
-          if (!isTauriRuntime() && sourceFailureReason === 'html5' && !ytState.ytTried && seq === playSeqRef.current) {
-            ytState.ytTried = true;
-            try {
-              stopAllEngines();
-              activeEngineRef.current = 'yt';
-              setPlaybackOrigin('youtube_embed');
-              await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs);
-              return true;
-            } catch {
-              // fall through to embed bypass chain
+            // Final desktop rescue: try YouTube IFrame embed only after all native direct, blob, and alt-track extractors fail
+            if (!ytState.ytTried && seq === playSeqRef.current) {
+              ytState.ytTried = true;
+              try {
+                stopAllEngines();
+                activeEngineRef.current = 'yt';
+                setPlaybackOrigin('youtube_embed');
+                await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, 'standard');
+                return true;
+              } catch {
+                // ignore embed failure
+              }
             }
-          }
-
-          // Bypass Stage 3: Switch between youtube-nocookie.com and standard youtube.com host (browser path)
-          if (!isTauriRuntime() && !ytState.altHostTried && seq === playSeqRef.current) {
-            ytState.altHostTried = true;
-            const altHost = ytHostModeRef.current === 'nocookie' ? 'standard' : 'nocookie';
-            stopAllEngines();
-            activeEngineRef.current = 'yt';
-            setPlaybackOrigin('youtube_embed');
-            await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, altHost);
-            return true;
-          }
-
-          // If yt_embed failed on both hosts (browser path), try direct blob download
-          if (!isTauriRuntime() && sourceFailureReason === 'yt_embed' && !ytState.blobTried) {
-            ytState.directTried = true;
-            ytState.blobTried = true;
-            const blobOk = await tryPlayBlobForId(track.id, true);
-            if (blobOk || seq !== playSeqRef.current) {
-              return true;
+          } else {
+            if (!ytState.fallbackDirectTried) {
+              ytState.fallbackDirectTried = true;
+              ytState.directTried = true;
+              const directOk = await tryResolveDirectForId(track.id, true);
+              if (directOk || seq !== playSeqRef.current) {
+                return true;
+              }
             }
-          }
 
+            if (!ytState.blobTried) {
+              ytState.blobTried = true;
+              const blobOk = await tryPlayBlobForId(track.id, true);
+              if (blobOk || seq !== playSeqRef.current) {
+                return true;
+              }
+            }
 
+            if (sourceFailureReason === 'html5' && !ytState.ytTried && seq === playSeqRef.current) {
+              ytState.ytTried = true;
+              try {
+                stopAllEngines();
+                activeEngineRef.current = 'yt';
+                setPlaybackOrigin('youtube_embed');
+                await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs);
+                return true;
+              } catch {
+                // fall through to embed bypass chain
+              }
+            }
 
-          // Final desktop rescue: try YouTube IFrame embed only after all native direct, blob, and alt-track extractors fail
-          if (isTauriRuntime() && !ytState.ytTried && seq === playSeqRef.current) {
-            ytState.ytTried = true;
-            try {
-              stopAllEngines();
-              activeEngineRef.current = 'yt';
-              setPlaybackOrigin('youtube_embed');
-              await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, 'standard');
+            if (!ytState.altHostTried && seq === playSeqRef.current) {
+              ytState.altHostTried = true;
+              const altHost = ytHostModeRef.current === 'nocookie' ? 'standard' : 'nocookie';
+              try {
+                stopAllEngines();
+                activeEngineRef.current = 'yt';
+                setPlaybackOrigin('youtube_embed');
+                await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, altHost);
+                return true;
+              } catch {
+                // fall through to alternate track rescue
+              }
+            }
+
+            const altOk = await tryAltTracks();
+            if (altOk || seq !== playSeqRef.current) {
               return true;
-            } catch {
-              // ignore embed failure
             }
           }
         } catch (err) {
@@ -1839,13 +1881,13 @@ export function useAudioPlayer(
           if (isTauriRuntime()) {
             const nativeOffline = await openNativeOfflineStream(vaultTrackId);
             if (seq !== playSeqRef.current) return true;
-            if (!nativeOffline?.streamProxyUrl) {
+            if (!nativeOffline?.streamUrl) {
               return false;
             }
             ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
             const effectiveStartSec = resumeAt;
             activeEngineRef.current = 'html5';
-            assignAudioSource(deck.audio, nativeOffline.streamProxyUrl);
+            assignAudioSource(deck.audio, nativeOffline.streamUrl);
             deck.audio.playbackRate = playbackRateRef.current;
             setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
             setPlaybackOrigin('offline_vault');
@@ -2024,20 +2066,20 @@ export function useAudioPlayer(
           setDuration(info.durationSeconds);
         }
 
-        if (info.playbackMode === 'direct' && info.streamProxyUrl && deck) {
+        if (info.playbackMode === 'direct' && info.streamUrl && deck) {
           ytRecoveryStateRef.current.directTried = true;
           ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
           activeEngineRef.current = 'html5';
-          if (info.streamProxyUrl.startsWith('blob:')) {
-            deck.objectUrl = info.streamProxyUrl;
+          if (info.streamUrl.startsWith('blob:')) {
+            deck.objectUrl = info.streamUrl;
           }
-          assignAudioSource(deck.audio, info.streamProxyUrl);
+          assignAudioSource(deck.audio, info.streamUrl);
           deck.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
           setPlaybackOrigin(info.provider === 'offline_vault' ? 'offline_vault' : 'newpipe_stream');
           applyHtml5ResumeSeek(deck.audio, resumeAt);
 
-          if (!info.streamProxyUrl.startsWith('blob:')) {
+          if (!info.streamUrl.startsWith('blob:')) {
             html5StallBaseTimeRef.current = 0;
             html5WatchdogTimerRef.current = window.setTimeout(() => {
               html5WatchdogTimerRef.current = null;

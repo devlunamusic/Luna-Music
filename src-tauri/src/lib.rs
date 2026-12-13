@@ -34,7 +34,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            crypto_vault::vault_http_request,
             crypto_vault::vault_store_audio,
             crypto_vault::vault_download_and_store_audio,
             crypto_vault::vault_download_liked_audio,
