@@ -122,6 +122,11 @@ jobs:
           $cfg.version = $ver
           $tag = "v$ver"
 
+          $cargoPath = (Resolve-Path "src-tauri/Cargo.toml").Path
+          if (Test-Path $cargoPath) {
+            (Get-Content $cargoPath -Raw) -replace '(?m)^version\s*=\s*"[^"]*"', "version = `"$ver`"" | Set-Content $cargoPath -Encoding utf8
+          }
+
           $pubkey = "$env:TAURI_SIGNING_PUBLIC_KEY".Trim()
           if (-not $pubkey -and $cfg.plugins -and $cfg.plugins.updater -and $cfg.plugins.updater.pubkey) {
             $pubkey = "$($cfg.plugins.updater.pubkey)".Trim()
@@ -278,30 +283,34 @@ jobs:
           TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = "Continue"
-          $buildSucceeded = $false
 
-          Write-Host "Attempting Tauri build with NSIS and MSI bundles..."
-          npx --no-install tauri build --verbose --bundles nsis,msi
-          if ($LASTEXITCODE -eq 0) {
-            $buildSucceeded = $true
-          } else {
-            Write-Warning "Dual nsis,msi build exited with code $LASTEXITCODE."
-            $hasNsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $hasNsis) {
-              Write-Host "Building primary NSIS target directly..."
-              npx --no-install tauri build --verbose --bundles nsis
-              if ($LASTEXITCODE -eq 0) {
-                $buildSucceeded = $true
-              } else {
-                exit $LASTEXITCODE
-              }
-            } else {
-              $buildSucceeded = $true
-            }
+          # 1. Primary build: NSIS setup installer (powers Windows installation & auto-updater)
+          Write-Host "Building Tauri NSIS installer..."
+          npx --no-install tauri build --verbose --ci --ignore-version-mismatches --bundles nsis
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Tauri NSIS build failed with exit code $LASTEXITCODE."
+            exit $LASTEXITCODE
           }
 
-          if (-not $buildSucceeded) {
+          $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $nsisExe) {
+            Write-Error "NSIS build completed but no setup executable was found in src-tauri/target/release/bundle/nsis/."
             exit 1
+          }
+          Write-Host "NSIS installer created successfully: $($nsisExe.FullName)"
+
+          # 2. Secondary build: MSI package (optional Windows installer, non-blocking)
+          Write-Host "Attempting MSI bundling..."
+          try {
+            npx --no-install tauri build --verbose --ci --ignore-version-mismatches --bundles msi
+            $msiPkg = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($msiPkg) {
+              Write-Host "MSI package created successfully: $($msiPkg.FullName)"
+            } else {
+              Write-Warning "MSI package was not generated. Proceeding with NSIS installer."
+            }
+          } catch {
+            Write-Warning "MSI packaging encountered an error: $_. Proceeding with NSIS installer."
           }
 
       - name: Prepare Auto-Updater Release Manifest (latest.json)
