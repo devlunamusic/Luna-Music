@@ -1112,7 +1112,7 @@ async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   try {
     const resp = await fetch(url, {
       headers: { Range: 'bytes=0-1023' },
-      signal: AbortSignal.timeout(3500),
+      signal: AbortSignal.timeout(1400),
     });
     if (!resp.ok && resp.status !== 206) {
       await resp.body?.cancel().catch(() => {});
@@ -1169,7 +1169,7 @@ export async function getStreamInfo(
       streamProxyUrl: string | null;
       durationSeconds?: number;
       provider?: string;
-    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 20000 : 10000) });
+    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 6500 : 3500) });
 
     if (result.ok && result.data) {
       if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
@@ -1219,61 +1219,65 @@ export async function getStreamInfo(
   ];
 
   try {
-    return await Promise.any([
-      ...pipedMirrors.map(async (mirror) => {
-        const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(3500),
-        });
-        if (!resp.ok) throw new Error('Mirror failed');
-        const json = (await resp.json()) as {
-          duration?: number;
-          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-        };
-        const streams = (json.audioStreams || [])
-          .filter((s) => {
-            if (!s.url || s.url.includes('sabr=1')) return false;
-            const m = (s.mimeType || '').toLowerCase();
-            if (
-              m.includes('ec-3') ||
-              m.includes('eac3') ||
-              m.includes('ac-3') ||
-              m.includes('ac3') ||
-              m.includes('dtse') ||
-              m.includes('dts') ||
-              m.includes('mlpa') ||
-              m.includes('ac-4') ||
-              m.includes('iamf')
-            ) {
-              return false;
+    const mirrorResult = await Promise.race([
+      Promise.any([
+        ...pipedMirrors.map(async (mirror) => {
+          const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(1500),
+          });
+          if (!resp.ok) throw new Error('Mirror failed');
+          const json = (await resp.json()) as {
+            duration?: number;
+            audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+          };
+          const streams = (json.audioStreams || [])
+            .filter((s) => {
+              if (!s.url || s.url.includes('sabr=1')) return false;
+              const m = (s.mimeType || '').toLowerCase();
+              if (
+                m.includes('ec-3') ||
+                m.includes('eac3') ||
+                m.includes('ac-3') ||
+                m.includes('ac3') ||
+                m.includes('dtse') ||
+                m.includes('dts') ||
+                m.includes('mlpa') ||
+                m.includes('ac-4') ||
+                m.includes('iamf')
+              ) {
+                return false;
+              }
+              return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
+            })
+            .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+          for (const cand of streams.slice(0, 2)) {
+            if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
+              return {
+                playbackMode: 'direct' as const,
+                streamProxyUrl: cand.url,
+                durationSeconds: Number(json.duration || 0) || undefined,
+                provider: mirror,
+              };
             }
-            return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
-          })
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        for (const cand of streams.slice(0, 2)) {
-          if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
+          }
+          throw new Error('No reachable audio stream from current IP');
+        }),
+        ...invidiousNodes.map(async (nodeUrl) => {
+          const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+          if (await probeBrowserAudioStreamUrl(proxyUrl)) {
             return {
               playbackMode: 'direct' as const,
-              streamProxyUrl: cand.url,
-              durationSeconds: Number(json.duration || 0) || undefined,
-              provider: mirror,
+              streamProxyUrl: proxyUrl,
+              provider: nodeUrl,
             };
           }
-        }
-        throw new Error('No reachable audio stream from current IP');
-      }),
-      ...invidiousNodes.map(async (nodeUrl) => {
-        const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
-        if (await probeBrowserAudioStreamUrl(proxyUrl)) {
-          return {
-            playbackMode: 'direct' as const,
-            streamProxyUrl: proxyUrl,
-            provider: nodeUrl,
-          };
-        }
-        throw new Error('Invidious local proxy unavailable');
-      }),
+          throw new Error('Invidious local proxy unavailable');
+        }),
+      ]),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
     ]);
+    if (mirrorResult) return mirrorResult;
   } catch {
     // final fallback to embed player
   }
@@ -1336,7 +1340,7 @@ export async function getStreamAudioBlob(
     const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
     try {
       const resp = await fetch(targetUrl, {
-        signal: AbortSignal.timeout(28000),
+        signal: AbortSignal.timeout(9000),
       });
       const contentType = resp.headers.get('content-type') || '';
       const expectedLen = Number(resp.headers.get('content-length') || 0);
@@ -1370,72 +1374,77 @@ export async function getStreamAudioBlob(
   ];
 
   try {
-    return await Promise.any([
-      ...mirrors.map(async (mirror) => {
-        const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
-          headers: { Accept: 'application/json' },
-          signal: AbortSignal.timeout(5000),
-        });
-        if (!streamResp.ok) throw new Error('Mirror failed');
-        const json = (await streamResp.json()) as {
-          audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-        };
-        const audioStreams = (json.audioStreams || []).filter((s) => {
-          if (!s.url || s.url.includes('sabr=1')) return false;
-          const mime = (s.mimeType || '').toLowerCase();
-          return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
-        });
-        audioStreams.sort((a, b) => {
-          const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-          const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-          return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
-        });
-        for (const candidate of audioStreams.slice(0, 3)) {
-          if (!candidate.url) continue;
-          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(20000) });
-          if (!audioResp.ok) continue;
-          const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-          if (
-            ct.includes('text/html') ||
-            ct.includes('application/json') ||
-            ct.includes('text/plain') ||
-            ct.includes('application/xml')
-          ) {
-            continue;
+    const fallbackBlob = await Promise.race([
+      Promise.any([
+        ...mirrors.map(async (mirror) => {
+          const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(2500),
+          });
+          if (!streamResp.ok) throw new Error('Mirror failed');
+          const json = (await streamResp.json()) as {
+            audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+          };
+          const audioStreams = (json.audioStreams || []).filter((s) => {
+            if (!s.url || s.url.includes('sabr=1')) return false;
+            const mime = (s.mimeType || '').toLowerCase();
+            return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
+          });
+          audioStreams.sort((a, b) => {
+            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+          });
+          for (const candidate of audioStreams.slice(0, 2)) {
+            if (!candidate.url) continue;
+            const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(7000) });
+            if (!audioResp.ok) continue;
+            const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+            if (
+              ct.includes('text/html') ||
+              ct.includes('application/json') ||
+              ct.includes('text/plain') ||
+              ct.includes('application/xml')
+            ) {
+              continue;
+            }
+            const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+            const buffer = await audioResp.arrayBuffer();
+            const u8 = new Uint8Array(buffer);
+            if (
+              isValidAudioPayload(u8) &&
+              (expectedLen <= 0 || u8.byteLength === expectedLen)
+            ) {
+              const mime = sniffAudioMime(u8, ct || 'audio/webm');
+              return { ok: true as const, buffer, mimeType: mime };
+            }
           }
-          const expectedLen = Number(audioResp.headers.get('content-length') || 0);
-          const buffer = await audioResp.arrayBuffer();
-          const u8 = new Uint8Array(buffer);
-          if (
-            isValidAudioPayload(u8) &&
-            (expectedLen <= 0 || u8.byteLength === expectedLen)
-          ) {
-            const mime = sniffAudioMime(u8, ct || 'audio/webm');
-            return { ok: true as const, buffer, mimeType: mime };
+          throw new Error('No playable audio stream candidate');
+        }),
+        ...invidiousNodes.map(async (nodeUrl) => {
+          for (const itag of ['140', '251']) {
+            const audioResp = await fetch(
+              `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
+              { signal: AbortSignal.timeout(7000) }
+            );
+            if (!audioResp.ok) continue;
+            const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html') || ct.includes('application/json')) continue;
+            const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+            const buffer = await audioResp.arrayBuffer();
+            const u8 = new Uint8Array(buffer);
+            if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
+              const mime = sniffAudioMime(u8, ct || (itag === '251' ? 'audio/webm' : 'audio/mp4'));
+              return { ok: true as const, buffer, mimeType: mime };
+            }
           }
-        }
-        throw new Error('No playable audio stream candidate');
-      }),
-      ...invidiousNodes.map(async (nodeUrl) => {
-        for (const itag of ['140', '251']) {
-          const audioResp = await fetch(
-            `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
-            { signal: AbortSignal.timeout(20000) }
-          );
-          if (!audioResp.ok) continue;
-          const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-          if (ct.includes('text/html') || ct.includes('application/json')) continue;
-          const expectedLen = Number(audioResp.headers.get('content-length') || 0);
-          const buffer = await audioResp.arrayBuffer();
-          const u8 = new Uint8Array(buffer);
-          if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
-            const mime = sniffAudioMime(u8, ct || (itag === '251' ? 'audio/webm' : 'audio/mp4'));
-            return { ok: true as const, buffer, mimeType: mime };
-          }
-        }
-        throw new Error('Invidious blob unavailable');
-      }),
+          throw new Error('Invidious blob unavailable');
+        }),
+      ]),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 6500)),
     ]);
+    if (fallbackBlob) return fallbackBlob;
+    return { ok: false, error: 'Audio stream unavailable in current browser environment' };
   } catch {
     return { ok: false, error: 'Audio stream unavailable in current browser environment' };
   }

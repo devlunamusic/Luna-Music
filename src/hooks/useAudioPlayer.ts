@@ -131,6 +131,7 @@ interface YTPlayer {
   setPlaybackRate?: (rate: number) => void;
   getCurrentTime: () => number;
   getDuration: () => number;
+  getPlayerState?: () => number;
   destroy: () => void;
 }
 
@@ -297,6 +298,9 @@ export function useAudioPlayer(
   const ytFadeTimerRef = useRef<number | null>(null);
   const ytWatchdogTimerRef = useRef<number | null>(null);
   const html5WatchdogTimerRef = useRef<number | null>(null);
+  const ytBufferingSinceRef = useRef<number | null>(null);
+  const ytLastProgressRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
+  const html5StallBaseTimeRef = useRef<number | null>(null);
 
   const needsInitialLoadRef = useRef(false);
   const pendingSeekRef = useRef(0);
@@ -479,6 +483,8 @@ export function useAudioPlayer(
       window.clearTimeout(html5WatchdogTimerRef.current);
       html5WatchdogTimerRef.current = null;
     }
+    ytBufferingSinceRef.current = null;
+    html5StallBaseTimeRef.current = null;
     crossfadeInProgressRef.current = false;
   }, [cancelStopEcho]);
 
@@ -1077,21 +1083,35 @@ export function useAudioPlayer(
                 }
                 if (ev.data === st.PLAYING) {
                   clearYtWatchdog();
+                  ytBufferingSinceRef.current = null;
                   ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
                   if (pendingYtSeekRef.current > 0) {
                     const seekSec = pendingYtSeekRef.current;
                     pendingYtSeekRef.current = 0;
                     ytPlayerRef.current?.seekTo?.(seekSec, true);
                   }
+                  ytLastProgressRef.current = {
+                    t: ytPlayerRef.current?.getCurrentTime?.() || 0,
+                    at: Date.now(),
+                  };
+                  setPlaybackError(null);
                   setIsPlaying(true);
                   setIsBuffering(false);
                 } else if (ev.data === st.PAUSED) {
                   clearYtWatchdog();
+                  ytBufferingSinceRef.current = null;
                   setIsPlaying(false);
                 } else if (ev.data === st.BUFFERING) {
+                  if (!ytBufferingSinceRef.current) {
+                    ytBufferingSinceRef.current = Date.now();
+                  }
                   setIsBuffering(true);
+                  if (!ytWatchdogTimerRef.current) {
+                    armYtWatchdog();
+                  }
                 } else if (ev.data === st.ENDED) {
                   clearYtWatchdog();
+                  ytBufferingSinceRef.current = null;
                   handleEndedRef.current();
                 }
               },
@@ -1204,15 +1224,24 @@ export function useAudioPlayer(
           return false;
         }
 
+        const rawPos =
+          activeEngineRef.current === 'html5'
+            ? deck.audio.currentTime || 0
+            : ytPlayerRef.current?.getCurrentTime?.() || 0;
+        const resumeAtSec = Number.isFinite(rawPos) && rawPos > 0.5 ? rawPos : 0;
+
         const clearHtml5Watchdog = () => {
           if (html5WatchdogTimerRef.current) {
             window.clearTimeout(html5WatchdogTimerRef.current);
             html5WatchdogTimerRef.current = null;
           }
+          html5StallBaseTimeRef.current = null;
         };
 
         const armHtml5Watchdog = () => {
           clearHtml5Watchdog();
+          const baseTime = resumeAtSec;
+          html5StallBaseTimeRef.current = baseTime;
           html5WatchdogTimerRef.current = window.setTimeout(() => {
             html5WatchdogTimerRef.current = null;
             if (
@@ -1225,15 +1254,14 @@ export function useAudioPlayer(
             const audioEl = decksRef.current?.[deckId]?.audio;
             if (
               audioEl &&
-              audioEl.readyState < 2 &&
-              audioEl.buffered.length === 0 &&
-              (audioEl.currentTime || 0) < 0.05
+              audioEl.readyState < 3 &&
+              Math.abs((audioEl.currentTime || 0) - baseTime) < 0.2
             ) {
               lastPlaybackErrorDetailRef.current =
-                lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
+                lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 5000);
+          }, 4000);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -1259,11 +1287,33 @@ export function useAudioPlayer(
           deck.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(deckId, crossfadeInMs > 0 ? 0 : 1);
           setPlaybackOrigin('newpipe_stream');
+          if (resumeAtSec > 0) {
+            const doResumeSeek = () => {
+              if (seq !== playSeqRef.current) return;
+              try {
+                deck.audio.currentTime = resumeAtSec;
+              } catch {
+                // ignore
+              }
+            };
+            if (deck.audio.readyState >= 1) {
+              doResumeSeek();
+            } else {
+              deck.audio.addEventListener('loadedmetadata', doResumeSeek, { once: true });
+            }
+          }
           if (!isBlobUrl) {
             armHtml5Watchdog();
           }
           await deck.audio.play();
           if (seq !== playSeqRef.current) return true;
+          if (resumeAtSec > 0 && Math.abs((deck.audio.currentTime || 0) - resumeAtSec) > 1.5) {
+            try {
+              deck.audio.currentTime = resumeAtSec;
+            } catch {
+              // ignore
+            }
+          }
           if (crossfadeInMs > 0) {
             rampDeckGain(deckId, 0, 1, crossfadeInMs, 'incoming');
           } else {
@@ -1399,8 +1449,12 @@ export function useAudioPlayer(
           const skipPreBlobBecauseNativeExhausted =
             isTauriRuntime() && !ytState.directTried && sourceFailureReason === 'html5';
 
-          // Stage 2 (CORS/Range/PNA-proof): Download/decrypt verified audio bytes and play via local blob: URL
-          if (!skipPreBlobBecauseNativeExhausted && !ytState.blobTried) {
+          // For HTML5 stream failures, try blob URL next; for yt_embed mid-playback stalls, switch embed host fast instead of waiting 9-15s on blob downloads
+          if (
+            sourceFailureReason === 'html5' &&
+            !skipPreBlobBecauseNativeExhausted &&
+            !ytState.blobTried
+          ) {
             ytState.directTried = true;
             ytState.blobTried = true;
             const blobOk = await tryPlayBlobForId(track.id, true);
@@ -1417,7 +1471,7 @@ export function useAudioPlayer(
               stopAllEngines();
               activeEngineRef.current = 'yt';
               setPlaybackOrigin('youtube_embed');
-              await loadYtAndPlayRef.current(track.id, 0, seq, crossfadeInMs);
+              await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs);
               return true;
             } catch {
               // fall through to embed bypass chain
@@ -1432,8 +1486,22 @@ export function useAudioPlayer(
             activeEngineRef.current = 'yt';
             setPlaybackOrigin('youtube_embed');
             ytState.inFlight = false;
-            await loadYtAndPlayRef.current(track.id, 0, seq, crossfadeInMs, altHost);
+            await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, altHost);
             return true;
+          }
+
+          // If yt_embed failed on both hosts, try direct blob download before substituting an alternate track
+          if (
+            sourceFailureReason === 'yt_embed' &&
+            !skipPreBlobBecauseNativeExhausted &&
+            !ytState.blobTried
+          ) {
+            ytState.directTried = true;
+            ytState.blobTried = true;
+            const blobOk = await tryPlayBlobForId(track.id, true);
+            if (blobOk || seq !== playSeqRef.current) {
+              return true;
+            }
           }
 
           // Bypass Stage 4: Substitute official YouTube Music audio/Topic uploads when music video embeds or streams are restricted
@@ -1511,7 +1579,7 @@ export function useAudioPlayer(
               activeEngineRef.current = 'yt';
               setPlaybackOrigin('youtube_embed');
               ytState.inFlight = false;
-              await loadYtAndPlayRef.current(alt.id, 0, seq, crossfadeInMs);
+              await loadYtAndPlayRef.current(alt.id, resumeAtSec, seq, crossfadeInMs);
               return true;
             }
           }
@@ -1646,6 +1714,8 @@ export function useAudioPlayer(
         window.clearTimeout(html5WatchdogTimerRef.current);
         html5WatchdogTimerRef.current = null;
       }
+      ytBufferingSinceRef.current = null;
+      html5StallBaseTimeRef.current = null;
 
       setPlaybackError(null);
       setIsBuffering(true);
@@ -2079,11 +2149,58 @@ export function useAudioPlayer(
       const deck = deckId === 'A' ? deckA : deckB;
       const audio = deck.audio;
 
+      const clearDeckStallWatchdog = () => {
+        if (html5WatchdogTimerRef.current) {
+          window.clearTimeout(html5WatchdogTimerRef.current);
+          html5WatchdogTimerRef.current = null;
+        }
+        html5StallBaseTimeRef.current = null;
+      };
+
+      const armDeckStallWatchdog = () => {
+        if (
+          activeEngineRef.current !== 'html5' ||
+          activeDeckRef.current !== deckId ||
+          audio.paused ||
+          !audio.getAttribute('src') ||
+          audio.getAttribute('src')?.startsWith('blob:')
+        ) {
+          return;
+        }
+        if (html5WatchdogTimerRef.current) return;
+        const stallAt = audio.currentTime || 0;
+        html5StallBaseTimeRef.current = stallAt;
+        const stalledSeq = playSeqRef.current;
+        html5WatchdogTimerRef.current = window.setTimeout(() => {
+          html5WatchdogTimerRef.current = null;
+          if (
+            stalledSeq !== playSeqRef.current ||
+            activeEngineRef.current !== 'html5' ||
+            activeDeckRef.current !== deckId ||
+            audio.paused
+          ) {
+            return;
+          }
+          if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.2) {
+            lastPlaybackErrorDetailRef.current =
+              lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
+            void recoveryFnRef.current('html5');
+          }
+        }, 3500);
+      };
+
       const onTime = () => {
         if (activeEngineRef.current !== 'html5' || activeDeckRef.current !== deckId) {
           return;
         }
         const cur = audio.currentTime || 0;
+        if (
+          html5StallBaseTimeRef.current !== null &&
+          Math.abs(cur - html5StallBaseTimeRef.current) >= 0.15
+        ) {
+          clearDeckStallWatchdog();
+          setIsBuffering(false);
+        }
         setCurrentTime(cur);
         const dur =
           Number.isFinite(audio.duration) && audio.duration > 0
@@ -2117,10 +2234,7 @@ export function useAudioPlayer(
         if (activeEngineRef.current !== 'html5' || activeDeckRef.current !== deckId) {
           return;
         }
-        if (html5WatchdogTimerRef.current) {
-          window.clearTimeout(html5WatchdogTimerRef.current);
-          html5WatchdogTimerRef.current = null;
-        }
+        clearDeckStallWatchdog();
         if (audioCtxRef.current?.state === 'suspended') {
           void audioCtxRef.current.resume().catch(() => {});
         }
@@ -2131,10 +2245,7 @@ export function useAudioPlayer(
 
       const onPause = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
-          if (html5WatchdogTimerRef.current) {
-            window.clearTimeout(html5WatchdogTimerRef.current);
-            html5WatchdogTimerRef.current = null;
-          }
+          clearDeckStallWatchdog();
           setIsPlaying(false);
         }
       };
@@ -2142,25 +2253,27 @@ export function useAudioPlayer(
       const onWaiting = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
           setIsBuffering(true);
+          armDeckStallWatchdog();
+        }
+      };
+
+      const onStalled = () => {
+        if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId && !audio.paused) {
+          setIsBuffering(true);
+          armDeckStallWatchdog();
         }
       };
 
       const onCanPlay = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
-          if (html5WatchdogTimerRef.current) {
-            window.clearTimeout(html5WatchdogTimerRef.current);
-            html5WatchdogTimerRef.current = null;
-          }
+          clearDeckStallWatchdog();
           setIsBuffering(false);
         }
       };
 
       const onEnded = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
-          if (html5WatchdogTimerRef.current) {
-            window.clearTimeout(html5WatchdogTimerRef.current);
-            html5WatchdogTimerRef.current = null;
-          }
+          clearDeckStallWatchdog();
           handleEndedRef.current();
         }
       };
@@ -2171,10 +2284,7 @@ export function useAudioPlayer(
           activeDeckRef.current === deckId &&
           audio.getAttribute('src')
         ) {
-          if (html5WatchdogTimerRef.current) {
-            window.clearTimeout(html5WatchdogTimerRef.current);
-            html5WatchdogTimerRef.current = null;
-          }
+          clearDeckStallWatchdog();
           const mediaErr = audio.error;
           const codeLabel =
             mediaErr?.code === 1
@@ -2212,6 +2322,7 @@ export function useAudioPlayer(
       audio.addEventListener('playing', onPlay);
       audio.addEventListener('pause', onPause);
       audio.addEventListener('waiting', onWaiting);
+      audio.addEventListener('stalled', onStalled);
       audio.addEventListener('canplay', onCanPlay);
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
@@ -2221,6 +2332,7 @@ export function useAudioPlayer(
         audio.removeEventListener('playing', onPlay);
         audio.removeEventListener('pause', onPause);
         audio.removeEventListener('waiting', onWaiting);
+        audio.removeEventListener('stalled', onStalled);
         audio.removeEventListener('canplay', onCanPlay);
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
@@ -2250,12 +2362,39 @@ export function useAudioPlayer(
         try {
           const t = ytPlayerRef.current.getCurrentTime();
           const d = ytPlayerRef.current.getDuration();
+          const st = window.YT?.PlayerState;
+          const pState = ytPlayerRef.current.getPlayerState?.();
           if (Number.isFinite(t)) {
             setCurrentTime(t);
+            if (Math.abs(t - ytLastProgressRef.current.t) >= 0.1) {
+              ytLastProgressRef.current = { t, at: Date.now() };
+              ytBufferingSinceRef.current = null;
+              if (ytWatchdogTimerRef.current) {
+                window.clearTimeout(ytWatchdogTimerRef.current);
+                ytWatchdogTimerRef.current = null;
+              }
+            }
           }
           if (Number.isFinite(d) && d > 0) {
             setDuration(d);
           }
+
+          if (st && pState === st.BUFFERING) {
+            if (!ytBufferingSinceRef.current) {
+              ytBufferingSinceRef.current = Date.now();
+            } else if (
+              Date.now() - ytBufferingSinceRef.current > 4500 &&
+              !ytWatchdogTimerRef.current
+            ) {
+              ytBufferingSinceRef.current = null;
+              lastPlaybackErrorDetailRef.current =
+                lastPlaybackErrorDetailRef.current || 'YouTube player stalled while buffering';
+              void recoveryFnRef.current('yt_embed');
+            }
+          } else if (st && pState === st.PLAYING) {
+            ytBufferingSinceRef.current = null;
+          }
+
           const autoMixOn = settingsRef.current.autoMix === true;
           if (
             autoMixOn &&
@@ -2803,12 +2942,17 @@ export function useAudioPlayer(
                       window.clearTimeout(ytWatchdogTimerRef.current);
                       ytWatchdogTimerRef.current = null;
                     }
+                    ytBufferingSinceRef.current = null;
                     ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
                     if (pendingYtSeekRef.current > 0) {
                       const seekSec = pendingYtSeekRef.current;
                       pendingYtSeekRef.current = 0;
                       ytPlayerRef.current?.seekTo?.(seekSec, true);
                     }
+                    ytLastProgressRef.current = {
+                      t: ytPlayerRef.current?.getCurrentTime?.() || 0,
+                      at: Date.now(),
+                    };
                     setPlaybackError(null);
                     setIsPlaying(true);
                     setIsBuffering(false);
@@ -2817,14 +2961,38 @@ export function useAudioPlayer(
                       window.clearTimeout(ytWatchdogTimerRef.current);
                       ytWatchdogTimerRef.current = null;
                     }
+                    ytBufferingSinceRef.current = null;
                     setIsPlaying(false);
                   } else if (ev.data === st.BUFFERING) {
+                    if (!ytBufferingSinceRef.current) {
+                      ytBufferingSinceRef.current = Date.now();
+                    }
                     setIsBuffering(true);
+                    if (!ytWatchdogTimerRef.current) {
+                      const stalledSeq = playSeqRef.current;
+                      ytWatchdogTimerRef.current = window.setTimeout(() => {
+                        ytWatchdogTimerRef.current = null;
+                        if (stalledSeq !== playSeqRef.current || activeEngineRef.current !== 'yt') return;
+                        lastPlaybackErrorDetailRef.current =
+                          lastPlaybackErrorDetailRef.current || 'YouTube player timed out buffering';
+                        void (async () => {
+                          const recovered = await recoveryFnRef.current('yt_embed');
+                          if (!recovered && stalledSeq === playSeqRef.current && activeEngineRef.current === 'yt') {
+                            setIsBuffering(false);
+                            setIsPlaying(false);
+                            setPlaybackError(
+                              lastPlaybackErrorDetailRef.current || 'Unable to play this track.'
+                            );
+                          }
+                        })();
+                      }, 4500);
+                    }
                   } else if (ev.data === st.ENDED) {
                     if (ytWatchdogTimerRef.current) {
                       window.clearTimeout(ytWatchdogTimerRef.current);
                       ytWatchdogTimerRef.current = null;
                     }
+                    ytBufferingSinceRef.current = null;
                     handleEndedRef.current();
                   }
                 },
