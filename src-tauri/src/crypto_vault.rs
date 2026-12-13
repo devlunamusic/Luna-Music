@@ -97,6 +97,14 @@ static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, Cache
     OnceLock::new();
 static PREFETCH_IN_FLIGHT: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
 static PREWARM_IN_FLIGHT: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
+static IN_FLIGHT_STREAM_RESOLVES: OnceLock<
+    tokio::sync::RwLock<
+        HashMap<
+            String,
+            tokio::sync::watch::Receiver<Option<Result<NativeStreamInfoResult, String>>>,
+        >,
+    >,
+> = OnceLock::new();
 static STANDARD_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<u64, (reqwest::Client, u64)>>> =
     OnceLock::new();
 static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, (reqwest::Client, u64)>>> =
@@ -3952,14 +3960,15 @@ async fn resolve_audio_song_id_for_track(
     } else {
         cleaned_title.as_str()
     };
-    let clean_artist = artist
-        .map(str::trim)
-        .filter(|a| {
-            !a.is_empty()
-                && !a.eq_ignore_ascii_case("unknown artist")
-                && !a.eq_ignore_ascii_case("artist")
-        })
-        .unwrap_or("");
+    let cleaned_artist_owned = artist.map(clean_artist_lookup_name).unwrap_or_default();
+    let clean_artist = if !cleaned_artist_owned.is_empty()
+        && !cleaned_artist_owned.eq_ignore_ascii_case("unknown artist")
+        && !cleaned_artist_owned.eq_ignore_ascii_case("artist")
+    {
+        cleaned_artist_owned.as_str()
+    } else {
+        ""
+    };
     let query = if clean_artist.is_empty() {
         search_title.to_string()
     } else {
@@ -4696,7 +4705,7 @@ async fn probe_stream_source(
         let mut req = req_client
             .get(parsed.clone())
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-32767");
+            .header("Range", "bytes=0-16383");
         if let Some(ref ua) = src.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -4749,32 +4758,21 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    // Read up to 32 KB prefix so initial playback delivers first frame with minimal wait
-    let mut chunk: Vec<u8> = Vec::with_capacity(32_768);
-    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
-    let mut ranged_grace: Option<tokio::time::Instant> = None;
-    while chunk.len() < 32_768 {
-        let now = tokio::time::Instant::now();
-        let cap_deadline = match ranged_grace {
-            Some(g) => g.min(read_deadline),
-            None => read_deadline,
-        };
-        let remaining = cap_deadline.saturating_duration_since(now);
+    // Read up to 16 KB prefix and return immediately once valid audio header magic is confirmed
+    let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
+    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+    while chunk.len() < 16_384 {
+        let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
-                let need = 32_768 - chunk.len();
+                let need = 16_384 - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
-                if chunk.len() >= 1024 && is_likely_audio_header(&chunk) {
-                    if status != reqwest::StatusCode::PARTIAL_CONTENT {
-                        break;
-                    }
-                    if ranged_grace.is_none() {
-                        ranged_grace = Some(tokio::time::Instant::now() + Duration::from_millis(120));
-                    }
+                if chunk.len() >= 512 && is_likely_audio_header(&chunk) {
+                    break;
                 }
             }
             _ => break,
@@ -4798,7 +4796,7 @@ async fn probe_stream_source(
     if discovered_total.is_some() {
         out.content_length = discovered_total;
     }
-    if status == reqwest::StatusCode::PARTIAL_CONTENT && chunk.len() >= 1024 {
+    if status == reqwest::StatusCode::PARTIAL_CONTENT && chunk.len() >= 512 {
         out.prefetched_prefix = Some(Arc::new(chunk));
     }
     Some(out)
@@ -4971,7 +4969,130 @@ async fn fetch_upstream_slice_with_retry(
     })
 }
 
+async fn stream_open_range_to_writer(
+    client: &reqwest::Client,
+    src: &LocalStreamSource,
+    start: u64,
+    end_incl_opt: Option<u64>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    ram_buf: &mut Option<Vec<u8>>,
+    offset: &mut u64,
+) -> Result<bool, String> {
+    let parsed = validate_external_url(&src.url, src.allow_local)?;
+    let range_val = match end_incl_opt {
+        Some(end_incl) => format!("bytes={start}-{end_incl}"),
+        None => format!("bytes={start}-"),
+    };
+    let build_req = |c: &reqwest::Client| {
+        let mut req = c
+            .get(parsed.clone())
+            .header("Accept", "*/*")
+            .header("Range", &range_val);
+        if let Some(ref ua) = src.user_agent {
+            req = req.header("User-Agent", ua);
+        }
+        if src.attach_web_origin {
+            req = req
+                .header("Origin", "https://www.youtube.com")
+                .header("Referer", "https://www.youtube.com/");
+        }
+        tokio::time::timeout(Duration::from_secs(8), req.send())
+    };
+
+    let mut resp = match build_req(client).await {
+        Ok(Ok(r)) => r,
+        other_err => {
+            if is_googlevideo_url(&parsed) && has_ipv4_route() {
+                if let Some(host) = parsed.host_str() {
+                    if let Ok(fb_client) = get_cached_http1_ipv4_client(20, &[host]).await {
+                        build_req(&fb_client)
+                            .await
+                            .map_err(|_| "Upstream stream timed out".to_string())?
+                            .map_err(|e| format!("Upstream stream request failed: {}", format_reqwest_error(&e)))?
+                    } else {
+                        return Err("Upstream stream request failed".to_string());
+                    }
+                } else {
+                    return Err("Upstream stream host invalid".to_string());
+                }
+            } else {
+                match other_err {
+                    Ok(Err(e)) => {
+                        return Err(format!(
+                            "Upstream stream request failed: {}",
+                            format_reqwest_error(&e)
+                        ))
+                    }
+                    _ => return Err("Upstream stream timed out".to_string()),
+                }
+            }
+        }
+    };
+
+    let status = resp.status();
+    if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return Ok(true);
+    }
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("Upstream returned non-206 HTTP {status}"));
+    }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("text/html") || lower.contains("application/json") {
+            return Err(format!("Unexpected content-type: {ct}"));
+        }
+    }
+
+    let max_to_write = end_incl_opt.map(|e| e.saturating_sub(start).saturating_add(1));
+    let mut written_this_call: u64 = 0;
+
+    loop {
+        match tokio::time::timeout(Duration::from_secs(12), resp.chunk()).await {
+            Ok(Ok(Some(piece))) => {
+                if piece.is_empty() {
+                    continue;
+                }
+                let slice = if let Some(cap) = max_to_write {
+                    let rem = cap.saturating_sub(written_this_call) as usize;
+                    if rem == 0 {
+                        return Ok(true);
+                    }
+                    &piece[..piece.len().min(rem)]
+                } else {
+                    &piece[..]
+                };
+                if writer.write_all(slice).await.is_err() {
+                    return Err("client_closed".to_string());
+                }
+                let _ = writer.flush().await;
+                if let Some(ref mut v) = ram_buf {
+                    if v.len().saturating_add(slice.len()) <= MAX_AUDIO_BYTES {
+                        v.extend_from_slice(slice);
+                    } else {
+                        *ram_buf = None;
+                    }
+                }
+                *offset += slice.len() as u64;
+                written_this_call += slice.len() as u64;
+                if let Some(cap) = max_to_write {
+                    if written_this_call >= cap {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(Ok(None)) => return Ok(end_incl_opt.is_none()),
+            Ok(Err(e)) => return Err(format_reqwest_error(&e)),
+            Err(_) => return Err("Upstream stream stalled".to_string()),
+        }
+    }
+}
+
 async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_token: String) {
+    let _ = stream.set_nodelay(true);
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
 
@@ -5141,7 +5262,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 return;
             };
 
-            const INITIAL_SLICE_SIZE: u64 = 65_536;
+            const INITIAL_SLICE_SIZE: u64 = 32_768;
             const SLICE_SIZE: u64 = 262_144;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
@@ -5355,6 +5476,48 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     };
 
                     let mut offset = start + first_write_len as u64;
+                    if offset < total {
+                        let ram_hit = {
+                            let reg = LOCAL_STREAM_REGISTRY
+                                .get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+                            let guard = reg.read().await;
+                            match guard.get(track_id) {
+                                Some(CachedStreamEntry::Bytes { data, .. })
+                                    if data.len() as u64 == total =>
+                                {
+                                    Some(data.clone())
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some(full_arc) = ram_hit {
+                            let rem_slice = &full_arc[offset as usize..total as usize];
+                            for chunk in rem_slice.chunks(262_144) {
+                                if writer.write_all(chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = writer.flush().await;
+                            let _ = writer.shutdown().await;
+                            return;
+                        }
+                        if let Err(e) = stream_open_range_to_writer(
+                            &proxy_client,
+                            &src,
+                            offset,
+                            Some(total - 1),
+                            &mut writer,
+                            &mut ram_buf,
+                            &mut offset,
+                        )
+                        .await
+                        {
+                            if e == "client_closed" {
+                                return;
+                            }
+                        }
+                    }
+
                     while offset < total {
                         // Zero-wait RAM handoff if background prefetcher finished caching full track
                         let ram_hit = {
@@ -5478,41 +5641,58 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     };
                     let mut clean_eof = false;
                     let mut offset = first_bytes.len() as u64;
-                    loop {
-                        let next_end = offset + SLICE_SIZE - 1;
-                        match fetch_upstream_slice_with_retry(
-                            &proxy_client,
-                            &src,
-                            &sources,
-                            None,
-                            offset,
-                            next_end,
-                        )
-                        .await
-                        {
-                            Ok(next_res) if !next_res.slice.is_empty() => {
-                                if writer.write_all(&next_res.slice).await.is_err() {
-                                    return;
-                                }
-                                let _ = writer.flush().await;
-                                if let Some(ref mut v) = ram_buf {
-                                    if v.len().saturating_add(next_res.slice.len()) <= MAX_AUDIO_BYTES {
-                                        v.extend_from_slice(&next_res.slice);
-                                    } else {
-                                        ram_buf = None;
+                    match stream_open_range_to_writer(
+                        &proxy_client,
+                        &src,
+                        offset,
+                        None,
+                        &mut writer,
+                        &mut ram_buf,
+                        &mut offset,
+                    )
+                    .await
+                    {
+                        Ok(true) => clean_eof = true,
+                        Err(e) if e == "client_closed" => return,
+                        _ => {}
+                    }
+                    if !clean_eof {
+                        loop {
+                            let next_end = offset + SLICE_SIZE - 1;
+                            match fetch_upstream_slice_with_retry(
+                                &proxy_client,
+                                &src,
+                                &sources,
+                                None,
+                                offset,
+                                next_end,
+                            )
+                            .await
+                            {
+                                Ok(next_res) if !next_res.slice.is_empty() => {
+                                    if writer.write_all(&next_res.slice).await.is_err() {
+                                        return;
                                     }
+                                    let _ = writer.flush().await;
+                                    if let Some(ref mut v) = ram_buf {
+                                        if v.len().saturating_add(next_res.slice.len()) <= MAX_AUDIO_BYTES {
+                                            v.extend_from_slice(&next_res.slice);
+                                        } else {
+                                            ram_buf = None;
+                                        }
+                                    }
+                                    offset += next_res.slice.len() as u64;
                                 }
-                                offset += next_res.slice.len() as u64;
+                                Ok(_) => {
+                                    clean_eof = true;
+                                    break;
+                                }
+                                Err(err_msg) if err_msg.contains("416") || err_msg.contains("EOF") => {
+                                    clean_eof = true;
+                                    break;
+                                }
+                                Err(_) => break,
                             }
-                            Ok(_) => {
-                                clean_eof = true;
-                                break;
-                            }
-                            Err(err_msg) if err_msg.contains("416") || err_msg.contains("EOF") => {
-                                clean_eof = true;
-                                break;
-                            }
-                            Err(_) => break,
                         }
                     }
                     if clean_eof {
@@ -5777,6 +5957,7 @@ pub async fn vault_prewarm_stream(
         return Ok(());
     }
 
+    let (tx, rx) = tokio::sync::watch::channel(None);
     {
         let inflight = PREWARM_IN_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()));
         let mut guard = inflight.lock().await;
@@ -5784,10 +5965,15 @@ pub async fn vault_prewarm_stream(
             return Ok(());
         }
     }
+    {
+        let resolvers = IN_FLIGHT_STREAM_RESOLVES.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+        let mut guard = resolvers.write().await;
+        guard.insert(id.to_string(), rx);
+    }
 
     let id_owned = id.to_string();
     tokio::spawn(async move {
-        let _ = resolve_stream_info_internal(
+        let res = resolve_stream_info_internal(
             id_owned.clone(),
             preset,
             audio_quality,
@@ -5800,6 +5986,12 @@ pub async fn vault_prewarm_stream(
             is_audio,
         )
         .await;
+        let _ = tx.send(Some(res));
+        {
+            let resolvers = IN_FLIGHT_STREAM_RESOLVES.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+            let mut guard = resolvers.write().await;
+            guard.remove(&id_owned);
+        }
         let inflight = PREWARM_IN_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()));
         let mut guard = inflight.lock().await;
         guard.remove(&id_owned);
@@ -5822,6 +6014,40 @@ pub async fn vault_resolve_stream_info(
     let seq = ACTIVE_RESOLVE_SEQ
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
+    let id_clean = validate_id(&track_id)?;
+
+    // Join an already-running hover/pointerdown prewarm instead of launching duplicate requests
+    if !force_fallback.unwrap_or(false) {
+        let existing_rx = {
+            let resolvers = IN_FLIGHT_STREAM_RESOLVES.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+            let guard = resolvers.read().await;
+            guard.get(id_clean).cloned()
+        };
+        if let Some(mut rx) = existing_rx {
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
+            loop {
+                if is_resolve_superseded(Some(seq)) {
+                    return Err("Stream request superseded by newer track".into());
+                }
+                if let Some(res) = rx.borrow().clone() {
+                    match res {
+                        Ok(ok_res) => return Ok(ok_res),
+                        Err(_) => break,
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if now >= wait_deadline {
+                    break;
+                }
+                let step = (now + Duration::from_millis(80)).min(wait_deadline);
+                match tokio::time::timeout_at(step, rx.changed()).await {
+                    Ok(Ok(())) | Err(_) => continue,
+                    Ok(Err(_)) => break,
+                }
+            }
+        }
+    }
+
     resolve_stream_info_internal(
         track_id,
         preset,
@@ -8689,9 +8915,32 @@ pub async fn vault_fetch_queue_suggestions(
         }
     }
 
-    if tracks.iter().any(|t| t.is_audio != Some(false)) {
-        tracks.retain(|t| t.is_audio != Some(false));
+    if tracks.len() < 15 {
+        let clean_artist_str = artist
+            .as_deref()
+            .map(clean_artist_lookup_name)
+            .unwrap_or_default();
+        let query_str = if !clean_artist_str.is_empty() {
+            clean_artist_str
+        } else {
+            title
+                .as_deref()
+                .map(strip_video_title_tags)
+                .unwrap_or_default()
+        };
+        if !query_str.is_empty() {
+            let (song_tracks, _, _) = execute_ytm_search_json(&client, &query_str, "songs").await;
+            for mut t in song_tracks {
+                if t.is_audio.is_none() {
+                    t.is_audio = Some(true);
+                }
+                if seen.insert(t.id.clone()) {
+                    tracks.push(t);
+                }
+            }
+        }
     }
+
     tracks.truncate(25);
     Ok(tracks)
 }
@@ -9373,9 +9622,18 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
-    if tracks.iter().any(|t| t.is_audio != Some(false)) {
-        tracks.retain(|t| t.is_audio != Some(false));
+    if tracks.len() < 15 {
+        let (song_hits, _, _) = execute_ytm_search_json(&client, "Top Hits Songs", "songs").await;
+        for mut t in song_hits {
+            if t.duration_seconds > 0 && seen_tracks.insert(t.id.clone()) {
+                if t.is_audio.is_none() {
+                    t.is_audio = Some(true);
+                }
+                tracks.push(t);
+            }
+        }
     }
+
     if tracks.len() > 1 {
         for i in (1..tracks.len()).rev() {
             let j = (OsRng.next_u64() as usize) % (i + 1);
@@ -9662,9 +9920,6 @@ pub async fn vault_fetch_search(
         artists = a;
     }
 
-    if filter_val != "videos" && tracks.iter().any(|t| t.is_audio != Some(false)) {
-        tracks.retain(|t| t.is_audio != Some(false));
-    }
     artists.truncate(8);
 
     Ok(SearchResult {
@@ -10044,9 +10299,6 @@ pub async fn vault_fetch_artist_details(
         banner_url = thumbnail.clone();
     }
 
-    if top_tracks.iter().any(|t| t.is_audio != Some(false)) {
-        top_tracks.retain(|t| t.is_audio != Some(false));
-    }
     top_tracks.truncate(30);
     albums.truncate(20);
     playlists.truncate(20);

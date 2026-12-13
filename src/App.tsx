@@ -719,6 +719,7 @@ export default function App() {
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
   const queueSuggestSeqRef = useRef(0);
   const queueSuggestAbortRef = useRef<AbortController | null>(null);
+  const queueSuggestTimerRef = useRef<number | null>(null);
   const restoredScopeRef = useRef<string | null>(null);
   const earlyRestoredScopeRef = useRef<string | null>(null);
   const userInteractedPlaybackRef = useRef(false);
@@ -1395,7 +1396,9 @@ export default function App() {
                             ...suggested,
                             ...homeTracksRef.current.filter((t) => !seenIds.has(t.id)),
                           ];
-                    setHomeTracks(rotateFreshTopTracks(merged));
+                    if (merged.length >= 15 || homeTracksRef.current.length > 0) {
+                      setHomeTracks(rotateFreshTopTracks(merged));
+                    }
                   })
                   .catch(() => {});
               }
@@ -2416,6 +2419,10 @@ export default function App() {
     (track: Track, queue?: Track[], options?: { suggestQueue?: boolean }) => {
       userInteractedPlaybackRef.current = true;
 
+      if (queueSuggestTimerRef.current) {
+        window.clearTimeout(queueSuggestTimerRef.current);
+        queueSuggestTimerRef.current = null;
+      }
       queueSuggestAbortRef.current?.abort();
       queueSuggestAbortRef.current = null;
       const suggestSeq = ++queueSuggestSeqRef.current;
@@ -2428,23 +2435,28 @@ export default function App() {
         const controller = new AbortController();
         queueSuggestAbortRef.current = controller;
         setQueueSuggestLoading(true);
-        void getSuggestedQueueForTrack(
-          track,
-          settings.instancePreset,
-          controller.signal
-        )
-          .then((suggestions) => {
-            if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
-            if (suggestions.length > 0) {
-              player.addToQueue(suggestions);
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            if (queueSuggestSeqRef.current === suggestSeq) {
-              setQueueSuggestLoading(false);
-            }
-          });
+        // Defer queue radio fetch so the clicked song starts playing with zero network contention
+        queueSuggestTimerRef.current = window.setTimeout(() => {
+          queueSuggestTimerRef.current = null;
+          if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
+          void getSuggestedQueueForTrack(
+            track,
+            settings.instancePreset,
+            controller.signal
+          )
+            .then((suggestions) => {
+              if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
+              if (suggestions.length > 0) {
+                player.addToQueue(suggestions);
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              if (queueSuggestSeqRef.current === suggestSeq) {
+                setQueueSuggestLoading(false);
+              }
+            });
+        }, 1400);
       } else {
         setQueueSuggestLoading(false);
       }

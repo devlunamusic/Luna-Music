@@ -877,18 +877,15 @@ async function fetchYtMusicSearch(
       if (songsOutcome.status === 'rejected') throw songsOutcome.reason;
     }
 
-    // Prefer pure audio tracks and exclude video entries whenever audio tracks exist
-    const prioritized = prioritizeAudioTracks([...songTracks, ...generalTracks]);
-    const nonVideo = prioritized.filter((t) => t.isAudio !== false);
-    const tracks = nonVideo.length > 0 ? nonVideo : prioritized;
+    // Prioritize official audio tracks first while keeping video versions visible (resolved to audio on play)
+    const tracks = prioritizeAudioTracks([...songTracks, ...generalTracks]);
     const artists = filterRelevantArtists(rawArtists, query, tracks);
     return { tracks, playlists, artists };
   }
 
   const single = await executeYtMusicSearch(query, filter);
-  const prioritized = prioritizeAudioTracks(single.tracks);
-  const nonVideo = filter === 'videos' ? prioritized : prioritized.filter((t) => t.isAudio !== false);
-  const finalTracks = nonVideo.length > 0 ? nonVideo : prioritized;
+  const finalTracks =
+    filter === 'videos' ? single.tracks : prioritizeAudioTracks(single.tracks);
   const artists =
     filter === 'artists'
       ? filterRelevantArtists(single.artists, query, finalTracks)
@@ -2141,14 +2138,17 @@ async function createApp() {
         }
       }
 
-      // YTMusic songs search fallback before Piped mirrors if chart browse returned zero tracks
-      if (tracks.length === 0) {
+      // Safety top-up only if Home browse returned very few tracks
+      if (tracks.length < 15) {
         try {
           const searchFallback = await executeYtMusicSearch('Top Hits Songs', 'songs');
           for (const t of searchFallback.tracks) {
             if (!seenTracks.has(t.id) && t.durationSeconds > 0) {
               seenTracks.add(t.id);
-              tracks.push(t);
+              tracks.push({
+                ...t,
+                isAudio: t.isAudio ?? true,
+              });
             }
           }
         } catch {
@@ -2422,9 +2422,8 @@ async function createApp() {
               }
             }
             if (tracks.length > 0 || playlists.length > 0 || artists.length > 0) {
-              const prioritized = prioritizeAudioTracks(tracks);
-              const nonVideo = filter === 'videos' ? prioritized : prioritized.filter((t) => t.isAudio !== false);
-              const finalTracks = nonVideo.length > 0 ? nonVideo : prioritized;
+              const finalTracks =
+                filter === 'videos' ? tracks : prioritizeAudioTracks(tracks);
               return res.json({
                 tracks: finalTracks,
                 playlists,
@@ -3000,6 +2999,18 @@ async function createApp() {
       const durText = extractAnyText(item.lengthText).trim();
       const durSec =
         Number(item.lengthSeconds || 0) || (durText ? parseDurationToSeconds(durText) : 0);
+      const navEp = item.navigationEndpoint as Record<string, unknown> | undefined;
+      const watchEp = navEp?.watchEndpoint as Record<string, unknown> | undefined;
+      const mConfig = (
+        watchEp?.watchEndpointMusicSupportedConfigs as Record<string, unknown> | undefined
+      )?.watchEndpointMusicConfig as Record<string, unknown> | undefined;
+      const mvt = typeof mConfig?.musicVideoType === 'string' ? mConfig.musicVideoType : '';
+      const isAudio =
+        mvt === 'MUSIC_VIDEO_TYPE_ATV'
+          ? true
+          : mvt === 'MUSIC_VIDEO_TYPE_OMV' || mvt === 'MUSIC_VIDEO_TYPE_UGC'
+            ? false
+            : undefined;
       return {
         id,
         title,
@@ -3008,6 +3019,7 @@ async function createApp() {
         durationLabel: durText || formatSeconds(durSec),
         thumbnail: pickLargestThumbnail(item.thumbnail, id),
         source: 'ytmusic',
+        ...(isAudio !== undefined ? { isAudio } : {}),
       };
     };
 
@@ -3194,14 +3206,21 @@ async function createApp() {
         }
       }
 
-      // 5. Artist-based fallback search if still empty
-      if (tracks.length === 0 && (hintArtist || hintTitle)) {
+      // 5. Top up only if total suggestions are below 10
+      if (tracks.length < 10 && (hintArtist || hintTitle)) {
         try {
-          const searchRes = await fetchYtMusicSearch(hintArtist || hintTitle, 'songs');
+          const cleanHintArtist = stripTopicSuffix(hintArtist);
+          const q = cleanHintArtist || hintTitle;
+          const searchRes = await fetchYtMusicSearch(q, 'songs');
           for (const t of searchRes.tracks) {
-            pushUnique(t);
+            pushUnique({
+              ...t,
+              isAudio: t.isAudio ?? true,
+            });
           }
-          if (tracks.length > 0) resolvedSource = 'ytmusic_artist_mix';
+          if (tracks.length > 0 && resolvedSource === 'ytmusic_radio') {
+            resolvedSource = 'ytmusic_radio_audio';
+          }
         } catch {
           // ignore
         }

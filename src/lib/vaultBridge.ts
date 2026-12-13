@@ -7,7 +7,7 @@ import type {
   Track,
   VaultStats,
 } from '../types/music';
-import { getArtistImage, getStreamAudioBlob } from './apiClient';
+import { getArtistImage, getStreamAudioBlob, resolveBrowserAudioSongId } from './apiClient';
 
 import {
   cleanArtistLookupName,
@@ -359,8 +359,20 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via stream proxy — download the exact requested track ID directly
-  const blobRes = await getStreamAudioBlob(cleanId, preset);
+  // Web preview fallback via stream proxy — resolve official audio song ID if video-tagged
+  const sourceId = trackMeta
+    ? await resolveBrowserAudioSongId({
+        id: cleanId,
+        title: trackMeta.title || '',
+        artist: trackMeta.artist || '',
+        durationSeconds: 0,
+        durationLabel: '0:00',
+        thumbnail: '',
+        source: 'newpipe',
+        isAudio: trackMeta.isAudio,
+      })
+    : cleanId;
+  const blobRes = await getStreamAudioBlob(sourceId || cleanId, preset);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
       ok: false,

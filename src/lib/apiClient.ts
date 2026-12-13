@@ -126,11 +126,7 @@ export async function getHomeFeed(
       nativeFeed &&
       (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
     ) {
-      const audioOnly = nativeFeed.tracks.filter((t) => t.isAudio !== false);
-      return {
-        ...nativeFeed,
-        tracks: audioOnly.length > 0 ? audioOnly : nativeFeed.tracks,
-      };
+      return nativeFeed;
     }
   }
 
@@ -150,9 +146,7 @@ export async function getHomeFeed(
 
     if (result.ok && result.data) {
       const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
-      const rawTracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
-      const audioTracks = rawTracks.filter((t) => t.isAudio !== false);
-      const tracks = audioTracks.length > 0 ? audioTracks : rawTracks;
+      const tracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
       const playlists =
         Array.isArray(result.data.playlists) && result.data.playlists.length > 0
           ? result.data.playlists
@@ -337,10 +331,8 @@ function sortAudioFirst(tracks: Track[]): Track[] {
 }
 
 function filterAudioPreference(tracks: Track[], filter: string): Track[] {
-  const sorted = sortAudioFirst(tracks);
-  if (filter === 'videos') return sorted;
-  const audioOnly = sorted.filter((t) => t.isAudio !== false);
-  return audioOnly.length > 0 ? audioOnly : sorted;
+  if (filter === 'videos') return tracks;
+  return sortAudioFirst(tracks);
 }
 
 export async function searchMusic(
@@ -1160,9 +1152,10 @@ export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
   if (!cleanTitle || /^untitled/i.test(cleanTitle)) {
     return track.id;
   }
+  const cleanedArtist = cleanArtistLookupName(track.artist || '');
   const cleanArtist =
-    track.artist && !/^(unknown artist|artist)$/i.test(track.artist.trim())
-      ? stripTopicSuffix(track.artist) || track.artist.trim()
+    cleanedArtist && !/^(unknown artist|artist)$/i.test(cleanedArtist)
+      ? cleanedArtist
       : '';
   const query = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
 

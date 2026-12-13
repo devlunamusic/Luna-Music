@@ -1925,51 +1925,99 @@ export function useAudioPlayer(
         return false;
       };
 
-      // Encrypted offline vault playback (also used as instant local fast-path when already downloaded while online)
-      if (await tryPlayVaultId(track.id)) {
-        return;
-      }
-      if (seq !== playSeqRef.current) return;
-
-      if (isOfflineRef.current) {
-        setIsBuffering(false);
-        setIsPlaying(false);
-        setPlaybackOrigin('idle');
-        setPlaybackError(
-          `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
-        );
-        return;
-      }
-
-      // Online playback — always resolve official audio-only version when track is a music video or unverified
-      if (!isTauriRuntime()) {
+      if (isTauriRuntime()) {
+        if (isOfflineRef.current) {
+          if (await tryPlayVaultId(track.id)) {
+            return;
+          }
+          if (seq !== playSeqRef.current) return;
+          setIsBuffering(false);
+          setIsPlaying(false);
+          setPlaybackOrigin('idle');
+          setPlaybackError(
+            `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
+          );
+          return;
+        }
+      } else {
         void ensureYouTubeIframeApi().catch(() => {});
       }
-      const playVideoId = await resolveAudioTrackId(track);
-      if (seq !== playSeqRef.current) return;
 
-      if (playVideoId !== track.id && (await tryPlayVaultId(playVideoId))) {
-        return;
+      // On Web when online, kick off audio ID & stream resolution concurrently with IndexedDB vault check
+      const earlyWebOnlinePromise =
+        !isTauriRuntime() && !isOfflineRef.current
+          ? (async () => {
+              const resolvedId = await resolveAudioTrackId(track);
+              const resolvedTrackObj: Track =
+                resolvedId !== track.id ? { ...track, id: resolvedId, isAudio: true } : track;
+              const streamInfo = await getStreamInfo(
+                resolvedId,
+                settingsRef.current.instancePreset,
+                settingsRef.current.audioQuality || 'best',
+                false,
+                {
+                  title: resolvedTrackObj.title,
+                  artist: resolvedTrackObj.artist,
+                  isAudio: resolvedTrackObj.isAudio,
+                }
+              );
+              return { resolvedId, resolvedTrackObj, streamInfo };
+            })()
+          : null;
+      if (earlyWebOnlinePromise) {
+        void earlyWebOnlinePromise.catch(() => {});
       }
-      if (seq !== playSeqRef.current) return;
 
-      const resolvedTrack: Track =
-        playVideoId !== track.id ? { ...track, id: playVideoId, isAudio: true } : track;
-      activeOnlineTrackRef.current = { track: resolvedTrack, seq, crossfadeInMs };
+      if (!isTauriRuntime()) {
+        if (await tryPlayVaultId(track.id)) {
+          return;
+        }
+        if (seq !== playSeqRef.current) return;
+
+        if (isOfflineRef.current) {
+          setIsBuffering(false);
+          setIsPlaying(false);
+          setPlaybackOrigin('idle');
+          setPlaybackError(
+            `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
+          );
+          return;
+        }
+      }
+
       try {
+        const earlyOutcome = earlyWebOnlinePromise ? await earlyWebOnlinePromise : null;
+        if (seq !== playSeqRef.current) return;
+
+        const playVideoId = earlyOutcome
+          ? earlyOutcome.resolvedId
+          : await resolveAudioTrackId(track);
+        if (seq !== playSeqRef.current) return;
+
+        if (!isTauriRuntime() && playVideoId !== track.id && (await tryPlayVaultId(playVideoId))) {
+          return;
+        }
+        if (seq !== playSeqRef.current) return;
+
+        const resolvedTrack: Track =
+          earlyOutcome?.resolvedTrackObj ||
+          (playVideoId !== track.id ? { ...track, id: playVideoId, isAudio: true } : track);
+        activeOnlineTrackRef.current = { track: resolvedTrack, seq, crossfadeInMs };
         const deck = getDeck(targetDeckId);
 
-        const info = await getStreamInfo(
-          playVideoId,
-          settingsRef.current.instancePreset,
-          settingsRef.current.audioQuality || 'best',
-          false,
-          {
-            title: resolvedTrack.title,
-            artist: resolvedTrack.artist,
-            isAudio: resolvedTrack.isAudio,
-          }
-        );
+        const info = earlyOutcome
+          ? earlyOutcome.streamInfo
+          : await getStreamInfo(
+              playVideoId,
+              settingsRef.current.instancePreset,
+              settingsRef.current.audioQuality || 'best',
+              false,
+              {
+                title: resolvedTrack.title,
+                artist: resolvedTrack.artist,
+                isAudio: resolvedTrack.isAudio,
+              }
+            );
         if (seq !== playSeqRef.current) return;
 
         if (info.durationSeconds && info.durationSeconds > 0) {
@@ -1986,7 +2034,7 @@ export function useAudioPlayer(
           assignAudioSource(deck.audio, info.streamProxyUrl);
           deck.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
-          setPlaybackOrigin('newpipe_stream');
+          setPlaybackOrigin(info.provider === 'offline_vault' ? 'offline_vault' : 'newpipe_stream');
           applyHtml5ResumeSeek(deck.audio, resumeAt);
 
           if (!info.streamProxyUrl.startsWith('blob:')) {
