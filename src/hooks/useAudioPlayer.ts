@@ -68,32 +68,52 @@ function matchesTrackStrictly(candidate: Track, original: Track): boolean {
   if (isUndesiredCoverOrKaraoke(candidate.title, original.title)) {
     return false;
   }
+  const origDur = original.durationSeconds || 0;
+  const candDur = candidate.durationSeconds || 0;
+  if (origDur > 0 && candDur > 0 && Math.abs(origDur - candDur) > 12) {
+    return false;
+  }
+  const versionQualifierRe = /\b(remix|live|acoustic|slowed|sped\s*up|instrumental|mashup|nightcore|8d|reverb|lofi)\b/gi;
+  const origQuals = new Set((original.title.match(versionQualifierRe) || []).map((q) => q.toLowerCase()));
+  const candQuals = new Set((candidate.title.match(versionQualifierRe) || []).map((q) => q.toLowerCase()));
+  if (origQuals.size !== candQuals.size || [...origQuals].some((q) => !candQuals.has(q))) {
+    return false;
+  }
+
   const origCore = normalizeCoreTitleForAudioMatch(original.title, original.artist);
   const candCore = normalizeCoreTitleForAudioMatch(candidate.title, candidate.artist);
   if (!origCore || !candCore) return false;
-  if (origCore === candCore) return true;
 
-  const stopWords = new Set(['the', 'and', 'with', 'for', 'from', 'official', 'video', 'audio', 'song']);
-  const toTokens = (s: string) =>
-    s
-      .split(/\s+/)
-      .filter((w) => w.length >= 2 && !stopWords.has(w));
-  const origTokens = toTokens(origCore);
-  const candTokens = toTokens(candCore);
-  if (origTokens.length === 0 || candTokens.length === 0) return false;
+  if (origCore !== candCore) {
+    const stopWords = new Set(['the', 'and', 'with', 'for', 'from', 'official', 'video', 'audio', 'song']);
+    const toTokens = (s: string) =>
+      s
+        .split(/\s+/)
+        .filter((w) => w.length >= 2 && !stopWords.has(w));
+    const origTokens = toTokens(origCore);
+    const candTokens = toTokens(candCore);
+    if (origTokens.length === 0 || candTokens.length === 0) return false;
+    if (origTokens.length <= 2 || candTokens.length <= 2) return false;
 
-  const origSet = new Set(origTokens);
-  const shared = candTokens.filter((t) => origSet.has(t)).length;
-  const candRatio = shared / candTokens.length;
-  const origRatio = shared / origTokens.length;
-  if (candRatio < 0.6 || origRatio < 0.6) return false;
+    const origSet = new Set(origTokens);
+    const shared = candTokens.filter((t) => origSet.has(t)).length;
+    const candRatio = shared / candTokens.length;
+    const origRatio = shared / origTokens.length;
+    if (candRatio < 0.85 || origRatio < 0.85) return false;
+  }
 
   const origArtist = cleanArtistForFallback(original.artist).toLowerCase();
-  if (!origArtist) return true;
+  if (!origArtist || origArtist === 'unknown artist') return false;
   const candArtist = cleanArtistForFallback(candidate.artist).toLowerCase();
+  if (!candArtist || candArtist === 'unknown artist') return false;
+  if (candArtist === origArtist || candArtist.includes(origArtist) || origArtist.includes(candArtist)) {
+    return true;
+  }
   const candFull = `${candArtist} ${candidate.title.toLowerCase()}`;
   const artistWords = origArtist.split(/\s+/).filter((w) => w.length >= 2);
-  return artistWords.length === 0 || artistWords.some((w) => candFull.includes(w));
+  if (artistWords.length === 0) return false;
+  const matchedArtistWords = artistWords.filter((w) => candFull.includes(w)).length;
+  return matchedArtistWords >= Math.ceil(artistWords.length * 0.6);
 }
 
 declare global {
@@ -327,7 +347,6 @@ export function useAudioPlayer(
   const pendingYtVideoIdRef = useRef<string | null>(null);
   const pendingYtSeqRef = useRef(0);
   const activeOnlineTrackRef = useRef<{ track: Track; seq: number; crossfadeInMs: number } | null>(null);
-  const resolvedAudioIdCacheRef = useRef<Map<string, string>>(new Map());
   const lastPlaybackErrorDetailRef = useRef<string | null>(null);
   const html5RecoveryPromiseRef = useRef<{ seq: number; promise: Promise<boolean> } | null>(null);
   const ytRecoveryStateRef = useRef<{
@@ -1281,7 +1300,8 @@ export function useAudioPlayer(
 
         const armHtml5Watchdog = () => {
           clearHtml5Watchdog();
-          const baseTime = resumeAtSec;
+          const baseTime =
+            lastPlaybackPosRef.current.seq === seq ? Math.max(resumeAtSec, lastPlaybackPosRef.current.sec) : resumeAtSec;
           html5StallBaseTimeRef.current = baseTime;
           html5WatchdogTimerRef.current = window.setTimeout(() => {
             html5WatchdogTimerRef.current = null;
@@ -1295,18 +1315,35 @@ export function useAudioPlayer(
             const audioEl = decksRef.current?.[deckId]?.audio;
             if (
               audioEl &&
+              !audioEl.paused &&
               audioEl.readyState < 3 &&
-              Math.abs((audioEl.currentTime || 0) - baseTime) < 0.2
+              Math.abs((audioEl.currentTime || 0) - baseTime) < 0.15
             ) {
               lastPlaybackErrorDetailRef.current =
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 5500);
+          }, 8500);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
           if (seq !== playSeqRef.current) return true;
+          // If the current HTML5 deck recovered on its own while fallback was downloading, keep playing seamlessly
+          if (
+            sourceFailureReason === 'html5' &&
+            activeEngineRef.current === 'html5' &&
+            activeDeckRef.current === deckId &&
+            !deck.audio.paused &&
+            !deck.audio.error &&
+            deck.audio.readyState >= 3 &&
+            (deck.audio.currentTime || 0) > bestPos + 1.5
+          ) {
+            return true;
+          }
+          const latestPos =
+            lastPlaybackPosRef.current.seq === seq ? lastPlaybackPosRef.current.sec : 0;
+          const targetResumeSec = Math.max(resumeAtSec, Number.isFinite(latestPos) ? latestPos : 0);
+
           clearHtml5Watchdog();
           if (ytPlayerRef.current) {
             try {
@@ -1328,13 +1365,13 @@ export function useAudioPlayer(
           deck.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(deckId, crossfadeInMs > 0 ? 0 : 1);
           setPlaybackOrigin('newpipe_stream');
-          if (resumeAtSec > 0) {
+          if (targetResumeSec > 0.4) {
             let seekApplied = false;
             const doResumeSeek = () => {
               if (seekApplied || seq !== playSeqRef.current) return;
               try {
-                if (Math.abs((deck.audio.currentTime || 0) - resumeAtSec) > 0.8) {
-                  deck.audio.currentTime = resumeAtSec;
+                if (Math.abs((deck.audio.currentTime || 0) - targetResumeSec) > 0.8) {
+                  deck.audio.currentTime = targetResumeSec;
                 }
                 seekApplied = true;
               } catch {
@@ -1353,9 +1390,9 @@ export function useAudioPlayer(
           }
           await deck.audio.play();
           if (seq !== playSeqRef.current) return true;
-          if (resumeAtSec > 0 && Math.abs((deck.audio.currentTime || 0) - resumeAtSec) > 1.5) {
+          if (targetResumeSec > 0.4 && Math.abs((deck.audio.currentTime || 0) - targetResumeSec) > 1.5) {
             try {
-              deck.audio.currentTime = resumeAtSec;
+              deck.audio.currentTime = targetResumeSec;
             } catch {
               // ignore
             }
@@ -1481,21 +1518,20 @@ export function useAudioPlayer(
 
           if (isTauriRuntime()) {
             // In Tauri desktop:
-            // 1. If localhost stream was already resolved but WebView2 <audio> failed/stalled on it, convert that fast source to a same-origin blob: URL first
-            if (sourceFailureReason === 'html5' && ytState.directTried && !ytState.blobTried) {
-              ytState.blobTried = true;
-              const reusedBlobOk = await tryPlayBlobForId(track.id, false);
-              if (reusedBlobOk || seq !== playSeqRef.current) {
+            // 1. Try fast progressive localhost fallback stream first (avoids blocking on whole-file download mid-song)
+            if (sourceFailureReason === 'html5' && !ytState.fallbackDirectTried) {
+              ytState.fallbackDirectTried = true;
+              const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
+              if (fallbackDirectOk || seq !== playSeqRef.current) {
                 return true;
               }
             }
 
-            // 2. Otherwise run force_fallback blob download (Invidious + yt-dlp -> same-origin blob:)
-            if (sourceFailureReason === 'html5' && !ytState.fallbackDirectTried) {
-              ytState.fallbackDirectTried = true;
+            // 2. If progressive HTTP streaming failed/stalled, buffer same-origin blob: URL into RAM
+            if (sourceFailureReason === 'html5' && !ytState.blobTried) {
               ytState.blobTried = true;
-              const fallbackBlobOk = await tryPlayBlobForId(track.id, true);
-              if (fallbackBlobOk || seq !== playSeqRef.current) {
+              const blobOk = await tryPlayBlobForId(track.id, !ytState.directTried);
+              if (blobOk || seq !== playSeqRef.current) {
                 return true;
               }
             }
@@ -1545,13 +1581,12 @@ export function useAudioPlayer(
             }
           }
 
-          // Bypass Stage 4: Substitute official YouTube Music audio/Topic uploads when music video embeds or streams are restricted
+          // Bypass Stage 4: Substitute ONLY an identical strict-matching YouTube Music audio/Topic upload when the primary ID is restricted
           if (ytState.altTracks === null && seq === playSeqRef.current) {
             const cleanTitle = cleanTrackTitleForFallback(track.title);
             const cleanArtist = cleanArtistForFallback(track.artist);
             const baseQuery = `${cleanTitle} ${cleanArtist}`.trim() || track.title;
             const strictCandidates: Track[] = [];
-            const looseCandidates: Track[] = [];
             const seenIds = new Set<string>([track.id]);
 
             const pushCandidate = (cand: Track) => {
@@ -1560,8 +1595,6 @@ export function useAudioPlayer(
               seenIds.add(cand.id);
               if (matchesTrackStrictly(cand, track)) {
                 strictCandidates.push(cand);
-              } else {
-                looseCandidates.push(cand);
               }
             };
 
@@ -1576,7 +1609,7 @@ export function useAudioPlayer(
             }));
             for (const cand of songRes.tracks) pushCandidate(cand);
 
-            if (strictCandidates.length < 3) {
+            if (strictCandidates.length === 0) {
               const broadRes = await searchMusic(
                 `${baseQuery} audio`.trim(),
                 'all',
@@ -1591,11 +1624,7 @@ export function useAudioPlayer(
                 return rank(a) - rank(b);
               });
 
-            const ordered = [
-              ...sortAudioFirst(strictCandidates),
-              ...sortAudioFirst(looseCandidates),
-            ];
-            ytState.altTracks = ordered.slice(0, 2);
+            ytState.altTracks = sortAudioFirst(strictCandidates).slice(0, 2);
           }
 
           if (seq !== playSeqRef.current) return true;
@@ -1666,44 +1695,9 @@ export function useAudioPlayer(
   recoveryFnRef.current = recoverOnlinePlayback;
 
   const resolveAudioTrackId = useCallback(async (track: Track): Promise<string> => {
-    if (track.isAudio === true) return track.id;
-    const cached = resolvedAudioIdCacheRef.current.get(track.id);
-    if (cached) return cached;
-
-    // Fast-path: If track.id is a standard 11-char YouTube ID and not explicitly marked as a music video,
-    // use it immediately without executing a blocking external search query
-    if (track.isAudio !== false && /^[a-zA-Z0-9_-]{11}$/.test(track.id)) {
-      resolvedAudioIdCacheRef.current.set(track.id, track.id);
-      return track.id;
-    }
-
-    const cleanTitle = cleanTrackTitleForFallback(track.title);
-    const cleanArtist = cleanArtistForFallback(track.artist);
-    const query = `${cleanTitle} ${cleanArtist}`.trim() || track.title;
-    if (!query) return track.id;
-
-    try {
-      const songRes = await Promise.race([
-        searchMusic(query, 'songs', settingsRef.current.proxyServerUrl),
-        new Promise<{ tracks: Track[]; playlists: never[]; artists: never[] }>((resolve) =>
-          window.setTimeout(() => resolve({ tracks: [], playlists: [], artists: [] }), 650)
-        ),
-      ]);
-      const match =
-        songRes.tracks.find(
-          (cand) => Boolean(cand.id) && cand.isAudio === true && matchesTrackStrictly(cand, track)
-        ) ||
-        (track.isAudio !== false
-          ? songRes.tracks.find(
-              (cand) => Boolean(cand.id) && cand.isAudio !== false && matchesTrackStrictly(cand, track)
-            )
-          : undefined);
-      const chosenId = match?.id || track.id;
-      resolvedAudioIdCacheRef.current.set(track.id, chosenId);
-      return chosenId;
-    } catch {
-      return track.id;
-    }
+    // Always play the exact track ID selected by the user — our audio extractors pull pure audio-only streams
+    // directly for both songs and music videos, so searching/swapping before playback only causes delays and wrong songs.
+    return track.id;
   }, []);
 
   resolveAudioTrackIdRef.current = resolveAudioTrackId;
@@ -1895,6 +1889,7 @@ export function useAudioPlayer(
           applyHtml5ResumeSeek(deck.audio, resumeAt);
 
           if (!info.streamProxyUrl.startsWith('blob:')) {
+            html5StallBaseTimeRef.current = 0;
             html5WatchdogTimerRef.current = window.setTimeout(() => {
               html5WatchdogTimerRef.current = null;
               if (
@@ -1907,6 +1902,7 @@ export function useAudioPlayer(
               const audioEl = decksRef.current?.[targetDeckId]?.audio;
               if (
                 audioEl &&
+                !audioEl.paused &&
                 audioEl.readyState < 2 &&
                 audioEl.buffered.length === 0 &&
                 (audioEl.currentTime || 0) < 0.05
@@ -1915,7 +1911,7 @@ export function useAudioPlayer(
                   lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
                 void recoveryFnRef.current('html5');
               }
-            }, 5000);
+            }, 6500);
           }
 
           await deck.audio.play();
@@ -2226,12 +2222,12 @@ export function useAudioPlayer(
           ) {
             return;
           }
-          if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.2) {
+          if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.15) {
             lastPlaybackErrorDetailRef.current =
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
             void recoveryFnRef.current('html5');
           }
-        }, 5500);
+        }, 8500);
       };
 
       const onTime = () => {
@@ -2243,8 +2239,9 @@ export function useAudioPlayer(
           lastPlaybackPosRef.current = { seq: playSeqRef.current, sec: cur };
         }
         if (
-          html5StallBaseTimeRef.current !== null &&
-          Math.abs(cur - html5StallBaseTimeRef.current) >= 0.15
+          (html5StallBaseTimeRef.current !== null || html5WatchdogTimerRef.current !== null) &&
+          cur > 0.2 &&
+          Math.abs(cur - (html5StallBaseTimeRef.current ?? 0)) >= 0.15
         ) {
           clearDeckStallWatchdog();
           setIsBuffering(false);

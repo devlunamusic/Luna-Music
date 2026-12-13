@@ -234,30 +234,49 @@ function collectNodesByKey(root: unknown, targetKey: string, out: Record<string,
 }
 
 function parseResponsiveTrack(item: Record<string, unknown>): NormalizedTrack | null {
+  const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+  const titleTextNode = (flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)
+    ?.text as Record<string, unknown> | undefined;
+  const titleRuns = (titleTextNode?.runs as Array<Record<string, unknown>> | undefined) || [];
+  let titleWatchEndpoint: Record<string, unknown> | undefined;
+  let titleVideoId = '';
+  for (const run of titleRuns) {
+    const we = (run?.navigationEndpoint as Record<string, unknown> | undefined)
+      ?.watchEndpoint as Record<string, unknown> | undefined;
+    if (typeof we?.videoId === 'string' && VIDEO_ID_RE.test(we.videoId)) {
+      titleWatchEndpoint = we;
+      titleVideoId = we.videoId;
+      break;
+    }
+  }
+
   const overlay = item.overlay as Record<string, unknown> | undefined;
   const playEndpoint =
     ((overlay?.musicItemThumbnailOverlayRenderer as Record<string, unknown> | undefined)
       ?.content as Record<string, unknown> | undefined)
       ?.musicPlayButtonRenderer as Record<string, unknown> | undefined;
-  const nav =
-    (playEndpoint?.playNavigationEndpoint as Record<string, unknown> | undefined)
-    ?? (item.navigationEndpoint as Record<string, unknown> | undefined);
+  const playNav = playEndpoint?.playNavigationEndpoint as Record<string, unknown> | undefined;
+  const itemNav = item.navigationEndpoint as Record<string, unknown> | undefined;
+  const playWatchEndpoint = playNav?.watchEndpoint as Record<string, unknown> | undefined;
+  const itemWatchEndpoint = itemNav?.watchEndpoint as Record<string, unknown> | undefined;
+  const playlistItemVideoId = (item.playlistItemData as Record<string, unknown> | undefined)?.videoId;
 
-  const watchEndpoint = nav?.watchEndpoint as Record<string, unknown> | undefined;
-  let videoId = typeof watchEndpoint?.videoId === 'string' ? watchEndpoint.videoId : '';
-
-  if (!videoId && Array.isArray(item.flexColumns)) {
-    const rawStr = JSON.stringify(item);
-    const match = rawStr.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
-    if (match) videoId = match[1];
-  }
+  const watchEndpoint = titleWatchEndpoint ?? playWatchEndpoint ?? itemWatchEndpoint;
+  const videoId =
+    titleVideoId ||
+    (typeof playWatchEndpoint?.videoId === 'string' && VIDEO_ID_RE.test(playWatchEndpoint.videoId)
+      ? playWatchEndpoint.videoId
+      : '') ||
+    (typeof playlistItemVideoId === 'string' && VIDEO_ID_RE.test(playlistItemVideoId)
+      ? playlistItemVideoId
+      : '') ||
+    (typeof itemWatchEndpoint?.videoId === 'string' && VIDEO_ID_RE.test(itemWatchEndpoint.videoId)
+      ? itemWatchEndpoint.videoId
+      : '');
 
   if (!VIDEO_ID_RE.test(videoId)) return null;
 
-  const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
-  const titleText = extractText(
-    (flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
-  );
+  const titleText = extractText(titleTextNode);
   const subText = extractText(
     (flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
   );

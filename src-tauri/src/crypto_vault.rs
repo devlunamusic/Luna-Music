@@ -452,7 +452,7 @@ fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
 
 async fn build_http1_ipv4_client(timeout_secs: u64, hosts_to_pin: &[&str]) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(timeout_secs))
         .http1_only()
         .pool_idle_timeout(Duration::from_secs(15))
@@ -1175,7 +1175,41 @@ fn should_attach_web_origin(parsed: &reqwest::Url, attach_override: Option<bool>
     lower.contains("c=web")
         || lower.contains("c=mweb")
         || lower.contains("c=tvhtml5")
-        || lower.contains("c=visionos")
+}
+
+async fn read_response_bytes_with_stall_timeout(
+    mut resp: reqwest::Response,
+    idle_secs: u64,
+    max_total_secs: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes))
+        .unwrap_or(65_536);
+    let mut out = Vec::with_capacity(cap);
+    let overall_deadline = tokio::time::Instant::now() + Duration::from_secs(max_total_secs);
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= overall_deadline {
+            return Err("Stream read timed out".to_string());
+        }
+        let wait_for = (overall_deadline - now).min(Duration::from_secs(idle_secs));
+        match tokio::time::timeout(wait_for, resp.chunk()).await {
+            Ok(Ok(Some(piece))) => {
+                if out.len().saturating_add(piece.len()) > max_bytes {
+                    return Err("Audio stream exceeds maximum size cap".into());
+                }
+                out.extend_from_slice(&piece);
+            }
+            Ok(Ok(None)) => return Ok(out),
+            Ok(Err(e)) => {
+                return Err(format!("Failed reading stream bytes: {}", format_reqwest_error(&e)));
+            }
+            Err(_) => return Err("Stream read timed out".to_string()),
+        }
+    }
 }
 
 async fn download_audio_single_get(
@@ -1195,7 +1229,7 @@ async fn download_audio_single_get(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(12), req.send())
+    let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
         .await
         .map_err(|_| "Direct stream request timed out".to_string())?
         .map_err(|e| format!("Direct stream request failed: {}", format_reqwest_error(&e)))?;
@@ -1225,21 +1259,17 @@ async fn download_audio_single_get(
         }
     }
 
-    let bytes = tokio::time::timeout(Duration::from_secs(45), resp.bytes())
-        .await
-        .map_err(|_| "Direct stream read timed out".to_string())?
-        .map_err(|e| format!("Failed reading direct stream bytes: {}", format_reqwest_error(&e)))?;
+    let vec = read_response_bytes_with_stall_timeout(resp, 12, 65, MAX_AUDIO_BYTES).await?;
 
     if let Some(cl) = content_length {
-        if bytes.len() as u64 != cl {
+        if vec.len() as u64 != cl {
             return Err(format!(
                 "Truncated direct audio stream ({} != {cl})",
-                bytes.len()
+                vec.len()
             ));
         }
     }
 
-    let vec = bytes.to_vec();
     if !is_complete_audio_container(&vec) {
         return Err("Direct downloaded audio stream was incomplete or corrupted".into());
     }
@@ -1305,11 +1335,16 @@ async fn download_audio_ranged(
         }
     }
 
-    // Read probe response body (either whole file if 200 OK, or first <=512KB chunk if 206)
-    let first_chunk = tokio::time::timeout(Duration::from_secs(12), resp.bytes())
-        .await
-        .map_err(|_| "Stream read timed out".to_string())?
-        .map_err(|e| format!("Failed reading stream bytes: {e}"))?;
+    // Read probe response body (either whole file if 200 OK using stall timeout, or <=512KB chunk if 206)
+    let first_chunk = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        tokio::time::timeout(Duration::from_secs(14), resp.bytes())
+            .await
+            .map_err(|_| "Stream read timed out".to_string())?
+            .map_err(|e| format!("Failed reading stream bytes: {e}"))?
+            .to_vec()
+    } else {
+        read_response_bytes_with_stall_timeout(resp, 12, 65, MAX_AUDIO_BYTES).await?
+    };
 
     let full_bytes: Vec<u8> = if status == reqwest::StatusCode::PARTIAL_CONTENT {
         if let Some((start, end, total_len)) = parse_content_range_total(content_range_hdr.as_deref()) {
@@ -1322,7 +1357,7 @@ async fn download_audio_ranged(
             }
 
             if end + 1 >= total_len {
-                first_chunk.to_vec()
+                first_chunk
             } else {
                 let total_usize = total_len as usize;
                 let mut assembled = vec![0u8; total_usize];
@@ -1330,7 +1365,7 @@ async fn download_audio_ranged(
 
                 let remaining_start = first_chunk.len();
                 let remaining_bytes = total_usize - remaining_start;
-                let chunk_size = ((remaining_bytes + 3) / 4).clamp(262_144, 524_288);
+                let chunk_size = ((remaining_bytes + 5) / 6).clamp(262_144, 524_288);
                 let mut ranges = VecDeque::new();
                 let mut offset = remaining_start;
                 while offset < total_usize {
@@ -1341,7 +1376,7 @@ async fn download_audio_ranged(
 
                 let queue = Arc::new(tokio::sync::Mutex::new(ranges));
                 let ua_owned = ua_override.map(|s| s.to_string());
-                let worker_count = 2usize;
+                let worker_count = 4usize;
                 let mut handles = Vec::with_capacity(worker_count);
 
                 for _ in 0..worker_count {
@@ -1504,7 +1539,7 @@ async fn download_audio_googlevideo_chunked(
     }
 
     const CHUNK_SIZE: usize = 524_288; // 512 KB chunks avoid per-connection YouTube throttling
-    const WORKER_COUNT: usize = 2;
+    const WORKER_COUNT: usize = 4;
 
     let total_usize = total_len as usize;
     let mut assembled = vec![0u8; total_usize];
@@ -1525,7 +1560,7 @@ async fn download_audio_googlevideo_chunked(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let first_resp = tokio::time::timeout(Duration::from_secs(10), first_req.send())
+    let first_resp = tokio::time::timeout(Duration::from_secs(7), first_req.send())
         .await
         .map_err(|_| "Audio chunk timed out".to_string())?
         .map_err(|e| format!("Audio chunk request failed: {}", format_reqwest_error(&e)))?;
@@ -1546,7 +1581,7 @@ async fn download_audio_googlevideo_chunked(
         }
     }
 
-    let first_bytes = tokio::time::timeout(Duration::from_secs(15), first_resp.bytes())
+    let first_bytes = tokio::time::timeout(Duration::from_secs(12), first_resp.bytes())
         .await
         .map_err(|_| "Audio chunk timed out".to_string())?
         .map_err(|e| format!("Audio chunk read failed: {}", format_reqwest_error(&e)))?;
@@ -1788,7 +1823,7 @@ async fn download_audio_url_full(
             {
                 Ok(ok) => ok,
                 Err(err) => {
-                    if is_terminal_url_failure(&err) {
+                    if is_terminal_url_failure(&err) || err.to_ascii_lowercase().contains("timed out") {
                         return Err(err);
                     }
                     download_audio_single_get(
@@ -2930,7 +2965,8 @@ struct YtdlpAttemptOutcome {
 async fn run_ytdlp_streaming(
     bin_path: &Path,
     args: &[String],
-    timeout_secs: u64,
+    max_total_secs: u64,
+    inactivity_secs: u64,
 ) -> Result<YtdlpAttemptOutcome, String> {
     let mut std_cmd = new_silent_std_command(bin_path);
     std_cmd
@@ -2946,12 +2982,15 @@ async fn run_ytdlp_streaming(
         .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
 
     let logs = Arc::new(tokio::sync::Mutex::new(VecDeque::<String>::with_capacity(60)));
+    let last_activity_ms = Arc::new(AtomicU64::new(now_millis()));
 
     let stdout_task = child.stdout.take().map(|out| {
         let buf = logs.clone();
+        let act = last_activity_ms.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(out).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                act.store(now_millis(), Ordering::Relaxed);
                 let t = line.trim().to_string();
                 if !t.is_empty() {
                     let mut g = buf.lock().await;
@@ -2966,9 +3005,11 @@ async fn run_ytdlp_streaming(
 
     let stderr_task = child.stderr.take().map(|err| {
         let buf = logs.clone();
+        let act = last_activity_ms.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(err).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                act.store(now_millis(), Ordering::Relaxed);
                 let t = line.trim().to_string();
                 if !t.is_empty() {
                     let mut g = buf.lock().await;
@@ -2981,19 +3022,39 @@ async fn run_ytdlp_streaming(
         })
     });
 
-    let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await;
-    let (success, timed_out, exit_code) = match wait_res {
-        Ok(Ok(status)) => (status.success(), false, status.code()),
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
-            return Err(format!("yt-dlp wait failed: {e}"));
+    let start_ms = now_millis();
+    let max_total_ms = max_total_secs.saturating_mul(1000);
+    let max_idle_ms = inactivity_secs.saturating_mul(1000);
+    let mut success = false;
+    let mut timed_out = false;
+    let mut exit_code: Option<i32> = None;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                success = status.success();
+                exit_code = status.code();
+                break;
+            }
+            Ok(None) => {
+                let now = now_millis();
+                let last_act = last_activity_ms.load(Ordering::Relaxed);
+                if now.saturating_sub(start_ms) >= max_total_ms
+                    || now.saturating_sub(last_act) >= max_idle_ms
+                {
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    timed_out = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => {
+                let _ = child.kill().await;
+                return Err(format!("yt-dlp wait failed: {e}"));
+            }
         }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-            (false, true, None)
-        }
-    };
+    }
 
     if let Some(t) = stdout_task {
         let _ = tokio::time::timeout(Duration::from_millis(500), t).await;
@@ -3157,11 +3218,16 @@ async fn try_ytdlp_stream_urls(
     if let Some((kind, ref rt_path)) = js_runtime {
         std_cmd.arg("--js-runtimes");
         std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
-        std_cmd.args(["--remote-components", "ejs:github"]);
+        std_cmd.args([
+            "--extractor-args",
+            "youtube:player_client=android_vr,tv_simply,mweb,web",
+            "--remote-components",
+            "ejs:github",
+        ]);
     } else {
         std_cmd.args([
             "--extractor-args",
-            "youtube:player_client=tv_simply,web_embedded,mweb,android_vr",
+            "youtube:player_client=android_vr,tv_simply,web_embedded,mweb",
         ]);
     }
     std_cmd
@@ -3172,7 +3238,7 @@ async fn try_ytdlp_stream_urls(
 
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(9), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(11), cmd.output())
         .await
         .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
         .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
@@ -3266,7 +3332,7 @@ async fn try_ytdlp_download(
             if let Some(rt) = find_existing_js_runtime() {
                 return Some(rt);
             }
-            tokio::time::timeout(Duration::from_secs(12), ensure_js_runtime(setup_client))
+            tokio::time::timeout(Duration::from_millis(1500), ensure_js_runtime(setup_client))
                 .await
                 .ok()
                 .flatten()
@@ -3350,11 +3416,11 @@ async fn try_ytdlp_download(
             "--no-part".into(),
             "-4".into(),
             "--socket-timeout".into(),
-            "7".into(),
+            "12".into(),
             "--retries".into(),
-            "1".into(),
+            "2".into(),
             "--fragment-retries".into(),
-            "1".into(),
+            "2".into(),
             "-N".into(),
             "6".into(),
             "--max-filesize".into(),
@@ -3384,9 +3450,16 @@ async fn try_ytdlp_download(
     let mut attempt_errors: Vec<String> = Vec::new();
     let mut saw_bot_check = false;
 
-    // Attempt 1: yt-dlp default audio extraction with JS runtime + EJS over IPv4
-    let args1 = build_args(&[], true, true);
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 18).await?;
+    // Attempt 1: yt-dlp fast audio clients over IPv4 with activity watchdog (allows up to 70s if actively downloading)
+    let args1 = build_args(
+        &[
+            "--extractor-args",
+            "youtube:player_client=android_vr,tv_simply,mweb,web",
+        ],
+        true,
+        true,
+    );
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 70, 18).await?;
     if att1.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3409,12 +3482,12 @@ async fn try_ytdlp_download(
     let args2 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=tv_simply,web_embedded,mweb,tv,android_vr",
+            "youtube:player_client=web_embedded,tv,web,android_vr",
         ],
         true,
         true,
     );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 22).await?;
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 70, 18).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3437,7 +3510,7 @@ async fn try_ytdlp_download(
         for browser in detect_installed_cookie_browsers().into_iter().take(2) {
             clear_staging(&tmp_dir);
             let args3 = build_args(&["--cookies-from-browser", browser], true, true);
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 14).await {
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 35, 12).await {
                 if att3.success {
                     if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                         if let Ok(bytes) = fs::read(&target_file) {
@@ -3488,7 +3561,7 @@ async fn race_download_candidates(
                     continue;
                 }
                 match tokio::time::timeout(
-                    Duration::from_secs(36),
+                    Duration::from_secs(26),
                     download_audio_url_full(
                         &client,
                         &url,
@@ -3766,19 +3839,34 @@ async fn resolve_audio_song_id_for_track(
     .ok()?;
 
     let norm_title = normalize_track_cmp(raw_title);
-    let first_word = norm_title.split_whitespace().next().unwrap_or("");
+    let norm_artist = normalize_track_cmp(clean_artist);
+    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
+    let artist_words: Vec<&str> = norm_artist
+        .split_whitespace()
+        .filter(|w| w.len() >= 2)
+        .collect();
+
     candidates.retain(|c| c.id != track_id && c.is_audio.unwrap_or(true));
     if let Some(best) = candidates.iter().find(|c| {
         let ct = normalize_track_cmp(&c.title);
-        !ct.is_empty()
-            && (ct == norm_title
-                || ct.contains(&norm_title)
-                || norm_title.contains(&ct)
-                || (!first_word.is_empty() && ct.contains(first_word)))
+        if ct.is_empty() {
+            return false;
+        }
+        let title_matches = ct == norm_title
+            || (title_words.len() >= 2 && (ct.contains(&norm_title) || norm_title.contains(&ct)));
+        if !title_matches {
+            return false;
+        }
+        if artist_words.is_empty() {
+            return true;
+        }
+        let ca = normalize_track_cmp(&c.artist);
+        let combined = format!("{ca} {ct}");
+        artist_words.iter().any(|w| combined.contains(w))
     }) {
         return Some(best.id.clone());
     }
-    candidates.into_iter().next().map(|c| c.id)
+    None
 }
 
 async fn download_audio_bytes_for_yt_id(
@@ -3944,7 +4032,7 @@ async fn download_audio_bytes_for_yt_id(
     }
 
     if !wave1_racers.is_empty() {
-        match race_download_candidates(dl_client, wave1_racers, 26).await {
+        match race_download_candidates(dl_client, wave1_racers, 20).await {
             Ok((bytes, provider)) => {
                 if let Some(pid) = provider.strip_prefix("innertube_") {
                     if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
@@ -4144,39 +4232,8 @@ pub async fn vault_download_liked_audio(
     .await?;
 
     let mut failures: Vec<String> = Vec::new();
-    let mut audio_song_id_opt: Option<String> = None;
 
-    // When the item is known to be a video track (MV/UGC), resolve the official audio-only YouTube Music song first
-    if is_audio == Some(false) {
-        audio_song_id_opt =
-            resolve_audio_song_id_for_track(&api_client, id, title.as_deref(), artist.as_deref())
-                .await;
-        if let Some(ref song_id) = audio_song_id_opt {
-            match download_audio_bytes_for_yt_id(
-                song_id,
-                &preset_val,
-                &quality_val,
-                custom_proxy_url.as_deref(),
-                skip_mirrors_flag,
-                &dl_client,
-                &api_client,
-            )
-            .await
-            {
-                Ok((bytes, mime, provider)) => {
-                    let encrypted_bytes = save_encrypted_audio_files(id, &bytes, &mime)?;
-                    return Ok(DownloadAudioResult {
-                        encrypted_bytes,
-                        mime_type: mime,
-                        provider,
-                    });
-                }
-                Err(errs) => failures.extend(errs),
-            }
-        }
-    }
-
-    // Download audio bytes for primary track ID
+    // Always download audio bytes for the exact primary track ID clicked first
     match download_audio_bytes_for_yt_id(
         id,
         &preset_val,
@@ -4199,14 +4256,23 @@ pub async fn vault_download_liked_audio(
         Err(errs) => failures.extend(errs),
     }
 
-    // Rescue via official audio-only YouTube Music song version when primary ID failed (e.g. bot check / video restricted)
-    if is_audio != Some(false) && audio_song_id_opt.is_none() && title.is_some() {
-        audio_song_id_opt =
+    // Rescue ONLY via strictly matched audio-only version if primary MV/track failed due to playback/restriction (not pure network timeout)
+    let had_non_timeout_block = failures.iter().any(|e| {
+        let lower = e.to_ascii_lowercase();
+        lower.contains("403")
+            || lower.contains("forbidden")
+            || lower.contains("unavailable")
+            || lower.contains("bot")
+            || lower.contains("not a valid audio")
+            || lower.contains("no direct audio")
+    });
+    if is_audio == Some(false) && had_non_timeout_block && title.is_some() {
+        if let Some(song_id) =
             resolve_audio_song_id_for_track(&api_client, id, title.as_deref(), artist.as_deref())
-                .await;
-        if let Some(ref song_id) = audio_song_id_opt {
+                .await
+        {
             match download_audio_bytes_for_yt_id(
-                song_id,
+                &song_id,
                 &preset_val,
                 &quality_val,
                 custom_proxy_url.as_deref(),
@@ -4332,8 +4398,8 @@ async fn probe_stream_source(
     src: &LocalStreamSource,
 ) -> Option<LocalStreamSource> {
     let parsed = validate_external_url(&src.url, src.allow_local).ok()?;
-    let active_client = if is_googlevideo_url(&parsed) {
-        get_cached_http1_ipv4_client(12, &[]).await.ok()
+    let active_client = if let Some(host) = parsed.host_str() {
+        get_cached_http1_ipv4_client(10, &[host]).await.ok()
     } else {
         None
     };
@@ -4352,7 +4418,7 @@ async fn probe_stream_source(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let mut resp = tokio::time::timeout(Duration::from_millis(3000), req.send())
+    let mut resp = tokio::time::timeout(Duration::from_millis(2400), req.send())
         .await
         .ok()?
         .ok()?;
@@ -4387,7 +4453,7 @@ async fn probe_stream_source(
 
     // Read bounded prefix chunks so 200 OK non-ranged mirrors (e.g. Invidious local=true) don't buffer megabytes
     let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
-    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
     while chunk.len() < 16_384 {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -4453,7 +4519,7 @@ async fn fetch_upstream_slice(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let resp = tokio::time::timeout(Duration::from_secs(14), req.send())
+    let resp = tokio::time::timeout(Duration::from_secs(10), req.send())
         .await
         .map_err(|_| "Upstream stream slice timed out".to_string())?
         .map_err(|e| format!("Upstream stream request failed: {}", format_reqwest_error(&e)))?;
@@ -4487,10 +4553,11 @@ async fn fetch_upstream_slice(
         }
     }
 
-    let bytes = tokio::time::timeout(Duration::from_secs(24), resp.bytes())
-        .await
-        .map_err(|_| "Upstream stream body timed out".to_string())?
-        .map_err(|e| format!("Upstream stream read failed: {}", format_reqwest_error(&e)))?;
+    let full_vec = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        read_response_bytes_with_stall_timeout(resp, 10, 18, MAX_AUDIO_BYTES).await?
+    } else {
+        read_response_bytes_with_stall_timeout(resp, 12, 60, MAX_AUDIO_BYTES).await?
+    };
 
     let resolved_mime = header_mime
         .as_deref()
@@ -4510,19 +4577,18 @@ async fn fetch_upstream_slice(
             .or(src.content_length);
         return Ok(UpstreamSliceResult {
             total_opt: total,
-            slice: bytes.to_vec(),
+            slice: full_vec,
             mime_type: resolved_mime,
             full_body_for_cache: None,
         });
     }
 
-    let full_total = resp_cl.unwrap_or(bytes.len() as u64);
-    let len_u64 = bytes.len() as u64;
+    let full_total = resp_cl.unwrap_or(full_vec.len() as u64);
+    let len_u64 = full_vec.len() as u64;
     if start >= len_u64 {
         return Err("Requested range past upstream EOF".into());
     }
     let slice_end = end_incl.min(len_u64.saturating_sub(1));
-    let full_vec = bytes.to_vec();
     let sliced = full_vec[start as usize..=slice_end as usize].to_vec();
     let cache_body = if !looks_like_html_or_json(&full_vec) && is_valid_audio_payload(&full_vec) {
         Some(full_vec)
@@ -4740,13 +4806,23 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 return;
             }
 
-            let Ok(proxy_client) = get_cached_http1_ipv4_client(30, &[]).await else {
+            let pin_hosts: Vec<String> = sources
+                .iter()
+                .filter_map(|s| {
+                    reqwest::Url::parse(&s.url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.to_string()))
+                })
+                .take(2)
+                .collect();
+            let pin_refs: Vec<&str> = pin_hosts.iter().map(|s| s.as_str()).collect();
+            let Ok(proxy_client) = get_cached_http1_ipv4_client(25, &pin_refs).await else {
                 write_http_status_response(&mut writer, "502 Bad Gateway", cors_origin, "Content-Length: 0\r\n").await;
                 return;
             };
 
-            const INITIAL_SLICE_SIZE: u64 = 131_072;
-            const SLICE_SIZE: u64 = 524_288;
+            const INITIAL_SLICE_SIZE: u64 = 65_536;
+            const SLICE_SIZE: u64 = 262_144;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
@@ -4776,8 +4852,15 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     src_fetch_end = src_fetch_end.min(known_total.saturating_sub(1));
                 }
-                if let Ok(slice_res) =
-                    fetch_upstream_slice(&proxy_client, src, start, src_fetch_end).await
+                if let Ok(slice_res) = fetch_upstream_slice_with_retry(
+                    &proxy_client,
+                    src,
+                    &[],
+                    src.content_length,
+                    start,
+                    src_fetch_end,
+                )
+                .await
                 {
                     if !slice_res.slice.is_empty() {
                         active_source = Some(src.clone());
@@ -5149,7 +5232,7 @@ pub async fn vault_resolve_stream_info(
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
-    let probe_client = get_cached_http1_ipv4_client(12, &[]).await?;
+    let probe_client = get_cached_http1_ipv4_client(8, &[]).await?;
 
     // 3. Optional user-configured custom proxy server
     if !force_fb {
@@ -5192,7 +5275,7 @@ pub async fn vault_resolve_stream_info(
     }
 
     let api_client = get_cached_http1_ipv4_client(
-        8,
+        7,
         &["youtubei.googleapis.com", "music.youtube.com", "www.youtube.com"],
     )
     .await?;
@@ -5341,26 +5424,20 @@ pub async fn vault_resolve_stream_info(
         let tx_c = race_tx.clone();
         race_handles.push(tokio::spawn(async move {
             let candidates = match tokio::time::timeout(
-                Duration::from_millis(2600),
+                Duration::from_millis(2200),
                 probe_invidious_node(&mc, inv_node, &tid, &q),
             )
             .await
             {
                 Ok(Some((_, list))) => list,
-                _ => vec![
-                    (
-                        format!("{inv_node}/latest_version?id={tid}&itag=140&local=true"),
-                        "audio/mp4".to_string(),
-                    ),
-                    (
-                        format!("{inv_node}/latest_version?id={tid}&itag=251&local=true"),
-                        "audio/webm".to_string(),
-                    ),
-                ],
+                _ => vec![(
+                    format!("{inv_node}/latest_version?id={tid}&itag=140&local=true"),
+                    "audio/mp4".to_string(),
+                )],
             };
             let group: Vec<LocalStreamSource> = candidates
                 .into_iter()
-                .take(3)
+                .take(2)
                 .map(|(u, m)| LocalStreamSource {
                     url: u,
                     mime_type: m,
@@ -5432,7 +5509,8 @@ pub async fn vault_resolve_stream_info(
     let mut errs: Vec<String> = Vec::new();
     let mut it_bot_errs: usize = 0;
     let mut winner: Option<(CachedStreamEntry, String, String)> = None;
-    while let Some(res) = race_rx.recv().await {
+    let race_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Ok(Some(res)) = tokio::time::timeout_at(race_deadline, race_rx.recv()).await {
         match res {
             Ok((entry, mime, provider)) => {
                 winner = Some((entry, mime, provider));
@@ -6695,33 +6773,6 @@ fn pick_largest_thumb_from_node(
     upgrade_playlist_thumb(best_url, fallback_video_id)
 }
 
-fn find_first_video_id(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::Object(map) => {
-            if let Some(vid) = map.get("videoId").and_then(|v| v.as_str()) {
-                if is_valid_yt_video_id(vid) {
-                    return Some(vid.to_string());
-                }
-            }
-            for child in map.values() {
-                if let Some(found) = find_first_video_id(child) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                if let Some(found) = find_first_video_id(item) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
 fn is_duration_token(s: &str) -> bool {
     let t = s.trim();
     let parts: Vec<&str> = t.split(':').collect();
@@ -6732,42 +6783,74 @@ fn is_duration_token(s: &str) -> bool {
 }
 
 fn parse_ytm_responsive_item(item: &serde_json::Value) -> Option<PlaylistTrackResult> {
+    let flex_cols = item.get("flexColumns").and_then(|v| v.as_array())?;
+    let title_text_node = flex_cols
+        .first()
+        .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
+        .and_then(|r| r.get("text"));
+
+    let mut title_watch: Option<&serde_json::Value> = None;
+    let mut video_id = String::new();
+    if let Some(runs) = title_text_node
+        .and_then(|t| t.get("runs"))
+        .and_then(|r| r.as_array())
+    {
+        for run in runs {
+            if let Some(we) = run
+                .get("navigationEndpoint")
+                .and_then(|n| n.get("watchEndpoint"))
+            {
+                if let Some(vid) = we.get("videoId").and_then(|v| v.as_str()) {
+                    if is_valid_yt_video_id(vid) {
+                        title_watch = Some(we);
+                        video_id = vid.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let play_btn = item
         .get("overlay")
         .and_then(|o| o.get("musicItemThumbnailOverlayRenderer"))
         .and_then(|r| r.get("content"))
         .and_then(|c| c.get("musicPlayButtonRenderer"));
 
-    let nav = play_btn
+    let play_watch = play_btn
         .and_then(|p| p.get("playNavigationEndpoint"))
-        .or_else(|| item.get("navigationEndpoint"));
-
-    let mut video_id = nav
-        .and_then(|n| n.get("watchEndpoint"))
-        .and_then(|w| w.get("videoId"))
-        .and_then(|v| v.as_str())
-        .filter(|s| is_valid_yt_video_id(s))
-        .map(|s| s.to_string())
-        .unwrap_or_default();
+        .and_then(|n| n.get("watchEndpoint"));
+    let item_watch = item
+        .get("navigationEndpoint")
+        .and_then(|n| n.get("watchEndpoint"));
+    let playlist_item_vid = item
+        .get("playlistItemData")
+        .and_then(|p| p.get("videoId"))
+        .and_then(|v| v.as_str());
 
     if video_id.is_empty() {
-        if let Some(found) = find_first_video_id(item) {
-            video_id = found;
+        if let Some(vid) = play_watch
+            .and_then(|w| w.get("videoId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| is_valid_yt_video_id(s))
+        {
+            video_id = vid.to_string();
+        } else if let Some(vid) = playlist_item_vid.filter(|s| is_valid_yt_video_id(s)) {
+            video_id = vid.to_string();
+        } else if let Some(vid) = item_watch
+            .and_then(|w| w.get("videoId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| is_valid_yt_video_id(s))
+        {
+            video_id = vid.to_string();
         }
     }
+
     if !is_valid_yt_video_id(&video_id) {
         return None;
     }
 
-    let flex_cols = item.get("flexColumns").and_then(|v| v.as_array())?;
-    let title = extract_yt_text(
-        flex_cols
-            .first()
-            .and_then(|c| c.get("musicResponsiveListItemFlexColumnRenderer"))
-            .and_then(|r| r.get("text")),
-    )
-    .trim()
-    .to_string();
+    let title = extract_yt_text(title_text_node).trim().to_string();
     if title.is_empty() {
         return None;
     }
@@ -6779,8 +6862,8 @@ fn parse_ytm_responsive_item(item: &serde_json::Value) -> Option<PlaylistTrackRe
             .and_then(|r| r.get("text")),
     );
 
-    let mut is_audio: Option<bool> = match nav
-        .and_then(|n| n.get("watchEndpoint"))
+    let watch_for_config = title_watch.or(play_watch).or(item_watch);
+    let mut is_audio: Option<bool> = match watch_for_config
         .and_then(|w| w.get("watchEndpointMusicSupportedConfigs"))
         .and_then(|s| s.get("watchEndpointMusicConfig"))
         .and_then(|c| c.get("musicVideoType"))

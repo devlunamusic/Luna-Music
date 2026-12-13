@@ -7,7 +7,7 @@ import type {
   Track,
   VaultStats,
 } from '../types/music';
-import { getArtistImage, getStreamAudioBlob, searchMusic } from './apiClient';
+import { getArtistImage, getStreamAudioBlob } from './apiClient';
 
 import {
   cleanArtistLookupName,
@@ -361,42 +361,24 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via stream proxy — prefer official audio-only version if track is a video
-  let candidateIds = [cleanId];
-  if (trackMeta?.isAudio === false && trackMeta.title) {
-    try {
-      const q = `${trackMeta.title} ${trackMeta.artist || ''}`.trim();
-      const res = await searchMusic(q, 'songs', customProxyUrl);
-      const audioCand = res.tracks.find((t) => t.id && t.id !== cleanId && t.isAudio !== false);
-      if (audioCand?.id) {
-        candidateIds = [audioCand.id, cleanId];
-      }
-    } catch {
-      // ignore
-    }
+  // Web preview fallback via stream proxy — download the exact requested track ID directly
+  const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
+  if (!blobRes.ok || !blobRes.buffer) {
+    return {
+      ok: false,
+      error: blobRes.error || 'Audio stream unavailable for offline download',
+    };
   }
-
-  let lastErr = 'Audio stream unavailable for offline download';
-  for (const targetId of candidateIds) {
-    const blobRes = await getStreamAudioBlob(targetId, preset, customProxyUrl);
-    if (!blobRes.ok || !blobRes.buffer) {
-      lastErr = blobRes.error || lastErr;
-      continue;
-    }
-    const bytes = new Uint8Array(blobRes.buffer);
-    if (!isValidAudioPayload(bytes)) {
-      lastErr = 'Audio stream response was not a valid audio container';
-      continue;
-    }
-    const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
-    const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
-    return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
+  const bytes = new Uint8Array(blobRes.buffer);
+  if (!isValidAudioPayload(bytes)) {
+    return {
+      ok: false,
+      error: 'Audio stream response was not a valid audio container',
+    };
   }
-
-  return {
-    ok: false,
-    error: lastErr,
-  };
+  const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
+  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
 }
 
 export async function readEncryptedAudio(
