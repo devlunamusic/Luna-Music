@@ -971,6 +971,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!authReady || !currentUser) return;
+    if (!currentUser.emailVerified) {
+      setAuthModalOpen(true);
+    }
+  }, [authReady, currentUser]);
+
+  useEffect(() => {
     if (!vaultReady) return;
     if (effectiveOffline) {
       if (!networkDisabledRef.current) {

@@ -14,9 +14,11 @@ import { useEffect, useRef, useState } from 'react';
 import {
   auth,
   createUserWithEmailAndPassword,
+  deleteUser,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
+  signOut,
   updateProfile,
   type User,
 } from '../lib/firebase';
@@ -60,7 +62,9 @@ function formatAuthError(err: unknown): string {
     case 'auth/invalid-email':
       return 'Please enter a valid email address.';
     case 'auth/too-many-requests':
-      return 'Too many attempts. Please wait a moment and try again.';
+      return 'Too many requests sent. Please wait a few moments before requesting another verification email.';
+    case 'auth/quota-exceeded':
+      return 'Firebase email quota reached (100 emails/day limit on free Spark plan). Check Firebase Console → Authentication.';
     case 'auth/network-request-failed':
       return 'Network request failed while contacting authentication servers. Check your internet connection and try again.';
     default:
@@ -83,6 +87,7 @@ export function AuthModal({
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
   const [emailAlreadyInUse, setEmailAlreadyInUse] = useState(false);
+  const [unverifiedExistingUser, setUnverifiedExistingUser] = useState<User | null>(null);
   const [verificationStep, setVerificationStep] = useState(false);
   const [verificationSent, setVerificationSent] = useState(false);
   const [emailVerifiedNow, setEmailVerifiedNow] = useState(false);
@@ -95,14 +100,17 @@ export function AuthModal({
   const wasOpenRef = useRef(false);
   const openedWhileSignedInRef = useRef(false);
   const signupInProgressRef = useRef(false);
+  const pendingRegistrationRef = useRef<{ cleanName: string; cleanEmail: string } | null>(null);
 
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
-      openedWhileSignedInRef.current = Boolean(user);
+      openedWhileSignedInRef.current = Boolean(user && (user.emailVerified || emailVerifiedNow));
       signupInProgressRef.current = false;
-      setVerificationStep(false);
+      const unverified = Boolean(user && !user.emailVerified && !emailVerifiedNow);
+      setVerificationStep(unverified);
       setVerificationSent(false);
       setEmailVerifiedNow(false);
+      setUnverifiedExistingUser(null);
       setError(null);
       setInfo(null);
       setBusy(false);
@@ -113,9 +121,11 @@ export function AuthModal({
       setVerificationStep(false);
       setVerificationSent(false);
       setEmailVerifiedNow(false);
+      setUnverifiedExistingUser(null);
+      pendingRegistrationRef.current = null;
     }
     wasOpenRef.current = isOpen;
-  }, [isOpen, user]);
+  }, [isOpen, user, emailVerifiedNow]);
 
   useEffect(() => {
     if (!user && openedWhileSignedInRef.current) {
@@ -129,42 +139,83 @@ export function AuthModal({
       user &&
       !openedWhileSignedInRef.current &&
       !verificationStep &&
-      !signupInProgressRef.current
+      !signupInProgressRef.current &&
+      (user.emailVerified || emailVerifiedNow)
     ) {
       onCloseRef.current();
     }
-  }, [isOpen, user, verificationStep]);
+  }, [isOpen, user, verificationStep, emailVerifiedNow]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCloseRef.current();
+      if (e.key === 'Escape') {
+        const liveUser = auth.currentUser || user;
+        const isVerified = Boolean(liveUser?.emailVerified || emailVerifiedNow);
+        if (liveUser && !isVerified) {
+          // Unverified users cannot bypass verification: sign out to return to guest mode
+          void signOut(auth).catch(() => {});
+        }
+        onCloseRef.current();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isOpen]);
+  }, [isOpen, user, emailVerifiedNow]);
 
   useEffect(() => {
-    if (!isOpen || !verificationStep || !verificationSent || emailVerifiedNow) return;
-    const checkOnFocus = () => {
-      const liveUser = auth.currentUser;
-      if (!liveUser || liveUser.emailVerified) return;
-      void liveUser
+    if (!isOpen || emailVerifiedNow) return;
+    const liveUser = auth.currentUser || user;
+    if (!liveUser || liveUser.emailVerified) return;
+
+    const checkVerification = () => {
+      const activeUser = auth.currentUser;
+      if (!activeUser || activeUser.emailVerified) return;
+      void activeUser
         .reload()
         .then(() => {
           if (auth.currentUser?.emailVerified) {
-            setEmailVerifiedNow(true);
-            setInfo('Your email address has been verified.');
-            onUserUpdatedRef.current?.();
+            void handleFinalizeAccount(auth.currentUser);
           }
         })
         .catch(() => {});
     };
-    window.addEventListener('focus', checkOnFocus);
-    return () => window.removeEventListener('focus', checkOnFocus);
-  }, [isOpen, verificationStep, verificationSent, emailVerifiedNow]);
+
+    window.addEventListener('focus', checkVerification);
+    const intervalTimer = setInterval(checkVerification, 3000);
+    return () => {
+      window.removeEventListener('focus', checkVerification);
+      clearInterval(intervalTimer);
+    };
+  }, [isOpen, user, emailVerifiedNow]);
 
   if (!isOpen) return null;
+
+  const handleFinalizeAccount = async (targetUser: User) => {
+    setBusy(true);
+    try {
+      const reg = pendingRegistrationRef.current;
+      const cleanName =
+        reg?.cleanName ||
+        targetUser.displayName ||
+        displayName.trim() ||
+        targetUser.email?.split('@')[0] ||
+        'Luna Listener';
+      await updateProfile(targetUser, { displayName: cleanName }).catch(() => {});
+      const profileRes = await ensureUserProfile(targetUser, 'password', cleanName).catch(() => null);
+      if (profileRes) {
+        setCachedCanonicalUid(targetUser.uid, profileRes.canonicalUid);
+      }
+      setEmailVerifiedNow(true);
+      pendingRegistrationRef.current = null;
+      onUserUpdatedRef.current?.();
+      setInfo('Email verified! Your Luna Music account has been created.');
+    } catch (err) {
+      setError(formatAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSendVerification = async (targetUser: User) => {
     if (busy) return;
@@ -175,7 +226,7 @@ export function AuthModal({
       await sendEmailVerification(targetUser);
       setVerificationSent(true);
       setInfo(
-        `Verification email sent to ${targetUser.email || 'your email'}. Open the link in your inbox, then click I've verified.`
+        `Verification email sent to ${targetUser.email || 'your email'}. Check your inbox and spam folder, then confirm the link.`
       );
     } catch (err) {
       setError(formatAuthError(err));
@@ -193,13 +244,10 @@ export function AuthModal({
       await targetUser.reload();
       const refreshed = auth.currentUser || targetUser;
       if (refreshed.emailVerified) {
-        setEmailVerifiedNow(true);
-        onUserUpdatedRef.current?.();
-        void ensureUserProfile(refreshed, 'password').catch(() => null);
-        setInfo('Your email address has been verified.');
+        await handleFinalizeAccount(refreshed);
       } else {
         setInfo(
-          'Your email is not verified yet. Check your inbox (and spam folder), click the link, then try again.'
+          'Email not yet verified. Check your inbox and spam folder for an email from noreply@dev-lunamusic.firebaseapp.com, click the verification link, and try again.'
         );
       }
     } catch (err) {
@@ -209,15 +257,47 @@ export function AuthModal({
     }
   };
 
-  // Post-signup Email Verification step
-  if (user && verificationStep) {
-    const liveUser = auth.currentUser || user;
-    const isVerified = Boolean(liveUser.emailVerified || emailVerifiedNow);
+  // Post-signup / Unverified Email Verification step
+  const liveUser = auth.currentUser || user;
+  const isVerified = Boolean(liveUser?.emailVerified || emailVerifiedNow);
+  const isUnverified = Boolean(liveUser && !isVerified);
+
+  if (liveUser && (verificationStep || isUnverified)) {
+    const handleDismiss = async () => {
+      if (!isVerified) {
+        setBusy(true);
+        try {
+          const userToDelete = auth.currentUser;
+          if (userToDelete && !userToDelete.emailVerified) {
+            // Delete the unverified user so no incomplete account remains
+            await deleteUser(userToDelete).catch(() => {});
+          } else {
+            await signOut(auth).catch(() => {});
+          }
+        } catch {
+          // ignore
+        } finally {
+          pendingRegistrationRef.current = null;
+          setBusy(false);
+          setVerificationStep(false);
+          setVerificationSent(false);
+          onClose();
+        }
+      } else {
+        setVerificationStep(false);
+        onClose();
+      }
+    };
 
     return (
       <div
         className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
-        onClick={onClose}
+        onClick={() => {
+          if (isVerified) {
+            setVerificationStep(false);
+            onClose();
+          }
+        }}
       >
         <div
           role="dialog"
@@ -233,13 +313,14 @@ export function AuthModal({
                 className="text-base font-semibold tracking-tight"
                 style={{ fontFamily: 'var(--font-display)' }}
               >
-                Verify your email
+                {isVerified ? 'Email verified' : 'Verify your email'}
               </h2>
             </div>
             <button
               type="button"
-              onClick={onClose}
-              aria-label="Close modal"
+              onClick={() => void handleDismiss()}
+              aria-label={isVerified ? 'Close modal' : 'Sign out and close'}
+              title={isVerified ? 'Close' : 'Sign out'}
               className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -271,7 +352,7 @@ export function AuthModal({
               </div>
               <div className="min-w-0 flex-1">
                 <p className="text-xs font-semibold text-white">
-                  {isVerified ? 'Email verified' : 'Account created'}
+                  {isVerified ? 'Email verified' : 'Verification required'}
                 </p>
                 <p className="text-[11px] text-zinc-400 truncate mt-0.5">
                   {liveUser.email || email}
@@ -281,6 +362,10 @@ export function AuthModal({
 
             {!isVerified ? (
               <div className="flex flex-col gap-2.5">
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  All accounts must be verified before using Luna Music. Click below to send your verification email link.
+                </p>
+
                 <button
                   type="button"
                   disabled={busy}
@@ -304,17 +389,19 @@ export function AuthModal({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setVerificationStep(false);
-                    onClose();
-                  }}
-                  className="h-9 rounded-xl text-xs font-medium text-zinc-400 hover:text-white hover:bg-white/5 transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  Verify later
-                </button>
+                <div className="pt-2 flex flex-col gap-2 border-t border-white/[0.06]">
+                  <p className="text-[11px] text-zinc-500 leading-relaxed">
+                    Check your spam or junk folder if the email doesn&apos;t arrive within 1–2 minutes (sent from noreply@dev-lunamusic.firebaseapp.com).
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleDismiss()}
+                    className="h-9 rounded-xl text-xs font-medium text-red-400/90 hover:text-red-300 hover:bg-red-500/10 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel registration & delete unverified account
+                  </button>
+                </div>
               </div>
             ) : (
               <button
@@ -479,41 +566,81 @@ export function AuthModal({
     try {
       if (mode === 'signup') {
         signupInProgressRef.current = true;
-        setVerificationStep(true);
-        const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
         const cleanName = displayName.trim() || cleanEmail.split('@')[0] || 'Luna Listener';
+        pendingRegistrationRef.current = { cleanName, cleanEmail };
+        setUnverifiedExistingUser(null);
+
+        // Step 1: Create user in Firebase Auth
+        let cred;
+        try {
+          cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+        } catch (createErr) {
+          signupInProgressRef.current = false;
+          throw createErr;
+        }
+
+        // Step 2: Immediately dispatch verification email
+        try {
+          await sendEmailVerification(cred.user);
+          setVerificationSent(true);
+          setInfo(
+            `Verification email sent to ${cleanEmail}. Check your inbox and spam folder, then confirm the link to complete your account.`
+          );
+        } catch (sendErr) {
+          // If sending verification email failed, delete user immediately so no account is left behind!
+          await deleteUser(cred.user).catch(() => {});
+          signupInProgressRef.current = false;
+          pendingRegistrationRef.current = null;
+          throw new Error(
+            `Could not send verification email (${formatAuthError(sendErr)}). Account was not created.`
+          );
+        }
+
+        // Do NOT call ensureUserProfile yet! The account is only created after the email is verified!
         signupInProgressRef.current = false;
+        setVerificationStep(true);
         setBusy(false);
-        void updateProfile(cred.user, { displayName: cleanName })
-          .then(() => {
-            onUserUpdatedRef.current?.();
-          })
-          .catch(() => {});
-        void ensureUserProfile(cred.user, 'password', cleanName)
-          .then((profileRes) => {
-            if (profileRes) {
-              setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
-            }
-            onUserUpdatedRef.current?.();
-          })
-          .catch(() => {});
       } else {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+        await cred.user.reload().catch(() => {});
+        if (!cred.user.emailVerified) {
+          setVerificationStep(true);
+          setVerificationSent(false);
+          setBusy(false);
+          setError(null);
+          setInfo('Please verify your email address before using Luna Music.');
+          return;
+        }
         const profileRes = await ensureUserProfile(cred.user, 'password').catch(() => null);
         if (profileRes) {
           setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
         }
-        await cred.user.reload().catch(() => {});
         setBusy(false);
         onClose();
       }
     } catch (err) {
       signupInProgressRef.current = false;
-      setVerificationStep(false);
       const code = getAuthErrorCode(err);
       if (mode === 'signup' && code === 'auth/email-already-in-use') {
-        setEmailAlreadyInUse(true);
-        setError(`${cleanEmail} already has an account. Please switch to Sign in with your password.`);
+        try {
+          const checkCred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+          if (!checkCred.user.emailVerified) {
+            setUnverifiedExistingUser(checkCred.user);
+            setError(
+              `${cleanEmail} was previously registered but has not been verified yet.`
+            );
+            setBusy(false);
+            return;
+          } else {
+            setEmailAlreadyInUse(true);
+            setError(`${cleanEmail} already has an active account. Please switch to Sign in with your password.`);
+            setBusy(false);
+            return;
+          }
+        } catch {
+          setEmailAlreadyInUse(true);
+          setError(`${cleanEmail} already has an account. Please switch to Sign in with your password.`);
+        }
       } else {
         setEmailAlreadyInUse(false);
         setError(formatAuthError(err));
@@ -592,6 +719,42 @@ export function AuthModal({
                     className="h-7 px-3 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-medium text-white cursor-pointer transition-colors"
                   >
                     Switch to Sign in
+                  </button>
+                </div>
+              )}
+
+              {unverifiedExistingUser && (
+                <div className="pl-6 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await deleteUser(unverifiedExistingUser);
+                        setUnverifiedExistingUser(null);
+                        setError(null);
+                        setInfo('Previous unverified registration deleted. You can now click Create Account to start fresh.');
+                      } catch (e) {
+                        setError(formatAuthError(e));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-red-500/20 hover:bg-red-500/30 text-[11px] font-medium text-red-200 cursor-pointer transition-colors"
+                  >
+                    Delete unverified registration & retry
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => {
+                      setVerificationStep(true);
+                      void handleSendVerification(unverifiedExistingUser);
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-white/15 hover:bg-white/25 text-[11px] font-medium text-white cursor-pointer transition-colors"
+                  >
+                    Resend verification email
                   </button>
                 </div>
               )}
