@@ -239,8 +239,8 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onMouseEnter={() => prewarmStreamInfo(track.id)}
-                  onPointerDown={() => prewarmStreamInfo(track.id)}
+                  onMouseEnter={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
+                  onPointerDown={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onClick={() => {
                     onAddRecentSearch(track);
                     onPlayTrack(track, [track], { suggestQueue: true });

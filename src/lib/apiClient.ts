@@ -126,7 +126,11 @@ export async function getHomeFeed(
       nativeFeed &&
       (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
     ) {
-      return nativeFeed;
+      const audioOnly = nativeFeed.tracks.filter((t) => t.isAudio !== false);
+      return {
+        ...nativeFeed,
+        tracks: audioOnly.length > 0 ? audioOnly : nativeFeed.tracks,
+      };
     }
   }
 
@@ -146,7 +150,9 @@ export async function getHomeFeed(
 
     if (result.ok && result.data) {
       const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
-      const tracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
+      const rawTracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
+      const audioTracks = rawTracks.filter((t) => t.isAudio !== false);
+      const tracks = audioTracks.length > 0 ? audioTracks : rawTracks;
       const playlists =
         Array.isArray(result.data.playlists) && result.data.playlists.length > 0
           ? result.data.playlists
@@ -330,6 +336,13 @@ function sortAudioFirst(tracks: Track[]): Track[] {
   return [...tracks].sort((a, b) => rank(a) - rank(b));
 }
 
+function filterAudioPreference(tracks: Track[], filter: string): Track[] {
+  const sorted = sortAudioFirst(tracks);
+  if (filter === 'videos') return sorted;
+  const audioOnly = sorted.filter((t) => t.isAudio !== false);
+  return audioOnly.length > 0 ? audioOnly : sorted;
+}
+
 export async function searchMusic(
   query: string,
   filter: string = 'all',
@@ -344,7 +357,7 @@ export async function searchMusic(
     if (signal?.aborted) return { tracks: [], playlists: [], artists: [] };
     if (native && (native.tracks.length > 0 || native.artists.length > 0)) {
       return {
-        tracks: sortAudioFirst(native.tracks),
+        tracks: filterAudioPreference(native.tracks, filter),
         playlists: native.playlists,
         artists: native.artists.map((a) => ({
           ...a,
@@ -374,7 +387,7 @@ export async function searchMusic(
         thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       }));
       return {
-        tracks: sortAudioFirst(normalizedTracks),
+        tracks: filterAudioPreference(normalizedTracks, filter),
         playlists: (result.data.playlists || []).map((p) => ({
           ...p,
           thumbnail: upgradeThumbnailUrl(p.thumbnail),
@@ -1110,6 +1123,79 @@ async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   }
 }
 
+const BROWSER_AUDIO_SONG_ID_CACHE = new Map<string, string>();
+
+function stripVideoTitleTags(raw: string): string {
+  return raw
+    .replace(/\((official\s*(music\s*)?video|music\s*video|lyric\s*video|official\s*visualizer|visualizer|official\s*audio|audio|lyrics|4k|hd)\)/gi, ' ')
+    .replace(/\[(official\s*(music\s*)?video|music\s*video|lyric\s*video|official\s*visualizer|visualizer|official\s*audio|audio|lyrics|4k|hd)\]/gi, ' ')
+    .replace(/\|\s*(official\s*(music\s*)?video|music\s*video)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function hasVideoTitleMarker(raw?: string): boolean {
+  if (!raw) return false;
+  return /(official\s*(music\s*)?video|music\s*video|lyric\s*video|visualizer)/i.test(raw);
+}
+
+function normalizeAudioCmp(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
+  if (!track?.id) return '';
+  if (track.isAudio === true) return track.id;
+  if (track.isAudio !== false && !hasVideoTitleMarker(track.title)) {
+    return track.id;
+  }
+  const cached = BROWSER_AUDIO_SONG_ID_CACHE.get(track.id);
+  if (cached) return cached;
+
+  const cleanTitle = stripVideoTitleTags(track.title || '');
+  if (!cleanTitle || /^untitled/i.test(cleanTitle)) {
+    return track.id;
+  }
+  const cleanArtist =
+    track.artist && !/^(unknown artist|artist)$/i.test(track.artist.trim())
+      ? stripTopicSuffix(track.artist) || track.artist.trim()
+      : '';
+  const query = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
+
+  try {
+    const res = await searchMusic(query, 'songs', AbortSignal.timeout(1800));
+    const normTitle = normalizeAudioCmp(cleanTitle);
+    const titleWords = normTitle.split(' ').filter(Boolean);
+    const artistWords = normalizeAudioCmp(cleanArtist)
+      .split(' ')
+      .filter((w) => w.length >= 2);
+    const best = res.tracks.find((c) => {
+      if (!c.id || c.id === track.id || c.isAudio === false) return false;
+      const ct = normalizeAudioCmp(stripVideoTitleTags(c.title));
+      if (!ct) return false;
+      const titleMatch =
+        ct === normTitle ||
+        (titleWords.length >= 2 && (ct.includes(normTitle) || normTitle.includes(ct)));
+      if (!titleMatch) return false;
+      if (artistWords.length === 0) return true;
+      const combined = `${normalizeAudioCmp(c.artist)} ${ct}`;
+      return artistWords.some((w) => combined.includes(w));
+    });
+    const chosen = best?.id || track.id;
+    if (BROWSER_AUDIO_SONG_ID_CACHE.size >= 512) {
+      BROWSER_AUDIO_SONG_ID_CACHE.clear();
+    }
+    BROWSER_AUDIO_SONG_ID_CACHE.set(track.id, chosen);
+    return chosen;
+  } catch {
+    return track.id;
+  }
+}
+
 export interface StreamInfoResult {
   playbackMode: 'direct' | 'embed';
   streamProxyUrl: string | null;
@@ -1124,7 +1210,8 @@ const PREWARM_SEEN = new Map<string, number>();
 export function prewarmStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best'
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): void {
   const cleanId = videoId?.trim();
   if (!cleanId) return;
@@ -1138,7 +1225,7 @@ export function prewarmStreamInfo(
   PREWARM_SEEN.set(cleanId, now);
 
   if (isTauriRuntime()) {
-    void prewarmNativeStream(cleanId, preset, audioQuality);
+    void prewarmNativeStream(cleanId, preset, audioQuality, trackMeta);
     return;
   }
 
@@ -1146,14 +1233,15 @@ export function prewarmStreamInfo(
   const cached = STREAM_INFO_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > now) return;
 
-  void getStreamInfo(cleanId, preset, audioQuality, false).catch(() => {});
+  void getStreamInfo(cleanId, preset, audioQuality, false, trackMeta).catch(() => {});
 }
 
 export async function getStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  forceFallback = false
+  forceFallback = false,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<StreamInfoResult> {
   const cacheKey = `${videoId}:${preset}:${audioQuality}`;
   if (!forceFallback) {
@@ -1173,7 +1261,8 @@ export async function getStreamInfo(
         videoId,
         preset,
         audioQuality,
-        forceFallback
+        forceFallback,
+        trackMeta
       );
       if (nativeStream?.playbackMode === 'direct' && nativeStream.streamProxyUrl) {
         return nativeStream;

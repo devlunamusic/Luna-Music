@@ -96,10 +96,10 @@ export function TrackList({
                 <button
                   type="button"
                   onMouseEnter={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id);
+                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
                   onPointerDown={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id);
+                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
                   aria-label={isCurrent && isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
@@ -124,10 +124,10 @@ export function TrackList({
               <div
                 className="flex items-center gap-3 min-w-0 cursor-pointer"
                 onMouseEnter={() => {
-                  if (!isCurrent) prewarmStreamInfo(track.id);
+                  if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                 }}
                 onPointerDown={() => {
-                  if (!isCurrent) prewarmStreamInfo(track.id);
+                  if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                 }}
                 onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
               >

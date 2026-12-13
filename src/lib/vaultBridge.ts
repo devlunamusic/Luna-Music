@@ -1800,7 +1800,8 @@ export async function openNativeOfflineStream(
 export async function prewarmNativeStream(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best'
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<void> {
   if (!isTauriRuntime()) return;
   try {
@@ -1809,6 +1810,9 @@ export async function prewarmNativeStream(
       trackId: cleanId,
       preset,
       audioQuality,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
     });
   } catch {
     // ignore background prewarm failure
@@ -1819,7 +1823,8 @@ export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  forceFallback = false
+  forceFallback = false,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{
   playbackMode: 'direct' | 'embed';
   streamProxyUrl: string | null;
@@ -1842,6 +1847,9 @@ export async function resolveNativeStreamInfo(
       audioQuality,
       customProxyUrl: null,
       forceFallback,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
       lastNativeStreamError = null;
@@ -1865,7 +1873,8 @@ export async function fetchNativeStreamBlob(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  forceFallback = true
+  forceFallback = true,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
     return { ok: false, error: 'Native stream blob requires desktop runtime' };
@@ -1877,6 +1886,9 @@ export async function fetchNativeStreamBlob(
       preset,
       audioQuality,
       forceFallback,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
     });
     const bytes = base64ToBytes(res.base64);
     if (!isValidAudioPayload(bytes)) {
