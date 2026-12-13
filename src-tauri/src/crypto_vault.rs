@@ -631,10 +631,25 @@ fn validate_proxy_base_url(raw: &str) -> Result<String, String> {
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 
+const DEFAULT_BUILTIN_PROXY_URL: &str =
+    "https://ais-pre-4j4l33f5j32x7awdt525ik-693088009304.europe-west2.run.app";
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn normalize_proxy_mode(mode: Option<&str>) -> &'static str {
     match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("prefer") => "prefer",
-        Some("off") => "off",
+        Some("off") => "fallback", // Always on by default
         _ => "fallback",
     }
 }
@@ -4121,7 +4136,7 @@ async fn resolve_via_proxy_server(
 ) -> Result<(CachedStreamEntry, String, String), String> {
     let endpoint = format!(
         "{proxy_base}/api/newpipe/streams/{track_id}?preset={}{}",
-        urlencoding_encode(preset),
+        url_encode_component(preset),
         if force_fb { "&fallback=1" } else { "" }
     );
     let validated_ep = validate_external_url(&endpoint, true)?;
@@ -4205,7 +4220,7 @@ async fn download_via_proxy_server(
 ) -> Result<(Vec<u8>, String, String), String> {
     let raw_ep = format!(
         "{proxy_base}/api/newpipe/stream-audio/{track_id}?preset={}{}&download=1",
-        urlencoding_encode(preset),
+        url_encode_component(preset),
         if force_fb { "&fallback=1" } else { "" }
     );
     let validated_ep = validate_external_url(&raw_ep, true)?;
@@ -4780,11 +4795,12 @@ pub async fn vault_download_liked_audio(
 
     let valid_proxy = proxy_url
         .as_deref()
-        .and_then(|raw| validate_proxy_base_url(raw).ok());
+        .and_then(|raw| validate_proxy_base_url(raw).ok())
+        .or_else(|| validate_proxy_base_url(DEFAULT_BUILTIN_PROXY_URL).ok());
     let mode_val = if valid_proxy.is_some() {
         normalize_proxy_mode(proxy_mode.as_deref())
     } else {
-        "off"
+        "fallback"
     };
 
     match download_audio_bytes_for_yt_id(
@@ -6563,11 +6579,12 @@ async fn resolve_stream_info_internal(
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let valid_proxy = proxy_url
         .as_deref()
-        .and_then(|raw| validate_proxy_base_url(raw).ok());
+        .and_then(|raw| validate_proxy_base_url(raw).ok())
+        .or_else(|| validate_proxy_base_url(DEFAULT_BUILTIN_PROXY_URL).ok());
     let mode_val = if valid_proxy.is_some() {
         normalize_proxy_mode(proxy_mode.as_deref())
     } else {
-        "off"
+        "fallback"
     };
     let probe_client = get_cached_standard_client(10).await?;
     let api_client = get_cached_standard_client(10).await?;
@@ -7145,11 +7162,12 @@ pub async fn vault_fetch_stream_blob(
     // 3. Re-resolve stream endpoints (force_fallback runs all extractors + yt-dlp + Invidious + optional proxy) without bumping playback seq
     let valid_proxy = proxy_url
         .as_deref()
-        .and_then(|raw| validate_proxy_base_url(raw).ok());
+        .and_then(|raw| validate_proxy_base_url(raw).ok())
+        .or_else(|| validate_proxy_base_url(DEFAULT_BUILTIN_PROXY_URL).ok());
     let mode_val = if valid_proxy.is_some() {
         normalize_proxy_mode(proxy_mode.as_deref())
     } else {
-        "off"
+        "fallback"
     };
 
     if mode_val == "prefer" {

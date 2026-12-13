@@ -5,11 +5,8 @@ export interface ProxyServerConfig {
   mode: ProxyServerMode;
 }
 
-const PROXY_STORAGE_KEY = 'luna_proxy_server_config_v1';
-
-const ENV_DEFAULT_PROXY_URL = sanitizeProxyServerUrl(
-  String(import.meta.env.VITE_PROXY_SERVER_URL || '')
-);
+export const BUILTIN_DEFAULT_PROXY_URL =
+  'https://ais-pre-4j4l33f5j32x7awdt525ik-693088009304.europe-west2.run.app';
 
 function isBlockedMetadataHost(hostname: string): boolean {
   const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
@@ -50,32 +47,19 @@ export function sanitizeProxyServerUrl(raw: string): string {
   }
 }
 
-export function normalizeProxyMode(mode: unknown): ProxyServerMode {
-  if (mode === 'prefer' || mode === 'off' || mode === 'fallback') {
-    return mode;
-  }
+export const ENV_DEFAULT_PROXY_URL =
+  sanitizeProxyServerUrl(
+    String(import.meta.env.VITE_PROXY_SERVER_URL || BUILTIN_DEFAULT_PROXY_URL)
+  ) || BUILTIN_DEFAULT_PROXY_URL;
+
+export function normalizeProxyMode(_mode?: unknown): ProxyServerMode {
   return 'fallback';
 }
 
+/**
+ * Proxy server is always ON by default for all platforms and unchangeable by users.
+ */
 export function getConfiguredProxyServer(): ProxyServerConfig {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = window.localStorage.getItem(PROXY_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { url?: string; mode?: unknown };
-        const cleanUrl = sanitizeProxyServerUrl(parsed.url || '');
-        const mode = normalizeProxyMode(parsed.mode);
-        if (cleanUrl || mode !== 'fallback') {
-          return {
-            url: cleanUrl || ENV_DEFAULT_PROXY_URL,
-            mode,
-          };
-        }
-      }
-    }
-  } catch {
-    // ignore storage read error
-  }
   return {
     url: ENV_DEFAULT_PROXY_URL,
     mode: 'fallback',
@@ -83,21 +67,13 @@ export function getConfiguredProxyServer(): ProxyServerConfig {
 }
 
 export function setConfiguredProxyServer(
-  url?: string,
-  mode?: ProxyServerMode
+  _url?: string,
+  _mode?: ProxyServerMode
 ): ProxyServerConfig {
-  const next: ProxyServerConfig = {
-    url: sanitizeProxyServerUrl(url || '') || (url === '' ? '' : ENV_DEFAULT_PROXY_URL),
-    mode: normalizeProxyMode(mode),
+  return {
+    url: ENV_DEFAULT_PROXY_URL,
+    mode: 'fallback',
   };
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(PROXY_STORAGE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // ignore storage write error
-  }
-  return next;
 }
 
 export function resolveProxyEndpointUrl(proxyBaseUrl: string, maybeRelativeUrl: string): string {
@@ -106,8 +82,7 @@ export function resolveProxyEndpointUrl(proxyBaseUrl: string, maybeRelativeUrl: 
   if (/^https?:\/\//i.test(target) || target.startsWith('blob:')) {
     return target;
   }
-  const cleanBase = sanitizeProxyServerUrl(proxyBaseUrl);
-  if (!cleanBase) return target;
+  const cleanBase = sanitizeProxyServerUrl(proxyBaseUrl) || ENV_DEFAULT_PROXY_URL;
   const suffix = target.startsWith('/') ? target : `/${target}`;
   return `${cleanBase}${suffix}`;
 }
