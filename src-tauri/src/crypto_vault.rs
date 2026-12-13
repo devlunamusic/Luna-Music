@@ -10205,9 +10205,7 @@ fn open_oauth_webview_window(
     url: &str,
     label: &str,
 ) -> Result<(), String> {
-    let parsed = url
-        .parse()
-        .map_err(|e| format!("Invalid OAuth URL: {e}"))?;
+    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
     if let Some(existing) = app.get_webview_window(label) {
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -10280,22 +10278,23 @@ pub async fn vault_start_google_oauth(
         window_label: tokio::sync::Mutex::new(None),
     });
 
-    {
+    let drained_sessions: Vec<Arc<GoogleOAuthSessionHandle>> = {
         let sessions = GOOGLE_OAUTH_SESSIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
         let mut guard = sessions.lock().await;
-        // Cancel any previous lingering session before starting a new one
-        for (_, prev) in guard.drain() {
-            let _ = prev.shutdown_tx.send(true);
-            if let Some(prev_tx) = prev.tx.lock().await.take() {
-                let _ = prev_tx.send(Err("Replaced by a newer Google sign-in attempt.".to_string()));
-            }
-            if let Some(label) = prev.window_label.lock().await.take() {
-                if let Some(win) = app.get_webview_window(&label) {
-                    let _ = win.close();
-                }
+        let prevs: Vec<_> = guard.drain().map(|(_, v)| v).collect();
+        guard.insert(session_id.clone(), Arc::clone(&session));
+        prevs
+    };
+    for prev in drained_sessions {
+        let _ = prev.shutdown_tx.send(true);
+        if let Some(prev_tx) = prev.tx.lock().await.take() {
+            let _ = prev_tx.send(Err("Replaced by a newer Google sign-in attempt.".to_string()));
+        }
+        if let Some(label) = prev.window_label.lock().await.take() {
+            if let Some(win) = app.get_webview_window(&label) {
+                let _ = win.close();
             }
         }
-        guard.insert(session_id.clone(), Arc::clone(&session));
     }
 
     let loop_session = Arc::clone(&session);
@@ -10403,12 +10402,15 @@ pub async fn vault_open_external_url(
     session_id: Option<String>,
     prefer_in_app: Option<bool>,
 ) -> Result<(), String> {
-    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "Invalid URL".to_string())?;
-    let host = parsed.host_str().unwrap_or("");
-    let is_safe_oauth_url = (parsed.scheme() == "http" && (host == "localhost" || host == "127.0.0.1"))
-        || parsed.scheme() == "https";
-    if !is_safe_oauth_url {
-        return Err("Unsupported URL scheme".to_string());
+    let trimmed_url = url.trim().to_string();
+    {
+        let parsed = url::Url::parse(&trimmed_url).map_err(|_| "Invalid URL".to_string())?;
+        let host = parsed.host_str().unwrap_or("");
+        let is_safe_oauth_url = (parsed.scheme() == "http" && (host == "localhost" || host == "127.0.0.1"))
+            || parsed.scheme() == "https";
+        if !is_safe_oauth_url {
+            return Err("Unsupported URL scheme".to_string());
+        }
     }
 
     let session = if let (Some(sid), Some(sessions)) = (session_id.as_ref(), GOOGLE_OAUTH_SESSIONS.get()) {
@@ -10420,7 +10422,7 @@ pub async fn vault_open_external_url(
     let target_url = if let Some(ref sess) = session {
         sess.auth_url.as_str()
     } else {
-        url.trim()
+        trimmed_url.as_str()
     };
 
     if prefer_in_app.unwrap_or(false) {
