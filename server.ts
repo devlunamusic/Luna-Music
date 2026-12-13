@@ -1409,7 +1409,7 @@ async function resolveNewpipeStreamUncached(
 
     const best = streams[0];
     const probedSlice = best?.url
-      ? await probeUpstreamAudioCandidate(best.url, undefined, false, 1800)
+      ? await probeUpstreamAudioCandidate(best.url, undefined, false, 1400)
       : null;
     if (best?.url && probedSlice) {
       const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
@@ -1587,12 +1587,20 @@ async function resolveNewpipeStreamUncached(
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
+          responseContext?: { visitorData?: string };
           playabilityStatus?: { status?: string };
           videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
           streamingData?: {
             adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
           };
         };
+        const respVd = pj.responseContext?.visitorData?.trim();
+        if (respVd) {
+          INNERTUBE_VISITOR_DATA_CACHE.set(ic.name, {
+            vd: respVd,
+            expiresAt: Date.now() + 15 * 60 * 1000,
+          });
+        }
         const audio = (pj.streamingData?.adaptiveFormats || [])
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
@@ -1621,7 +1629,7 @@ async function resolveNewpipeStreamUncached(
 
         for (const cand of audio.slice(0, 2)) {
           const probedSlice = cand.url
-            ? await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 1800)
+            ? await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 1400)
             : null;
           if (cand.url && probedSlice) {
             const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
@@ -1787,7 +1795,7 @@ async function resolveNewpipeStreamUncached(
 
     for (const cand of streams) {
       const probedSlice = isAllowedUpstreamAudioUrl(cand.url, nodeUrl)
-        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1800)
+        ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1400)
         : null;
       if (probedSlice) {
         const isWebm = cand.type.includes('webm') || cand.type.includes('opus');

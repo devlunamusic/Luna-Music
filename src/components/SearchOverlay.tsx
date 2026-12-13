@@ -107,6 +107,22 @@ export function SearchOverlay({
     };
   }, [isOffline, isOpen, query]);
 
+  useEffect(() => {
+    if (!isOpen || isOffline || !query.trim() || tracks.length === 0) return;
+    const timers = tracks.slice(0, 2).map((t, idx) =>
+      window.setTimeout(() => {
+        prewarmStreamInfo(t.id, 'auto', 'best', {
+          title: t.title,
+          artist: t.artist,
+          isAudio: t.isAudio,
+        });
+      }, idx === 0 ? 120 : 420)
+    );
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
+  }, [isOpen, isOffline, query, tracks]);
+
   if (!isOpen) return null;
 
   const trimmedQuery = query.trim();

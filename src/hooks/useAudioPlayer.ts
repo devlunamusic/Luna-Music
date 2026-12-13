@@ -2129,7 +2129,7 @@ export function useAudioPlayer(
             if (seq === playSeqRef.current) {
               prewarmQueueAhead(playVideoId);
             }
-          }, 3500);
+          }, 1500);
           return;
         }
 

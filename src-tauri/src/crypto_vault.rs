@@ -473,10 +473,11 @@ async fn resolve_ipv4_addrs_for_host(host: &str, port: u16) -> Vec<SocketAddr> {
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(6))
+        .connect_timeout(Duration::from_millis(2800))
         .timeout(Duration::from_secs(timeout_secs))
-        .pool_idle_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(10)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36")
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))
@@ -488,7 +489,7 @@ async fn get_cached_standard_client(timeout_secs: u64) -> Result<reqwest::Client
     {
         let guard = cache.read().await;
         if let Some((client, created_ms)) = guard.get(&timeout_secs) {
-            if now.saturating_sub(*created_ms) < 120_000 {
+            if now.saturating_sub(*created_ms) < 1_800_000 {
                 return Ok(client.clone());
             }
         }
@@ -2492,14 +2493,14 @@ async fn fetch_youtube_visitor_data_for_profile(
         req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
     }
 
-    let resp = tokio::time::timeout(Duration::from_millis(2000), req.json(&body).send())
+    let resp = tokio::time::timeout(Duration::from_millis(1200), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = tokio::time::timeout(Duration::from_millis(2000), resp.text())
+    let text = tokio::time::timeout(Duration::from_millis(1200), resp.text())
         .await
         .ok()?
         .ok()?;
@@ -2612,12 +2613,11 @@ async fn fetch_innertube_player_candidates(
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_millis(5000), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_millis(3200), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 last_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 }
                 return Err(last_err);
@@ -2632,12 +2632,11 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        let body_text = match tokio::time::timeout(Duration::from_millis(4500), resp.text()).await {
+        let body_text = match tokio::time::timeout(Duration::from_millis(2800), resp.text()).await {
             Ok(Ok(txt)) => txt,
             Ok(Err(e)) => {
                 last_err = format!("{}: player body read error: {}", profile.id, format_reqwest_error(&e));
                 if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 }
                 return Err(last_err);
@@ -3031,7 +3030,37 @@ impl Drop for StagingDirGuard {
     }
 }
 
+pub async fn prewarm_innertube_startup() {
+    let Ok(client) = get_cached_standard_client(8).await else {
+        return;
+    };
+    let top_profiles: Vec<InnertubeClientProfile> = INNERTUBE_PROFILES.iter().take(4).copied().collect();
+    let mut handles = Vec::with_capacity(top_profiles.len());
+    for profile in top_profiles {
+        let c = client.clone();
+        handles.push(tokio::spawn(async move {
+            let _ = fetch_youtube_visitor_data_for_profile(&c, &profile, DEFAULT_INNERTUBE_API_KEY).await;
+        }));
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+}
+
 pub async fn prewarm_ytdlp_if_missing() {
+    // Yield initial startup bandwidth for instant first-click music playback before checking optional rescue tools
+    let bin_name = if cfg!(target_os = "windows") {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp"
+    };
+    let already_installed = app_root_dir()
+        .ok()
+        .map(|r| is_valid_exe_binary(&r.join("bin").join(bin_name), 1_000_000))
+        .unwrap_or(false);
+    if !already_installed {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+    }
     let Ok(client) = build_binary_download_client() else {
         return;
     };
@@ -3286,6 +3315,55 @@ fn detect_installed_cookie_browsers() -> Vec<&'static str> {
     found
 }
 
+async fn run_ytdlp_url_lookup(
+    bin_path: &Path,
+    js_runtime: Option<&(&'static str, PathBuf)>,
+    format_selector: &str,
+    watch_url: &str,
+    extractor_args: Option<&str>,
+    with_ejs: bool,
+    timeout_secs: u64,
+) -> Result<serde_json::Value, String> {
+    let mut std_cmd = new_silent_std_command(bin_path);
+    std_cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout",
+        "6",
+    ]);
+    if let Some((kind, rt_path)) = js_runtime {
+        std_cmd.arg("--js-runtimes");
+        std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
+        if with_ejs {
+            std_cmd.arg("--remote-components");
+            std_cmd.arg("ejs:github");
+        }
+    }
+    if let Some(ex_args) = extractor_args {
+        std_cmd.args(["--extractor-args", ex_args]);
+    }
+    std_cmd
+        .args(["-f", format_selector, "--dump-single-json", watch_url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
+        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.lines().last().unwrap_or("yt-dlp URL lookup failed").trim();
+        return Err(format!("yt-dlp lookup: {msg}"));
+    }
+    serde_json::from_slice::<serde_json::Value>(&output.stdout)
+        .map_err(|e| format!("Invalid yt-dlp JSON: {e}"))
+}
+
 async fn try_ytdlp_stream_urls(
     setup_client: &reqwest::Client,
     probe_client: &reqwest::Client,
@@ -3305,53 +3383,11 @@ async fn try_ytdlp_stream_urls(
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
-    let run_url_lookup = |extractor_args: Option<&str>, with_ejs: bool, timeout_secs: u64| {
-        let bin_ref = &bin_path;
-        let js_ref = &js_runtime;
-        let watch_ref = &watch_url;
-        async move {
-            let mut std_cmd = new_silent_std_command(bin_ref);
-            std_cmd.args([
-                "--no-playlist",
-                "--no-warnings",
-                "--socket-timeout",
-                "6",
-            ]);
-            if let Some((kind, ref rt_path)) = js_ref {
-                std_cmd.arg("--js-runtimes");
-                std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
-                if with_ejs {
-                    std_cmd.arg("--remote-components");
-                    std_cmd.arg("ejs:github");
-                }
-            }
-            if let Some(ex_args) = extractor_args {
-                std_cmd.args(["--extractor-args", ex_args]);
-            }
-            std_cmd
-                .args(["-f", format_selector, "--dump-single-json", watch_ref])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            let mut cmd = tokio::process::Command::from(std_cmd);
-            cmd.kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-                .await
-                .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
-                .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let msg = stderr.lines().last().unwrap_or("yt-dlp URL lookup failed").trim();
-                return Err(format!("yt-dlp lookup: {msg}"));
-            }
-            serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .map_err(|e| format!("Invalid yt-dlp JSON: {e}"))
-        }
-    };
-
-    let json = match run_url_lookup(
+    let json = match run_ytdlp_url_lookup(
+        &bin_path,
+        js_runtime.as_ref(),
+        format_selector,
+        &watch_url,
         Some("youtube:player_client=android_vr,ios,tv,web_embedded,mweb"),
         false,
         14,
@@ -3359,7 +3395,18 @@ async fn try_ytdlp_stream_urls(
     .await
     {
         Ok(val) => val,
-        Err(_) => run_url_lookup(None, true, 16).await?,
+        Err(_) => {
+            run_ytdlp_url_lookup(
+                &bin_path,
+                js_runtime.as_ref(),
+                format_selector,
+                &watch_url,
+                None,
+                true,
+                16,
+            )
+            .await?
+        }
     };
 
     let ua = json
@@ -3878,11 +3925,10 @@ fn has_video_title_marker(raw: &str) -> bool {
 }
 
 fn should_resolve_official_audio(title: Option<&str>, is_audio: Option<bool>) -> bool {
-    match is_audio {
-        Some(true) => false,
-        Some(false) => true,
-        None => title.map(has_video_title_marker).unwrap_or(false),
+    if is_audio == Some(true) {
+        return false;
     }
+    title.map(has_video_title_marker).unwrap_or(false)
 }
 
 async fn resolve_audio_song_id_for_track(
@@ -3920,7 +3966,7 @@ async fn resolve_audio_song_id_for_track(
     };
 
     let (mut candidates, _, _) = tokio::time::timeout(
-        Duration::from_millis(1800),
+        Duration::from_millis(950),
         execute_ytm_search_json(client, &query, "songs"),
     )
     .await
@@ -3966,15 +4012,15 @@ async fn resolve_official_audio_id_cached(
     artist: Option<&str>,
     is_audio: Option<bool>,
 ) -> String {
-    if !should_resolve_official_audio(title, is_audio) {
-        return track_id.to_string();
-    }
     let cache = AUDIO_SONG_ID_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
     {
         let guard = cache.read().await;
         if let Some(cached) = guard.get(track_id) {
             return cached.clone();
         }
+    }
+    if !should_resolve_official_audio(title, is_audio) {
+        return track_id.to_string();
     }
     let resolved = resolve_audio_song_id_for_track(client, track_id, title, artist)
         .await
@@ -4435,7 +4481,6 @@ pub async fn vault_download_liked_audio(
     // Return immediately if canonical encrypted file exists AND contains a complete audio container
     let canonical_path = audio_dir.join(format!("track_{id}.enc"));
     if canonical_path.is_file() {
-        let mut is_valid_existing = false;
         if let Ok(blob) = fs::read(&canonical_path) {
             if let Ok(master_key) = load_or_create_master_key() {
                 if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
@@ -4452,9 +4497,7 @@ pub async fn vault_download_liked_audio(
             }
         }
         // Self-heal any truncated/half-saved cache file from previous runs by removing it
-        if !is_valid_existing {
-            let _ = fs::remove_file(&canonical_path);
-        }
+        let _ = fs::remove_file(&canonical_path);
     }
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
@@ -4667,7 +4710,7 @@ async fn probe_stream_source(
         let mut req = req_client
             .get(parsed.clone())
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-16383");
+            .header("Range", "bytes=0-65535");
         if let Some(ref ua) = src.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -4676,7 +4719,7 @@ async fn probe_stream_source(
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com/");
         }
-        tokio::time::timeout(Duration::from_millis(3500), req.send())
+        tokio::time::timeout(Duration::from_millis(2400), req.send())
     };
 
     let mut used_attach_origin = src.attach_web_origin;
@@ -4727,21 +4770,32 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    // Read up to 16 KB prefix and return immediately once valid audio header magic is confirmed
-    let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
-    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(2600);
-    while chunk.len() < 16_384 {
+    // Buffer full 64 KB header + initial audio frames from this already-open connection so <audio> starts decoding at 0ms
+    let prefix_cap: usize = 65_536;
+    let mut chunk: Vec<u8> = Vec::with_capacity(prefix_cap);
+    let mut verified_magic = false;
+    let mut read_deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+    while chunk.len() < prefix_cap {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
-                let need = 16_384 - chunk.len();
+                let need = prefix_cap - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
-                if chunk.len() >= 256 && is_likely_audio_header(&chunk) {
-                    break;
+                if chunk.len() >= 64 && looks_like_html_or_json(&chunk) {
+                    return None;
+                }
+                if !verified_magic {
+                    if is_likely_audio_header(&chunk) {
+                        verified_magic = true;
+                        let post_header_cap = tokio::time::Instant::now() + Duration::from_millis(850);
+                        read_deadline = read_deadline.min(post_header_cap);
+                    } else if chunk.len() >= 512 {
+                        return None;
+                    }
                 }
             }
             _ => break,
@@ -6008,7 +6062,7 @@ pub async fn vault_resolve_stream_info(
             guard.get(id_clean).cloned()
         };
         if let Some(mut rx) = existing_rx {
-            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(3200);
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
             loop {
                 if is_resolve_superseded(active_seq) {
                     return Err("Stream request superseded by newer track".into());
@@ -6217,7 +6271,7 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered concurrent race: top 4 Innertube clients launch at 0ms; remaining clients & mirrors stagger by 300ms
+    // 4. Staggered concurrent race: top 5 Innertube clients launch at 0ms; remaining clients & mirrors stagger by 120ms
     let it_count = it_profiles.len();
     let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
@@ -6227,7 +6281,7 @@ async fn resolve_stream_info_internal(
     let stagger_ms: u64 = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        300
+        120
     };
 
     for (idx, profile) in it_profiles.into_iter().enumerate() {
@@ -6237,7 +6291,7 @@ async fn resolve_stream_info_internal(
         let tid = sid.to_string();
         let q = quality_val.clone();
         let tx_c = race_tx.clone();
-        let delay = if idx < 4 { 0 } else { stagger_ms };
+        let delay = if idx < 5 { 0 } else { stagger_ms };
         race_handles.push(tokio::spawn(async move {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -6413,7 +6467,7 @@ async fn resolve_stream_info_internal(
     let yt_delay_ms = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        900
+        700
     };
     let yt_handle = if let Some(ref setup_client_ref) = yt_setup_client {
         let setup_c = setup_client_ref.clone();

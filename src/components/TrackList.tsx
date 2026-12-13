@@ -8,7 +8,7 @@ import {
   Plus,
   Upload,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../lib/apiClient';
 import type { LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
@@ -52,6 +52,24 @@ export function TrackList({
     attachTargetRef.current = track;
     fileInputRef.current?.click();
   };
+
+  useEffect(() => {
+    if (tracks.length === 0) return;
+    const topTwo = tracks.filter((t) => t?.id && t.id !== currentTrackId).slice(0, 2);
+    if (topTwo.length === 0) return;
+    const timers = topTwo.map((t, idx) =>
+      window.setTimeout(() => {
+        prewarmStreamInfo(t.id, 'auto', 'best', {
+          title: t.title,
+          artist: t.artist,
+          isAudio: t.isAudio,
+        });
+      }, idx === 0 ? 180 : 520)
+    );
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
+  }, [tracks, currentTrackId]);
 
   return (
     <div className="w-full">

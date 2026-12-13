@@ -29,7 +29,10 @@ pub fn run() {
             }
             tauri::async_runtime::spawn(async {
                 let _ = crypto_vault::ensure_local_stream_server().await;
-                crypto_vault::prewarm_ytdlp_if_missing().await;
+                tokio::join!(
+                    crypto_vault::prewarm_innertube_startup(),
+                    crypto_vault::prewarm_ytdlp_if_missing()
+                );
             });
             Ok(())
         })

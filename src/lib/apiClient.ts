@@ -1094,7 +1094,7 @@ async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   try {
     const resp = await fetch(url, {
       headers: { Range: 'bytes=0-1023' },
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(1600),
     });
     if (!resp.ok && resp.status !== 206) {
       await resp.body?.cancel().catch(() => {});
@@ -1137,12 +1137,11 @@ function normalizeAudioCmp(raw: string): string {
 
 export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
   if (!track?.id) return '';
-  if (track.isAudio === true) return track.id;
-  if (track.isAudio !== false && !hasVideoTitleMarker(track.title)) {
-    return track.id;
-  }
   const cached = BROWSER_AUDIO_SONG_ID_CACHE.get(track.id);
   if (cached) return cached;
+  if (track.isAudio === true || !hasVideoTitleMarker(track.title)) {
+    return track.id;
+  }
 
   const cleanTitle = stripVideoTitleTags(track.title || '');
   if (!cleanTitle || /^untitled/i.test(cleanTitle)) {
@@ -1156,7 +1155,7 @@ export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
   const query = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
 
   try {
-    const res = await searchMusic(query, 'songs', AbortSignal.timeout(1800));
+    const res = await searchMusic(query, 'songs', AbortSignal.timeout(950));
     const normTitle = normalizeAudioCmp(cleanTitle);
     const titleWords = normTitle.split(' ').filter(Boolean);
     const artistWords = normalizeAudioCmp(cleanArtist)
@@ -1204,6 +1203,7 @@ export function prewarmStreamInfo(
 ): void {
   const cleanId = videoId?.trim();
   if (!cleanId) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
   const now = Date.now();
   const prev = PREWARM_SEEN.get(cleanId) || 0;
   if (now - prev < 60_000) return;

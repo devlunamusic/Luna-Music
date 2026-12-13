@@ -1,5 +1,5 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, RefreshCw, WifiOff } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../../lib/apiClient';
 import type {
   LikedTrackEntry,
@@ -188,6 +188,28 @@ export function HomePage({
   ).slice(0, 4);
 
   const visibleForYou = forYouTracks.slice(0, 10);
+
+  useEffect(() => {
+    if (isOffline) return;
+    const topTracks = [...visibleForYou, ...tracks]
+      .filter((t) => t?.id && t.id !== currentTrackId)
+      .filter((t, i, arr) => arr.findIndex((x) => x.id === t.id) === i)
+      .slice(0, 2);
+    if (topTracks.length === 0) return;
+
+    const timers = topTracks.map((t, idx) =>
+      window.setTimeout(() => {
+        prewarmStreamInfo(t.id, 'auto', 'best', {
+          title: t.title,
+          artist: t.artist,
+          isAudio: t.isAudio,
+        });
+      }, idx === 0 ? 150 : 500)
+    );
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+    };
+  }, [isOffline, currentTrackId, tracks, forYouTracks]);
 
   const renderCompactTrackRow = (track: Track, queue: Track[], scopePrefix: string) => {
     const isCurrent = track.id === currentTrackId;
