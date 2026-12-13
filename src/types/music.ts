@@ -151,6 +151,8 @@ export interface AppSettings {
   miniplayer?: boolean;
   fullplayer?: boolean;
   liquidGlassMiniplayer?: boolean;
+  proxyServerUrl?: string;
+  proxyMode?: 'fallback' | 'prefer' | 'off';
 }
 
 export interface ApiStatus {

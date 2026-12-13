@@ -88,6 +88,7 @@ import {
   minimizeAppWindow,
   toggleMaximizeAppWindow,
 } from './lib/windowControls';
+import { setConfiguredProxyServer } from './lib/proxyConfig';
 import {
   checkForAppUpdate,
   downloadAndInstallAppUpdate,
@@ -139,6 +140,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   miniplayer: true,
   fullplayer: true,
   liquidGlassMiniplayer: false,
+  proxyServerUrl: String(import.meta.env.VITE_PROXY_SERVER_URL || '').trim(),
+  proxyMode: 'fallback',
 };
 
 const PLAYLIST_COVERS = [
@@ -1444,6 +1447,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    setConfiguredProxyServer(settings.proxyServerUrl, settings.proxyMode);
     if (!vaultReady) return;
     void saveEncryptedState('app_settings_v2', settings);
   }, [settings, vaultReady]);

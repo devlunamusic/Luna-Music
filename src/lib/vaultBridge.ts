@@ -8,6 +8,7 @@ import type {
   VaultStats,
 } from '../types/music';
 import { getArtistImage, getStreamAudioBlob, resolveBrowserAudioSongId } from './apiClient';
+import { getConfiguredProxyServer } from './proxyConfig';
 
 import {
   cleanArtistLookupName,
@@ -331,6 +332,7 @@ export async function downloadAndCacheTrackAudio(
   const cleanId = assertValidId(trackId);
 
   if (isTauriRuntime()) {
+    const proxy = getConfiguredProxyServer();
     try {
       const res = await invoke<{
         encrypted_bytes: number;
@@ -344,6 +346,8 @@ export async function downloadAndCacheTrackAudio(
         title: trackMeta?.title || null,
         artist: trackMeta?.artist || null,
         isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
+        proxyUrl: proxy.url || null,
+        proxyMode: proxy.mode,
       });
       return {
         ok: true,
@@ -1808,6 +1812,7 @@ export async function prewarmNativeStream(
   if (!isTauriRuntime()) return;
   try {
     const cleanId = assertValidId(trackId);
+    const proxy = getConfiguredProxyServer();
     await invoke('vault_prewarm_stream', {
       trackId: cleanId,
       preset,
@@ -1815,6 +1820,8 @@ export async function prewarmNativeStream(
       title: trackMeta?.title || null,
       artist: trackMeta?.artist || null,
       isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
+      proxyUrl: proxy.url || null,
+      proxyMode: proxy.mode,
     });
   } catch {
     // ignore background prewarm failure
@@ -1837,6 +1844,7 @@ export async function resolveNativeStreamInfo(
 } | null> {
   if (!isTauriRuntime()) return null;
   const cleanId = assertValidId(trackId);
+  const proxy = getConfiguredProxyServer();
   try {
     const res = await invoke<{
       playback_mode: string;
@@ -1853,6 +1861,8 @@ export async function resolveNativeStreamInfo(
       artist: trackMeta?.artist || null,
       isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
       isPreload,
+      proxyUrl: proxy.url || null,
+      proxyMode: proxy.mode,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
       lastNativeStreamError = null;
@@ -1883,6 +1893,7 @@ export async function fetchNativeStreamBlob(
     return { ok: false, error: 'Native stream blob requires desktop runtime' };
   }
   const cleanId = assertValidId(trackId);
+  const proxy = getConfiguredProxyServer();
   try {
     const res = await invoke<{ base64: string; mime_type: string }>('vault_fetch_stream_blob', {
       trackId: cleanId,
@@ -1892,6 +1903,8 @@ export async function fetchNativeStreamBlob(
       title: trackMeta?.title || null,
       artist: trackMeta?.artist || null,
       isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
+      proxyUrl: proxy.url || null,
+      proxyMode: proxy.mode,
     });
     const bytes = base64ToBytes(res.base64);
     if (!isValidAudioPayload(bytes)) {

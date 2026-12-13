@@ -21,6 +21,8 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
+import { testProxyServerConnection } from '../../lib/apiClient';
+import { sanitizeProxyServerUrl } from '../../lib/proxyConfig';
 import {
   type User,
 } from '../../lib/firebase';
@@ -103,7 +105,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'playback',
         label: 'Playback',
         keywords:
-          'playback streaming audio quality bitrate download quality auto mix fade out echo out delay tail equalizer eq speed normalization sound level transitions',
+          'playback streaming audio quality bitrate download quality auto mix fade out echo out delay tail equalizer eq speed normalization sound level transitions proxy server newpipe url',
         icon: Play,
       },
     ],
@@ -230,7 +232,58 @@ export function SettingsPage({
   const [copiedPath, setCopiedPath] = useState(false);
   const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
+  const [proxyInput, setProxyInput] = useState(settings.proxyServerUrl || '');
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxyTestFeedback, setProxyTestFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const desktopRuntime = isTauriRuntime();
+
+  useEffect(() => {
+    setProxyInput(settings.proxyServerUrl || '');
+  }, [settings.proxyServerUrl]);
+
+  const handleSaveProxyServer = () => {
+    const raw = proxyInput.trim();
+    if (!raw) {
+      onUpdateSettings({ proxyServerUrl: '' });
+      setProxyTestFeedback({ ok: true, message: 'Proxy server cleared' });
+      return;
+    }
+    const clean = sanitizeProxyServerUrl(raw);
+    if (!clean) {
+      setProxyTestFeedback({
+        ok: false,
+        message: 'Enter a valid http:// or https:// server URL without credentials',
+      });
+      return;
+    }
+    setProxyInput(clean);
+    onUpdateSettings({ proxyServerUrl: clean });
+    setProxyTestFeedback({ ok: true, message: `Saved proxy URL: ${clean}` });
+  };
+
+  const handleTestProxyServer = async () => {
+    setProxyTesting(true);
+    setProxyTestFeedback(null);
+    try {
+      const res = await testProxyServerConnection(proxyInput);
+      if (res.ok && res.normalizedUrl) {
+        setProxyInput(res.normalizedUrl);
+        onUpdateSettings({ proxyServerUrl: res.normalizedUrl });
+      }
+      setProxyTestFeedback({ ok: res.ok, message: res.message });
+    } finally {
+      setProxyTesting(false);
+    }
+  };
+
+  const handleClearProxyServer = () => {
+    setProxyInput('');
+    onUpdateSettings({ proxyServerUrl: '' });
+    setProxyTestFeedback(null);
+  };
 
   useEffect(() => {
     if (!requestedSection) return;
@@ -810,6 +863,98 @@ export function SettingsPage({
                     })
                   }
                 />
+              </div>
+
+              {/* Streaming Proxy Server (NewPipe API) */}
+              <div className="px-1 py-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                  <div>
+                    <p className="text-sm font-medium text-white">Streaming Proxy Server</p>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Optional Luna backend (NewPipe API) URL for streaming and offline downloads
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                    {(
+                      [
+                        { id: 'fallback', label: 'Fallback' },
+                        { id: 'prefer', label: 'Always Proxy' },
+                        { id: 'off', label: 'Off' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onUpdateSettings({ proxyMode: opt.id })}
+                        className={`px-3 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                          (settings.proxyMode || 'fallback') === opt.id
+                            ? 'bg-[#2A2A2A] text-white font-medium'
+                            : 'text-zinc-400 hover:text-white'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                  <input
+                    type="url"
+                    value={proxyInput}
+                    onChange={(e) => {
+                      setProxyInput(e.target.value);
+                      if (proxyTestFeedback) setProxyTestFeedback(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleSaveProxyServer();
+                      }
+                    }}
+                    placeholder="https://your-luna-server.example.com"
+                    aria-label="Streaming Proxy Server URL"
+                    className="h-8 flex-1 min-w-0 px-3 rounded-lg bg-[#1A1A1A] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-colors"
+                  />
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleSaveProxyServer}
+                      disabled={proxyInput.trim() === (settings.proxyServerUrl || '').trim()}
+                      className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 disabled:bg-[#262626] disabled:text-zinc-500 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors disabled:cursor-not-allowed"
+                    >
+                      Save
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTestProxyServer()}
+                      disabled={proxyTesting || !proxyInput.trim()}
+                      className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] disabled:opacity-50 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors disabled:cursor-not-allowed inline-flex items-center gap-1.5"
+                    >
+                      {proxyTesting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Test
+                    </button>
+                    {(settings.proxyServerUrl || proxyInput.trim()) && (
+                      <button
+                        type="button"
+                        onClick={handleClearProxyServer}
+                        className="h-8 px-3 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-zinc-300 hover:text-white whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {proxyTestFeedback && (
+                  <p
+                    className={`text-xs ${
+                      proxyTestFeedback.ok ? 'text-emerald-400' : 'text-red-400'
+                    }`}
+                  >
+                    {proxyTestFeedback.message}
+                  </p>
+                )}
               </div>
             </section>
           )}

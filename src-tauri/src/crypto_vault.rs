@@ -473,7 +473,7 @@ async fn resolve_ipv4_addrs_for_host(host: &str, port: u16) -> Vec<SocketAddr> {
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(2800))
+        .connect_timeout(Duration::from_millis(5000))
         .timeout(Duration::from_secs(timeout_secs))
         .tcp_nodelay(true)
         .pool_idle_timeout(Duration::from_secs(90))
@@ -592,11 +592,79 @@ fn is_disallowed_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_metadata_or_unroutable_ip(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local() || v4.is_broadcast(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn validate_proxy_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err("Empty proxy URL".into());
+    }
+    let mut parsed = reqwest::Url::parse(trimmed).map_err(|_| "Invalid proxy URL".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("Proxy URL must start with http:// or https://".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Proxy URL must not embed credentials".into());
+    }
+    let host = parsed.host_str().ok_or("Missing proxy host")?;
+    let trimmed_ip = host
+        .to_ascii_lowercase()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if let Ok(ip) = trimmed_ip.parse::<IpAddr>() {
+        if is_metadata_or_unroutable_ip(ip) {
+            return Err("Metadata or unroutable proxy IP blocked".into());
+        }
+    }
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    Ok(parsed.to_string().trim_end_matches('/').to_string())
+}
+
+fn normalize_proxy_mode(mode: Option<&str>) -> &'static str {
+    match mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("prefer") => "prefer",
+        Some("off") => "off",
+        _ => "fallback",
+    }
+}
+
+fn resolve_proxy_sub_url(proxy_base: &str, raw_stream_url: &str) -> Result<String, String> {
+    let trimmed = raw_stream_url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty stream URL".into());
+    }
+    let base_parsed = reqwest::Url::parse(proxy_base).map_err(|_| "Invalid proxy base URL".to_string())?;
+    let resolved = if trimmed.starts_with('/') {
+        base_parsed
+            .join(trimmed)
+            .map_err(|_| "Failed joining proxy path".to_string())?
+    } else {
+        reqwest::Url::parse(trimmed).map_err(|_| "Invalid proxy stream URL".to_string())?
+    };
+    let allow_local = resolved.host_str() == base_parsed.host_str() && resolved.port_or_known_default() == base_parsed.port_or_known_default();
+    let validated = validate_external_url(resolved.as_str(), allow_local)?;
+    Ok(validated.to_string())
+}
+
 fn validate_external_url(raw: &str, allow_local: bool) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(raw).map_err(|_| "Invalid URL".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "https" && !(allow_local && scheme == "http") {
         return Err("Unsupported URL scheme".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Embedded URL credentials not allowed".into());
     }
     let host = parsed.host_str().ok_or("Missing URL host")?;
     let host_lower = host.to_ascii_lowercase();
@@ -608,12 +676,16 @@ fn validate_external_url(raw: &str, allow_local: bool) -> Result<reqwest::Url, S
     if !allow_local && is_local_host {
         return Err("Loopback host not allowed".into());
     }
-    if host_lower.ends_with(".local") || host_lower.ends_with(".internal") {
+    if !allow_local && (host_lower.ends_with(".local") || host_lower.ends_with(".internal")) {
         return Err("Internal hostname not allowed".into());
     }
     let trimmed_ip = host_lower.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = trimmed_ip.parse::<IpAddr>() {
-        if !(allow_local && ip.is_loopback()) && is_disallowed_ip(ip) {
+        if allow_local {
+            if is_metadata_or_unroutable_ip(ip) {
+                return Err("Metadata or unroutable IP target blocked".into());
+            }
+        } else if is_disallowed_ip(ip) {
             return Err("Private/reserved IP target blocked".into());
         }
     }
@@ -2493,14 +2565,14 @@ async fn fetch_youtube_visitor_data_for_profile(
         req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
     }
 
-    let resp = tokio::time::timeout(Duration::from_millis(1200), req.json(&body).send())
+    let resp = tokio::time::timeout(Duration::from_millis(2500), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = tokio::time::timeout(Duration::from_millis(1200), resp.text())
+    let text = tokio::time::timeout(Duration::from_millis(2500), resp.text())
         .await
         .ok()?
         .ok()?;
@@ -2613,7 +2685,7 @@ async fn fetch_innertube_player_candidates(
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_millis(3200), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_millis(5000), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 last_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
@@ -2624,6 +2696,9 @@ async fn fetch_innertube_player_candidates(
             }
             Err(_) => {
                 last_err = format!("{}: player request timed out", profile.id);
+                if attempt == 0 {
+                    continue;
+                }
                 return Err(last_err);
             }
         };
@@ -2632,7 +2707,7 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        let body_text = match tokio::time::timeout(Duration::from_millis(2800), resp.text()).await {
+        let body_text = match tokio::time::timeout(Duration::from_millis(4000), resp.text()).await {
             Ok(Ok(txt)) => txt,
             Ok(Err(e)) => {
                 last_err = format!("{}: player body read error: {}", profile.id, format_reqwest_error(&e));
@@ -2643,6 +2718,9 @@ async fn fetch_innertube_player_candidates(
             }
             Err(_) => {
                 last_err = format!("{}: player body read timed out", profile.id);
+                if attempt == 0 {
+                    continue;
+                }
                 return Err(last_err);
             }
         };
@@ -4033,6 +4111,123 @@ async fn resolve_official_audio_id_cached(
     resolved
 }
 
+async fn resolve_via_proxy_server(
+    client: &reqwest::Client,
+    probe_client: &reqwest::Client,
+    proxy_base: &str,
+    track_id: &str,
+    preset: &str,
+    force_fb: bool,
+) -> Result<(CachedStreamEntry, String, String), String> {
+    let endpoint = format!(
+        "{proxy_base}/api/newpipe/streams/{track_id}?preset={}{}",
+        urlencoding_encode(preset),
+        if force_fb { "&fallback=1" } else { "" }
+    );
+    let validated_ep = validate_external_url(&endpoint, true)?;
+    let resp = tokio::time::timeout(
+        Duration::from_secs(if force_fb { 12 } else { 9 }),
+        client
+            .get(validated_ep)
+            .header("Accept", "application/json")
+            .send(),
+    )
+    .await
+    .map_err(|_| "Proxy server metadata timed out".to_string())?
+    .map_err(|e| format!("Proxy server unreachable: {}", format_reqwest_error(&e)))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Proxy server HTTP {}", resp.status()));
+    }
+    let json: serde_json::Value = tokio::time::timeout(Duration::from_secs(6), resp.json())
+        .await
+        .map_err(|_| "Proxy server JSON read timed out".to_string())?
+        .map_err(|e| format!("Invalid proxy server JSON: {e}"))?;
+
+    let playback_mode = json
+        .get("playbackMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let raw_stream_url = json
+        .get("streamUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if playback_mode != "direct" || raw_stream_url.is_empty() {
+        return Err("Proxy server did not return a direct audio stream".into());
+    }
+
+    let resolved_url = resolve_proxy_sub_url(proxy_base, raw_stream_url)?;
+    let hint_mime = json
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .unwrap_or("audio/mp4")
+        .to_string();
+    let duration_seconds = json
+        .get("durationSeconds")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let upstream_provider = json
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("newpipe");
+
+    let candidate = LocalStreamSource {
+        url: resolved_url,
+        mime_type: hint_mime,
+        user_agent: None,
+        attach_web_origin: false,
+        content_length: None,
+        allow_local: true,
+        prefetched_prefix: None,
+    };
+
+    let verified = probe_stream_source(probe_client, &candidate)
+        .await
+        .ok_or_else(|| "Proxy audio endpoint probe failed".to_string())?;
+    let mime = verified.mime_type.clone();
+    let provider = format!("proxy:{upstream_provider}");
+    let entry = CachedStreamEntry::Remote {
+        sources: vec![verified],
+        duration_seconds,
+        provider: provider.clone(),
+        created_ms: now_millis(),
+    };
+    Ok((entry, mime, provider))
+}
+
+async fn download_via_proxy_server(
+    dl_client: &reqwest::Client,
+    proxy_base: &str,
+    track_id: &str,
+    preset: &str,
+    force_fb: bool,
+) -> Result<(Vec<u8>, String, String), String> {
+    let raw_ep = format!(
+        "{proxy_base}/api/newpipe/stream-audio/{track_id}?preset={}{}&download=1",
+        urlencoding_encode(preset),
+        if force_fb { "&fallback=1" } else { "" }
+    );
+    let validated_ep = validate_external_url(&raw_ep, true)?;
+    let (bytes, mime) = tokio::time::timeout(
+        Duration::from_secs(45),
+        download_audio_url_full(
+            dl_client,
+            validated_ep.as_str(),
+            true,
+            None,
+            None,
+            None,
+            Some(false),
+            true,
+        ),
+    )
+    .await
+    .map_err(|_| "Proxy server audio download timed out".to_string())??;
+
+    Ok((bytes, mime, "proxy_server".to_string()))
+}
+
 async fn download_audio_bytes_for_yt_id(
     source_id: &str,
     preset_val: &str,
@@ -4040,8 +4235,19 @@ async fn download_audio_bytes_for_yt_id(
     skip_mirrors_flag: bool,
     dl_client: &reqwest::Client,
     api_client: &reqwest::Client,
+    proxy_base: Option<&str>,
+    proxy_mode: &str,
 ) -> Result<(Vec<u8>, String, String), Vec<String>> {
     let mut failures: Vec<String> = Vec::new();
+
+    if proxy_mode == "prefer" {
+        if let Some(pbase) = proxy_base {
+            match download_via_proxy_server(dl_client, pbase, source_id, preset_val, true).await {
+                Ok(ok) => return Ok(ok),
+                Err(e) => failures.push(e),
+            }
+        }
+    }
 
     // 1. Instant RAM reuse when active stream bytes or fresh resolved URLs are already in LOCAL_STREAM_REGISTRY
     let reg_entry = {
@@ -4330,9 +4536,9 @@ async fn download_audio_bytes_for_yt_id(
         }
     }
 
-    // 4. Combined parallel race: yt-dlp (Deno/EJS + cookie fallback) + remaining Innertube profiles + Invidious mirrors
+    // 4. Combined parallel race: yt-dlp (Deno/EJS + cookie fallback) + remaining Innertube profiles + Invidious mirrors + optional proxy fallback
     let (race_tx, mut race_rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, String), Vec<String>>>(3);
+        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, String), Vec<String>>>(4);
 
     let yt_setup_client = build_binary_download_client().map_err(|e| vec![e])?;
     let id_for_yt = source_id.to_string();
@@ -4439,6 +4645,32 @@ async fn download_audio_bytes_for_yt_id(
         None
     };
 
+    let h_proxy = if proxy_mode == "fallback" {
+        if let Some(pbase) = proxy_base {
+            let pbase_owned = pbase.to_string();
+            let id_for_proxy = source_id.to_string();
+            let preset_for_proxy = preset_val.to_string();
+            let dl_client_proxy = dl_client.clone();
+            let tx_proxy = race_tx.clone();
+            Some(tokio::spawn(async move {
+                let res = download_via_proxy_server(
+                    &dl_client_proxy,
+                    &pbase_owned,
+                    &id_for_proxy,
+                    &preset_for_proxy,
+                    true,
+                )
+                .await
+                .map_err(|e| vec![e]);
+                let _ = tx_proxy.send(res).await;
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     drop(race_tx);
 
     while let Some(res) = race_rx.recv().await {
@@ -4448,6 +4680,9 @@ async fn download_audio_bytes_for_yt_id(
                 h_it.abort();
                 if let Some(hi) = h_inv {
                     hi.abort();
+                }
+                if let Some(hp) = h_proxy {
+                    hp.abort();
                 }
                 let _ = h_yt.await;
                 let cleanup_id = source_id.to_string();
@@ -4473,6 +4708,8 @@ pub async fn vault_download_liked_audio(
     title: Option<String>,
     artist: Option<String>,
     is_audio: Option<bool>,
+    proxy_url: Option<String>,
+    proxy_mode: Option<String>,
 ) -> Result<DownloadAudioResult, String> {
     let id = validate_id(&track_id)?;
     let audio_dir = cache_sub_dir("audio")?;
@@ -4541,6 +4778,15 @@ pub async fn vault_download_liked_audio(
         }
     }
 
+    let valid_proxy = proxy_url
+        .as_deref()
+        .and_then(|raw| validate_proxy_base_url(raw).ok());
+    let mode_val = if valid_proxy.is_some() {
+        normalize_proxy_mode(proxy_mode.as_deref())
+    } else {
+        "off"
+    };
+
     match download_audio_bytes_for_yt_id(
         &source_id,
         &preset_val,
@@ -4548,6 +4794,8 @@ pub async fn vault_download_liked_audio(
         skip_mirrors_flag,
         &dl_client,
         &api_client,
+        valid_proxy.as_deref(),
+        mode_val,
     )
     .await
     {
@@ -4719,7 +4967,7 @@ async fn probe_stream_source(
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com/");
         }
-        tokio::time::timeout(Duration::from_millis(2400), req.send())
+        tokio::time::timeout(Duration::from_millis(4500), req.send())
     };
 
     let mut used_attach_origin = src.attach_web_origin;
@@ -4728,7 +4976,7 @@ async fn probe_stream_source(
         _ => {
             if is_googlevideo_url(&parsed) && has_ipv4_route() {
                 let host = parsed.host_str()?;
-                let fb_client = get_cached_http1_ipv4_client(5, &[host]).await.ok()?;
+                let fb_client = get_cached_http1_ipv4_client(6, &[host]).await.ok()?;
                 send_probe(&fb_client, used_attach_origin).await.ok()?.ok()?
             } else {
                 return None;
@@ -4770,11 +5018,11 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    // Buffer full 64 KB header + initial audio frames from this already-open connection so <audio> starts decoding at 0ms
+    // Buffer full 64 KB header + initial audio frames from this already-open connection so <audio> starts decoding cleanly
     let prefix_cap: usize = 65_536;
     let mut chunk: Vec<u8> = Vec::with_capacity(prefix_cap);
     let mut verified_magic = false;
-    let mut read_deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+    let mut read_deadline = tokio::time::Instant::now() + Duration::from_millis(2800);
     while chunk.len() < prefix_cap {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -4791,9 +5039,9 @@ async fn probe_stream_source(
                 if !verified_magic {
                     if is_likely_audio_header(&chunk) {
                         verified_magic = true;
-                        let post_header_cap = tokio::time::Instant::now() + Duration::from_millis(850);
+                        let post_header_cap = tokio::time::Instant::now() + Duration::from_millis(1200);
                         read_deadline = read_deadline.min(post_header_cap);
-                    } else if chunk.len() >= 512 {
+                    } else if chunk.len() >= 1024 {
                         return None;
                     }
                 }
@@ -5020,7 +5268,7 @@ async fn stream_open_range_to_writer(
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com/");
         }
-        tokio::time::timeout(Duration::from_secs(8), req.send())
+        tokio::time::timeout(Duration::from_secs(12), req.send())
     };
 
     let mut resp = match build_req(client).await {
@@ -5057,8 +5305,8 @@ async fn stream_open_range_to_writer(
     if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
         return Ok(true);
     }
-    if status != reqwest::StatusCode::PARTIAL_CONTENT {
-        return Err(format!("Upstream returned non-206 HTTP {status}"));
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+        return Err(format!("Upstream returned HTTP {status}"));
     }
     if let Some(ct) = resp
         .headers()
@@ -5071,13 +5319,29 @@ async fn stream_open_range_to_writer(
         }
     }
 
+    let mut bytes_to_skip: u64 = if status == reqwest::StatusCode::OK { start } else { 0 };
     let max_to_write = end_incl_opt.map(|e| e.saturating_sub(start).saturating_add(1));
     let mut written_this_call: u64 = 0;
 
     loop {
-        match tokio::time::timeout(Duration::from_secs(12), resp.chunk()).await {
+        match tokio::time::timeout(Duration::from_secs(14), resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
                 if piece.is_empty() {
+                    continue;
+                }
+                let usable = if bytes_to_skip > 0 {
+                    let plen = piece.len() as u64;
+                    if plen <= bytes_to_skip {
+                        bytes_to_skip -= plen;
+                        continue;
+                    }
+                    let skip_now = bytes_to_skip as usize;
+                    bytes_to_skip = 0;
+                    &piece[skip_now..]
+                } else {
+                    &piece[..]
+                };
+                if usable.is_empty() {
                     continue;
                 }
                 let slice = if let Some(cap) = max_to_write {
@@ -5085,9 +5349,9 @@ async fn stream_open_range_to_writer(
                     if rem == 0 {
                         return Ok(true);
                     }
-                    &piece[..piece.len().min(rem)]
+                    &usable[..usable.len().min(rem)]
                 } else {
-                    &piece[..]
+                    usable
                 };
                 if writer.write_all(slice).await.is_err() {
                     return Err("client_closed".to_string());
@@ -5379,31 +5643,37 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 resolved_mime = "audio/webm".to_string();
             }
             let mut total_opt = slice_res.total_opt.or(src.content_length);
-            if total_opt.is_none() && src.prefetched_prefix.is_none() {
-                let mut probe_req = upstream_client
-                    .get(&src.url)
-                    .header("Accept", "*/*")
-                    .header(reqwest::header::RANGE, "bytes=0-0")
-                    .timeout(Duration::from_millis(800));
-                if let Some(ref ua) = src.user_agent {
-                    probe_req = probe_req.header("User-Agent", ua);
-                }
-                if src.attach_web_origin {
-                    probe_req = probe_req
-                        .header("Origin", "https://www.youtube.com")
-                        .header("Referer", "https://www.youtube.com/");
-                }
-                if let Ok(probe_resp) = probe_req.send().await {
-                    if let Some(cr) = probe_resp
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|v| v.to_str().ok())
-                    {
-                        if let Some(slash_idx) = cr.rfind('/') {
-                            if let Ok(t) = cr[slash_idx + 1..].trim().parse::<u64>() {
-                                if t > 0 {
-                                    total_opt = Some(t);
+            if total_opt.is_none() {
+                if let Ok(parsed_url) = validate_external_url(&src.url, src.allow_local) {
+                    let mut probe_req = upstream_client
+                        .get(parsed_url)
+                        .header("Accept", "*/*")
+                        .header(reqwest::header::RANGE, "bytes=0-0")
+                        .timeout(Duration::from_millis(1200));
+                    if let Some(ref ua) = src.user_agent {
+                        probe_req = probe_req.header("User-Agent", ua);
+                    }
+                    if src.attach_web_origin {
+                        probe_req = probe_req
+                            .header("Origin", "https://www.youtube.com")
+                            .header("Referer", "https://www.youtube.com/");
+                    }
+                    if let Ok(probe_resp) = probe_req.send().await {
+                        if let Some(cr) = probe_resp
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(slash_idx) = cr.rfind('/') {
+                                if let Ok(t) = cr[slash_idx + 1..].trim().parse::<u64>() {
+                                    if t > 0 {
+                                        total_opt = Some(t);
+                                    }
                                 }
+                            }
+                        } else if probe_resp.status() == reqwest::StatusCode::OK {
+                            if let Some(cl) = probe_resp.content_length().filter(|&n| n > 0) {
+                                total_opt = Some(cl);
                             }
                         }
                     }
@@ -5745,8 +6015,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     let _ = writer.shutdown().await;
                 }
-            } else {
-                let total = total_opt.unwrap_or(first_bytes.len() as u64);
+            } else if let Some(total) = total_opt {
                 let hdr = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                 );
@@ -5778,6 +6047,96 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             offset += next_res.slice.len() as u64;
                         }
                         _ => break,
+                    }
+                }
+                let _ = writer.shutdown().await;
+            } else {
+                // Full GET without Range header and unknown Content-Length: stream without truncated Content-Length until EOF
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nAccept-Ranges: none\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                );
+                if writer.write_all(hdr.as_bytes()).await.is_err() {
+                    return;
+                }
+                if writer.write_all(&first_bytes).await.is_err() {
+                    return;
+                }
+                let _ = writer.flush().await;
+                let mut ram_buf: Option<Vec<u8>> = if first_bytes.len() <= MAX_AUDIO_BYTES {
+                    Some(first_bytes.clone())
+                } else {
+                    None
+                };
+                let mut clean_eof = false;
+                let mut offset = first_bytes.len() as u64;
+                match stream_open_range_to_writer(
+                    &upstream_client,
+                    &src,
+                    offset,
+                    None,
+                    &mut writer,
+                    &mut ram_buf,
+                    &mut offset,
+                )
+                .await
+                {
+                    Ok(true) => clean_eof = true,
+                    Err(e) if e == "client_closed" => return,
+                    _ => {}
+                }
+                if !clean_eof {
+                    loop {
+                        let next_end = offset + SLICE_SIZE - 1;
+                        match fetch_upstream_slice_with_retry(
+                            &upstream_client,
+                            &src,
+                            &sources,
+                            None,
+                            offset,
+                            next_end,
+                        )
+                        .await
+                        {
+                            Ok(next_res) if !next_res.slice.is_empty() => {
+                                if writer.write_all(&next_res.slice).await.is_err() {
+                                    return;
+                                }
+                                let _ = writer.flush().await;
+                                if let Some(ref mut v) = ram_buf {
+                                    if v.len().saturating_add(next_res.slice.len()) <= MAX_AUDIO_BYTES {
+                                        v.extend_from_slice(&next_res.slice);
+                                    } else {
+                                        ram_buf = None;
+                                    }
+                                }
+                                offset += next_res.slice.len() as u64;
+                            }
+                            Ok(_) => {
+                                clean_eof = true;
+                                break;
+                            }
+                            Err(err_msg) if err_msg.contains("416") || err_msg.contains("EOF") => {
+                                clean_eof = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                if clean_eof {
+                    if let Some(full_bytes) = ram_buf {
+                        if is_complete_audio_container(&full_bytes) {
+                            upsert_stream_registry(
+                                track_id,
+                                CachedStreamEntry::Bytes {
+                                    data: Arc::new(full_bytes),
+                                    mime_type: resolved_mime,
+                                    provider,
+                                    created_ms: now_millis(),
+                                },
+                            )
+                            .await;
+                        }
                     }
                 }
                 let _ = writer.shutdown().await;
@@ -5963,6 +6322,8 @@ pub async fn vault_prewarm_stream(
     title: Option<String>,
     artist: Option<String>,
     is_audio: Option<bool>,
+    proxy_url: Option<String>,
+    proxy_mode: Option<String>,
 ) -> Result<(), String> {
     let id = validate_id(&track_id)?;
 
@@ -6015,6 +6376,8 @@ pub async fn vault_prewarm_stream(
             title,
             artist,
             is_audio,
+            proxy_url,
+            proxy_mode,
         )
         .await;
         let _ = tx.send(Some(res));
@@ -6041,6 +6404,8 @@ pub async fn vault_resolve_stream_info(
     title: Option<String>,
     artist: Option<String>,
     is_audio: Option<bool>,
+    proxy_url: Option<String>,
+    proxy_mode: Option<String>,
 ) -> Result<NativeStreamInfoResult, String> {
     let preload_mode = is_preload.unwrap_or(false);
     let active_seq = if preload_mode {
@@ -6096,6 +6461,8 @@ pub async fn vault_resolve_stream_info(
         title,
         artist,
         is_audio,
+        proxy_url,
+        proxy_mode,
     )
     .await
 }
@@ -6111,6 +6478,8 @@ async fn resolve_stream_info_internal(
     title: Option<String>,
     artist: Option<String>,
     is_audio: Option<bool>,
+    proxy_url: Option<String>,
+    proxy_mode: Option<String>,
 ) -> Result<NativeStreamInfoResult, String> {
     let id = validate_id(&track_id)?;
     if is_resolve_superseded(active_seq) {
@@ -6192,9 +6561,17 @@ async fn resolve_stream_info_internal(
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
     let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
-    let probe_client = get_cached_standard_client(8).await?;
-    let api_client = get_cached_standard_client(8).await?;
-    let mirror_client = get_cached_standard_client(4).await?;
+    let valid_proxy = proxy_url
+        .as_deref()
+        .and_then(|raw| validate_proxy_base_url(raw).ok());
+    let mode_val = if valid_proxy.is_some() {
+        normalize_proxy_mode(proxy_mode.as_deref())
+    } else {
+        "off"
+    };
+    let probe_client = get_cached_standard_client(10).await?;
+    let api_client = get_cached_standard_client(10).await?;
+    let mirror_client = get_cached_standard_client(6).await?;
 
     let source_id = resolve_official_audio_id_cached(
         &api_client,
@@ -6271,9 +6648,14 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered concurrent race: top 5 Innertube clients launch at 0ms; remaining clients & mirrors stagger by 120ms
+    // 4. Staggered concurrent race: top Innertube clients (and Proxy Server when set) + mirrors + yt-dlp
     let it_count = it_profiles.len();
-    let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
+    let has_proxy = valid_proxy.is_some() && mode_val != "off";
+    let total_tasks = it_count
+        + piped_nodes.len()
+        + inv_nodes.len()
+        + usize::from(allow_download_rescue)
+        + usize::from(has_proxy);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
         Result<(CachedStreamEntry, String, String), (bool, String)>,
     >(total_tasks.max(4));
@@ -6283,6 +6665,35 @@ async fn resolve_stream_info_internal(
     } else {
         120
     };
+
+    if let Some(ref pbase) = valid_proxy {
+        if mode_val != "off" {
+            let pbase_owned = pbase.clone();
+            let ac = api_client.clone();
+            let pc = probe_client.clone();
+            let tid = sid.to_string();
+            let preset_c = preset_val.clone();
+            let tx_c = race_tx.clone();
+            let proxy_delay_ms = if mode_val == "prefer" || force_fb || in_it_cooldown || it_count == 0 {
+                0
+            } else {
+                1400
+            };
+            race_handles.push(tokio::spawn(async move {
+                if proxy_delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(proxy_delay_ms)).await;
+                }
+                match resolve_via_proxy_server(&ac, &pc, &pbase_owned, &tid, &preset_c, force_fb).await {
+                    Ok(ok) => {
+                        let _ = tx_c.send(Ok(ok)).await;
+                    }
+                    Err(e) => {
+                        let _ = tx_c.send(Err((false, e))).await;
+                    }
+                }
+            }));
+        }
+    }
 
     for (idx, profile) in it_profiles.into_iter().enumerate() {
         let ac = api_client.clone();
@@ -6359,7 +6770,7 @@ async fn resolve_stream_info_internal(
                 tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
             }
             if let Ok(Some((_, cands))) = tokio::time::timeout(
-                Duration::from_millis(2200),
+                Duration::from_millis(4000),
                 probe_piped_node(&mc, node, &tid, &q),
             )
             .await
@@ -6412,7 +6823,7 @@ async fn resolve_stream_info_internal(
                 tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
             }
             let candidates = match tokio::time::timeout(
-                Duration::from_millis(2200),
+                Duration::from_millis(4000),
                 probe_invidious_node(&mc, inv_node, &tid, &q),
             )
             .await
@@ -6508,8 +6919,8 @@ async fn resolve_stream_info_internal(
     let mut fast_aborted = false;
     let mut superseded = false;
     let race_start = tokio::time::Instant::now();
-    let fast_deadline = race_start + Duration::from_secs(if allow_download_rescue { 12 } else { 8 });
-    let yt_total_deadline = race_start + Duration::from_secs(if allow_download_rescue { 20 } else { 8 });
+    let fast_deadline = race_start + Duration::from_secs(if allow_download_rescue { 14 } else { 9 });
+    let yt_total_deadline = race_start + Duration::from_secs(if allow_download_rescue { 24 } else { 9 });
 
     loop {
         if is_resolve_superseded(active_seq) {
@@ -6645,6 +7056,8 @@ pub async fn vault_fetch_stream_blob(
     title: Option<String>,
     artist: Option<String>,
     is_audio: Option<bool>,
+    proxy_url: Option<String>,
+    proxy_mode: Option<String>,
 ) -> Result<ReadAudioResult, String> {
     let id = validate_id(&track_id)?;
     let force_fb = force_fallback.unwrap_or(false);
@@ -6729,7 +7142,42 @@ pub async fn vault_fetch_stream_blob(
         }
     }
 
-    // 3. Re-resolve stream endpoints (force_fallback runs all extractors + yt-dlp + Invidious) without bumping playback seq
+    // 3. Re-resolve stream endpoints (force_fallback runs all extractors + yt-dlp + Invidious + optional proxy) without bumping playback seq
+    let valid_proxy = proxy_url
+        .as_deref()
+        .and_then(|raw| validate_proxy_base_url(raw).ok());
+    let mode_val = if valid_proxy.is_some() {
+        normalize_proxy_mode(proxy_mode.as_deref())
+    } else {
+        "off"
+    };
+
+    if mode_val == "prefer" {
+        if let Some(ref pbase) = valid_proxy {
+            let dl_client = get_cached_standard_client(45).await?;
+            let preset_val = preset.clone().unwrap_or_else(|| "auto".to_string());
+            match download_via_proxy_server(&dl_client, pbase, id, &preset_val, force_fb).await {
+                Ok((bytes, mime, provider)) => {
+                    upsert_stream_registry(
+                        id,
+                        CachedStreamEntry::Bytes {
+                            data: Arc::new(bytes.clone()),
+                            mime_type: mime.clone(),
+                            provider,
+                            created_ms: now_millis(),
+                        },
+                    )
+                    .await;
+                    return Ok(ReadAudioResult {
+                        base64: B64.encode(bytes),
+                        mime_type: mime,
+                    });
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
     let resolve_res = resolve_stream_info_internal(
         id.to_string(),
         preset.clone(),
@@ -6740,6 +7188,8 @@ pub async fn vault_fetch_stream_blob(
         title,
         artist,
         is_audio,
+        proxy_url,
+        proxy_mode,
     )
     .await;
     if let Err(ref e) = resolve_res {
@@ -6800,7 +7250,33 @@ pub async fn vault_fetch_stream_blob(
         }
     }
 
-    // 4. Final fallback if Remote sources failed full download (skip redundant retry if resolve already exhausted Wave 2 + yt-dlp)
+    // 4. Final fallback: Proxy Server download (if configured) then yt-dlp
+    if mode_val != "off" && mode_val != "prefer" {
+        if let Some(ref pbase) = valid_proxy {
+            let dl_client = get_cached_standard_client(45).await?;
+            let preset_val = preset.clone().unwrap_or_else(|| "auto".to_string());
+            match download_via_proxy_server(&dl_client, pbase, id, &preset_val, true).await {
+                Ok((bytes, mime, provider)) => {
+                    upsert_stream_registry(
+                        id,
+                        CachedStreamEntry::Bytes {
+                            data: Arc::new(bytes.clone()),
+                            mime_type: mime.clone(),
+                            provider,
+                            created_ms: now_millis(),
+                        },
+                    )
+                    .await;
+                    return Ok(ReadAudioResult {
+                        base64: B64.encode(bytes),
+                        mime_type: mime,
+                    });
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
     if resolve_res.is_ok() {
         let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
         let yt_setup_client = build_binary_download_client()?;
