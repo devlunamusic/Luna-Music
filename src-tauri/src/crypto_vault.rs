@@ -9730,7 +9730,7 @@ fn build_google_oauth_bridge_html(firebase_config_json: &str, nonce: &str) -> St
     let safe_config = firebase_config_json.replace('<', "\\u003c");
     let safe_nonce = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        r#"<!doctype html>
+        r####"<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -9973,7 +9973,7 @@ fn build_google_oauth_bridge_html(firebase_config_json: &str, nonce: &str) -> St
     }});
   </script>
 </body>
-</html>"#
+</html>"####
     )
 }
 
@@ -10164,20 +10164,16 @@ fn spawn_system_browser(url: &str) -> Result<(), String> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        if std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok()
-        {
+        let mut cmd = std::process::Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if cmd.spawn().is_ok() {
             return Ok(());
         }
-        if std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .is_ok()
-        {
+        let mut fallback = std::process::Command::new("cmd");
+        fallback.args(["/C", "start", "", url]);
+        fallback.creation_flags(CREATE_NO_WINDOW);
+        if fallback.spawn().is_ok() {
             return Ok(());
         }
         return Err("Unable to open default browser on Windows".to_string());
@@ -10310,7 +10306,8 @@ pub async fn vault_start_google_oauth(
                     break;
                 }
                 res = shutdown_rx.changed() => {
-                    if res.is_err() || *shutdown_rx.borrow() {
+                    let stopped = res.is_err() || *shutdown_rx.borrow();
+                    if stopped {
                         break;
                     }
                 }
@@ -10419,35 +10416,35 @@ pub async fn vault_open_external_url(
         None
     };
 
-    let target_url = if let Some(ref sess) = session {
-        sess.auth_url.as_str()
+    let target_url: String = if let Some(ref sess) = session {
+        sess.auth_url.clone()
     } else {
-        trimmed_url.as_str()
+        trimmed_url
     };
 
     if prefer_in_app.unwrap_or(false) {
         if let Some(ref sess) = session {
             if let Some(existing_label) = sess.window_label.lock().await.clone() {
-                return open_oauth_webview_window(&app, target_url, &existing_label);
+                return open_oauth_webview_window(&app, &target_url, &existing_label);
             }
         }
         let seq = GOOGLE_OAUTH_WINDOW_SEQ
             .get_or_init(|| AtomicU64::new(1))
             .fetch_add(1, Ordering::Relaxed);
         let label = format!("luna-google-auth-{seq}");
-        open_oauth_webview_window(&app, target_url, &label)?;
+        open_oauth_webview_window(&app, &target_url, &label)?;
         if let Some(ref sess) = session {
             *sess.window_label.lock().await = Some(label);
         }
         return Ok(());
     }
 
-    if spawn_system_browser(target_url).is_err() {
+    if spawn_system_browser(&target_url).is_err() {
         let seq = GOOGLE_OAUTH_WINDOW_SEQ
             .get_or_init(|| AtomicU64::new(1))
             .fetch_add(1, Ordering::Relaxed);
         let label = format!("luna-google-auth-{seq}");
-        open_oauth_webview_window(&app, target_url, &label)?;
+        open_oauth_webview_window(&app, &target_url, &label)?;
         if let Some(ref sess) = session {
             *sess.window_label.lock().await = Some(label);
         }
