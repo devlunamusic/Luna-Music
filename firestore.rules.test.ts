@@ -127,4 +127,20 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenScenario[] = [
     auth: { uid: 'userB', email_verified: true },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 13,
+    name: 'Unverified user reading another emailAccounts record',
+    operation: 'get',
+    path: '/emailAccounts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    auth: { uid: 'userB', email_verified: false },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 14,
+    name: 'Listing emailAccounts collection',
+    operation: 'list',
+    path: '/emailAccounts',
+    auth: { uid: 'userA', email_verified: true },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

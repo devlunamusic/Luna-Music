@@ -18,9 +18,9 @@ const PLAYLIST_ID_RE = /^[a-zA-Z0-9_-]{2,128}$/;
 
 const PIPED_ALLOWLIST: Record<string, string> = {
   auto: '',
+  piped_private: 'https://api.piped.private.coffee',
   piped_kavin: 'https://pipedapi.kavin.rocks',
   piped_adminforge: 'https://pipedapi.adminforge.de',
-  piped_private: 'https://api.piped.private.coffee',
 };
 
 export interface NormalizedTrack {
@@ -855,9 +855,11 @@ async function resolveViaServerYtdlp(
   }
 
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
-  const fastJsArgs = process.execPath ? ['--js-runtimes', `node:${process.execPath}`] : [];
+  const fastJsArgs = process.execPath
+    ? ['--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github']
+    : [];
   const formatSelector =
-    'bestaudio[ext=m4a][protocol^=http]/bestaudio[ext=webm][protocol^=http]/bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio';
+    'bestaudio[vcodec=none][ext=m4a][protocol^=http]/bestaudio[vcodec=none][ext=webm][protocol^=http]/bestaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none][ext=webm]/bestaudio[vcodec=none]';
 
   const isBotBlocked = (err: unknown): boolean => {
     if (!err || typeof err !== 'object') return false;
@@ -872,8 +874,9 @@ async function resolveViaServerYtdlp(
   };
 
   if (!preferBufferedAudio) {
-    // Fast non-blocking check via android_vr only (falls through straight to embed if cloud IP is challenged)
+    // Fast non-blocking URL check using Node JS runtime / multi-client extraction (no file download)
     try {
+      const clientArgs = fastJsArgs.length > 0 ? [] : ['--extractor-args', 'youtube:player_client=tv_simply,web_embedded,mweb,android_vr'];
       const { stdout } = await execFileAsync(
         runner.cmd,
         [
@@ -882,16 +885,15 @@ async function resolveViaServerYtdlp(
           '--no-warnings',
           '-4',
           '--socket-timeout',
-          '4',
+          '5',
           ...fastJsArgs,
-          '--extractor-args',
-          'youtube:player_client=android_vr',
+          ...clientArgs,
           '-f',
           formatSelector,
           '--dump-single-json',
           watchUrl,
         ],
-        { timeout: 4500, maxBuffer: 8 * 1024 * 1024 }
+        { timeout: 8500, maxBuffer: 8 * 1024 * 1024 }
       );
       const parsed = JSON.parse(stdout) as {
         title?: string;
@@ -902,18 +904,24 @@ async function resolveViaServerYtdlp(
         url?: string;
         ext?: string;
         abr?: number;
+        vcodec?: string;
+        acodec?: string;
         http_headers?: Record<string, string>;
-        requested_formats?: Array<{ url?: string; ext?: string; abr?: number }>;
+        requested_formats?: Array<{ url?: string; ext?: string; abr?: number; vcodec?: string; acodec?: string }>;
       };
-      const audioFmt =
-        parsed.requested_formats?.find((f) => f.url && f.ext !== 'mp4') ||
-        parsed.requested_formats?.[0];
-      const targetUrl = parsed.url || audioFmt?.url;
+      const topIsAudioOnly =
+        Boolean(parsed.url) &&
+        (!parsed.vcodec || parsed.vcodec === 'none') &&
+        parsed.acodec !== 'none';
+      const audioFmt = parsed.requested_formats?.find(
+        (f) => f.url && (!f.vcodec || f.vcodec === 'none') && f.acodec !== 'none'
+      );
+      const targetUrl = topIsAudioOnly ? parsed.url : audioFmt?.url;
       const ua = parsed.http_headers?.['User-Agent'];
       if (
         targetUrl &&
         isAllowedUpstreamAudioUrl(targetUrl, null) &&
-        (await probeUpstreamAudioCandidate(targetUrl, ua, false, 2200))
+        (await probeUpstreamAudioCandidate(targetUrl, ua, false, 2500))
       ) {
         const ext = (parsed.ext || audioFmt?.ext || '').toLowerCase();
         const mimeType = ext === 'webm' || ext === 'opus' ? 'audio/webm' : 'audio/mp4';
@@ -932,7 +940,7 @@ async function resolveViaServerYtdlp(
         };
       }
     } catch {
-      // return null fast so playback falls back to audio-only embed without hanging
+      // fall through cleanly without hanging
     }
     return null;
   }
@@ -949,8 +957,8 @@ async function resolveViaServerYtdlp(
   try {
     fs.mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
     const downloadAttempts: string[][] = [
-      ['--extractor-args', 'youtube:player_client=android_vr'],
-      ['--extractor-args', 'youtube:player_client=web_embedded,web,mweb,tv_simply'],
+      ...(fastJsArgs.length > 0 ? [[]] : []),
+      ['--extractor-args', 'youtube:player_client=tv_simply,web_embedded,mweb,android_vr'],
     ];
 
     const outTpl = path.join(tmpDir, `${videoId}.%(ext)s`);
@@ -968,7 +976,7 @@ async function resolveViaServerYtdlp(
             '--write-info-json',
             '-4',
             '--socket-timeout',
-            '12',
+            '8',
             '--max-filesize',
             '48M',
             ...fastJsArgs,
@@ -979,7 +987,7 @@ async function resolveViaServerYtdlp(
             outTpl,
             watchUrl,
           ],
-          { timeout: 45000, maxBuffer: 4 * 1024 * 1024 }
+          { timeout: 24000, maxBuffer: 4 * 1024 * 1024 }
         );
 
         const infoJsonPath = path.join(tmpDir, `${videoId}.info.json`);
@@ -1007,14 +1015,30 @@ async function resolveViaServerYtdlp(
 
         const files = fs
           .readdirSync(tmpDir)
-          .filter(
-            (name) =>
-              !name.endsWith('.part') &&
-              !name.endsWith('.ytdl') &&
-              !name.endsWith('.json') &&
-              !name.endsWith('.temp') &&
-              !name.endsWith('.txt')
-          );
+          .filter((name) => {
+            const lower = name.toLowerCase();
+            return (
+              !lower.endsWith('.part') &&
+              !lower.endsWith('.ytdl') &&
+              !lower.endsWith('.json') &&
+              !lower.endsWith('.temp') &&
+              !lower.endsWith('.txt') &&
+              !lower.endsWith('.mp4') &&
+              !lower.endsWith('.mkv') &&
+              !lower.endsWith('.ts') &&
+              !lower.endsWith('.avi') &&
+              !lower.endsWith('.mov') &&
+              !lower.endsWith('.flv') &&
+              (lower.endsWith('.m4a') ||
+                lower.endsWith('.webm') ||
+                lower.endsWith('.opus') ||
+                lower.endsWith('.ogg') ||
+                lower.endsWith('.mp3') ||
+                lower.endsWith('.aac') ||
+                lower.endsWith('.flac') ||
+                lower.endsWith('.weba'))
+            );
+          });
         for (const fileName of files) {
           const fullPath = path.join(tmpDir, fileName);
           const stat = fs.statSync(fullPath);
@@ -1101,7 +1125,7 @@ async function probeUpstreamAudioCandidate(
   try {
     const headers: Record<string, string> = {
       Accept: '*/*',
-      Range: 'bytes=0-65535',
+      Range: 'bytes=0-16383',
       'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
     };
     if (attachWebOrigin) {
@@ -1134,6 +1158,8 @@ async function resolveNewpipeStreamUncached(
   forceFallback = false
 ): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
+  const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
+  const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
   const candidates: Array<{ name: string; url: string; withKey: boolean }> = [];
 
   if (configuredBase) {
@@ -1157,9 +1183,10 @@ async function resolveNewpipeStreamUncached(
   };
 
   const candidateTasks = candidates.map(async (node) => {
-    const resp = await fetch(`${node.url}/streams/${videoId}`, {
+    const endpoint = `${node.url}/streams/${videoId}${node.withKey ? keyQuery : ''}`;
+    const resp = await fetch(endpoint, {
       headers: node.withKey ? buildNewpipeHeaders() : { Accept: 'application/json' },
-      signal: AbortSignal.timeout(1200),
+      signal: AbortSignal.timeout(1800),
     });
     if (!resp.ok) throw new Error('Candidate failed');
     const json = (await resp.json()) as {
@@ -1304,26 +1331,10 @@ async function resolveNewpipeStreamUncached(
       },
     },
     {
-      name: 'ytm_ios',
-      id: '5',
-      version: '20.11.6',
-      ua: 'com.google.ios.youtube/20.11.6 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)',
-      useMusicHost: true,
-      client: {
-        clientName: 'IOS',
-        clientVersion: '20.11.6',
-        deviceMake: 'Apple',
-        deviceModel: 'iPhone16,2',
-        osName: 'iPhone',
-        osVersion: '18.3.2.22D82',
-      },
-    },
-    {
-      name: 'ytm_android',
+      name: 'innertube_android',
       id: '3',
       version: '20.10.38',
       ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14)',
-      useMusicHost: true,
       client: {
         clientName: 'ANDROID',
         clientVersion: '20.10.38',
@@ -1339,9 +1350,8 @@ async function resolveNewpipeStreamUncached(
   // Race direct Innertube clients AND public Piped/Invidious nodes together cleanly
   const publicPipedNodes = [
     'https://api.piped.private.coffee',
-    'https://pipedapi.ducks.party',
-    'https://pipedapi.adminforge.de',
     'https://pipedapi.kavin.rocks',
+    'https://pipedapi.ducks.party',
   ].filter((u) => !candidates.some((c) => c.url === u));
 
   const publicInvidiousNodes = [
@@ -1627,7 +1637,7 @@ async function resolveNewpipeStreamUncached(
       const fastWinner = await Promise.race([
         Promise.any(allDirectTasks),
         new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), forceFallback ? 15000 : 4500)
+          setTimeout(() => resolve(null), forceFallback ? 18000 : 8500)
         ),
       ]);
       if (fastWinner?.audioUrl) {
@@ -3937,7 +3947,7 @@ async function createApp() {
           try {
             const resp = await fetch(candidate.url, {
               headers: upstreamHeaders,
-              signal: AbortSignal.timeout(45000),
+              signal: AbortSignal.timeout(25000),
             });
             if (resp.ok || resp.status === 206) {
               upstream = resp;
@@ -3987,8 +3997,8 @@ async function createApp() {
         return res.end();
       }
 
-      // Full-track download without Range header: probe first 512 KB and stream remaining 1 MB chunks to avoid YouTube un-ranged throttling
-      const PROBE_END = 524_287;
+      // Full-track download without Range header: probe first 128 KB and stream remaining chunks fast
+      const PROBE_END = 131_071;
       let matchedCandidate: ResolvedStreamCandidate | null = null;
       let probeResp: globalThis.Response | null = null;
       let lastStatus = 502;
@@ -4000,7 +4010,7 @@ async function createApp() {
               'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
               Range: `bytes=0-${PROBE_END}`,
             },
-            signal: AbortSignal.timeout(20000),
+            signal: AbortSignal.timeout(12000),
           });
           if (resp.ok || resp.status === 206) {
             matchedCandidate = candidate;
@@ -4044,14 +4054,14 @@ async function createApp() {
         while (offset < rangeMeta.total && !clientClosed) {
           const chunkEnd = Math.min(offset + CHUNK_BYTES - 1, rangeMeta.total - 1);
           let chunkBuf: Buffer | null = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
+          for (let attempt = 0; attempt < 2; attempt++) {
             try {
               const chunkResp = await fetch(matchedCandidate.url, {
                 headers: {
                   'User-Agent': matchedCandidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
                   Range: `bytes=${offset}-${chunkEnd}`,
                 },
-                signal: AbortSignal.timeout(20000),
+                signal: AbortSignal.timeout(12000),
               });
               if (!chunkResp.ok && chunkResp.status !== 206) {
                 await chunkResp.body?.cancel().catch(() => {});

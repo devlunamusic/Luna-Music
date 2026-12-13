@@ -140,7 +140,6 @@ export interface AppSettings {
   offlineMode: boolean;
   audioQuality: 'best' | 'balanced' | 'saver';
   downloadQuality?: 'best' | 'balanced' | 'saver';
-  skipSilence?: boolean;
   autoMix?: boolean;
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';

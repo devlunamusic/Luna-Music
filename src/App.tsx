@@ -22,8 +22,10 @@ import {
   db,
   disableNetwork,
   enableNetwork,
+  isFirestoreInternalAssertionError,
   isFirestoreOfflineError,
   onAuthStateChanged,
+  recoverFirestoreClient,
   signOut,
   testConnection,
   type User,
@@ -36,6 +38,7 @@ import {
   deletePlaylistInCloud,
   ensureUserProfile,
   FirestoreOfflineError,
+  getCachedCanonicalUid,
   loadProfileStatsFromCloud,
   loadSubscribedArtistsFromCloud,
   loadUserAccountData,
@@ -49,6 +52,7 @@ import {
   saveLikedTrackToCloud,
   saveSubscribedArtistToCloud,
   removeSubscribedArtistFromCloud,
+  setCachedCanonicalUid,
   subscribeLikedTracksFromCloud,
   syncLocalUserDataToCloud,
 } from './lib/userDataService';
@@ -122,7 +126,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   offlineMode: false,
   audioQuality: 'best',
   downloadQuality: 'best',
-  skipSilence: true,
   autoMix: false,
   audioNormalization: true,
   instancePreset: 'auto',
@@ -604,6 +607,8 @@ export default function App() {
   const mainScrollRef = useRef<HTMLElement | null>(null);
 
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [canonicalUid, setCanonicalUid] = useState<string | null>(null);
+  const [, setProfileVersion] = useState(0);
   const [authReady, setAuthReady] = useState(false);
   const [loadedScope, setLoadedScope] = useState<string | null>(null);
 
@@ -730,8 +735,9 @@ export default function App() {
   currentUserRef.current = currentUser;
 
   const effectiveOffline = !browserOnline || settings.offlineMode;
-  const storageScope = getVaultScope(currentUser?.uid);
-  const cloudUid = !effectiveOffline && currentUser ? currentUser.uid : null;
+  const effectiveAccountUid = canonicalUid || currentUser?.uid;
+  const storageScope = getVaultScope(effectiveAccountUid);
+  const cloudUid = !effectiveOffline && effectiveAccountUid ? effectiveAccountUid : null;
 
   const trackPlayCallbackRef = useRef<(track: Track) => void>(() => {});
   const handlePlayerTrackStart = useCallback((track: Track) => {
@@ -882,6 +888,21 @@ export default function App() {
   }, []);
 
   const permissionNoticeShownRef = useRef(false);
+  const networkDisabledRef = useRef(false);
+  const [firestoreRecoveryGen, setFirestoreRecoveryGen] = useState(0);
+  const firestoreRecoveryAttemptsRef = useRef(0);
+
+  const triggerFirestoreRecovery = useCallback((err: unknown): boolean => {
+    if (!isFirestoreInternalAssertionError(err)) return false;
+    void recoverFirestoreClient().then(() => {
+      if (firestoreRecoveryAttemptsRef.current < 2) {
+        firestoreRecoveryAttemptsRef.current += 1;
+        setFirestoreRecoveryGen((g) => g + 1);
+      }
+    });
+    return true;
+  }, []);
+
   const markPendingCloudSync = useCallback((scope: string) => {
     try {
       localStorage.setItem(`pending_cloud_sync_${scope}`, '1');
@@ -890,22 +911,28 @@ export default function App() {
     }
   }, []);
 
-  const reportCloudError = useCallback((err: unknown) => {
-    if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
-      return;
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    console.error('Cloud sync failed:', err);
-    if (
-      !permissionNoticeShownRef.current &&
-      /missing or insufficient permissions|permission-denied/i.test(msg)
-    ) {
-      permissionNoticeShownRef.current = true;
-      setNotice(
-        'Cloud database sync blocked by Firestore permissions in dev-lunamusic. Publish updated Firestore Rules to sync liked songs, playlists & listening stats.'
-      );
-    }
-  }, []);
+  const reportCloudError = useCallback(
+    (err: unknown) => {
+      if (err instanceof FirestoreOfflineError || isFirestoreOfflineError(err)) {
+        return;
+      }
+      if (triggerFirestoreRecovery(err) && firestoreRecoveryAttemptsRef.current < 2) {
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Cloud sync failed:', err);
+      if (
+        !permissionNoticeShownRef.current &&
+        /missing or insufficient permissions|permission-denied/i.test(msg)
+      ) {
+        permissionNoticeShownRef.current = true;
+        setNotice(
+          'Cloud database sync blocked by Firestore permissions in dev-lunamusic. Publish updated Firestore Rules to sync liked songs, playlists & listening stats.'
+        );
+      }
+    },
+    [triggerFirestoreRecovery]
+  );
 
   trackPlayCallbackRef.current = (track: Track) => {
     const playedAt = Date.now();
@@ -928,12 +955,15 @@ export default function App() {
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
-      const nextScope = getVaultScope(user?.uid);
+      const cachedCanonical = user?.uid ? getCachedCanonicalUid(user.uid) : null;
+      const resolvedUid = cachedCanonical || user?.uid || null;
+      const nextScope = getVaultScope(resolvedUid || undefined);
       try {
         localStorage.setItem(LAST_ACTIVE_SCOPE_KEY, nextScope);
       } catch {
         // ignore
       }
+      setCanonicalUid(resolvedUid);
       setCurrentUser(user);
       setAuthReady(true);
     });
@@ -943,12 +973,20 @@ export default function App() {
   useEffect(() => {
     if (!vaultReady) return;
     if (effectiveOffline) {
-      void disableNetwork(db).catch(() => {});
+      if (!networkDisabledRef.current) {
+        networkDisabledRef.current = true;
+        void disableNetwork(db).catch(() => {});
+      }
       return;
     }
-    void enableNetwork(db)
-      .then(() => testConnection())
-      .catch(() => {});
+    if (networkDisabledRef.current) {
+      networkDisabledRef.current = false;
+      void enableNetwork(db)
+        .then(() => testConnection())
+        .catch(() => {});
+    } else {
+      void testConnection();
+    }
   }, [effectiveOffline, vaultReady]);
 
   useEffect(() => {
@@ -1022,6 +1060,7 @@ export default function App() {
   useEffect(() => {
     if (!authReady || !vaultReady) return;
     let active = true;
+    let redirectedScope = false;
     setLoadedScope(null);
     setSelectedPlaylistId(null);
 
@@ -1110,15 +1149,100 @@ export default function App() {
             ? 'google'
             : 'password';
           try {
-            await enableNetwork(db).catch(() => {});
+            let resolvedCanonicalUid = effectiveAccountUid || currentUser.uid;
+            let migratedLocalUid: string | undefined;
             try {
-              await ensureUserProfile(currentUser, provider);
+              const profileRes = await ensureUserProfile(currentUser, provider);
+              if (!active) return;
+              resolvedCanonicalUid = profileRes.canonicalUid;
+              migratedLocalUid = profileRes.migratedFromLocalUid;
+              setCachedCanonicalUid(currentUser.uid, resolvedCanonicalUid);
+              if (
+                profileRes.displayName &&
+                currentUser.displayName !== profileRes.displayName
+              ) {
+                await currentUser.reload().catch(() => {});
+                if (!active) return;
+                setProfileVersion((v) => v + 1);
+              }
+              if (resolvedCanonicalUid !== effectiveAccountUid) {
+                redirectedScope = true;
+                try {
+                  localStorage.setItem(
+                    LAST_ACTIVE_SCOPE_KEY,
+                    getVaultScope(resolvedCanonicalUid)
+                  );
+                } catch {
+                  // ignore
+                }
+                setCanonicalUid(resolvedCanonicalUid);
+                return;
+              }
             } catch (profileErr) {
               reportCloudError(profileErr);
             }
             if (!active) return;
 
-            let cloud = await loadUserAccountData(currentUser.uid);
+            let mergedLocalLiked = localLiked;
+            let mergedLocalPlaylists = localPlaylists;
+            let mergedLocalArtists = localArtists;
+            let mergedLocalStats = localStats;
+            let mergedLocalSearches = localSearches;
+            let hadMigratedLocalData = false;
+
+            if (migratedLocalUid && migratedLocalUid !== resolvedCanonicalUid) {
+              const oldScope = getVaultScope(migratedLocalUid);
+              const [oldLiked, oldPlaylists, oldArtists, oldStats, oldSearches] = await Promise.all([
+                loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${oldScope}`),
+                loadEncryptedState<UserPlaylist[]>(`user_playlists_${oldScope}`),
+                loadEncryptedState<SubscribedArtist[]>(`subscribed_artists_${oldScope}`),
+                loadEncryptedState<StreamHistoryStat[]>(`stream_stats_${oldScope}`),
+                loadEncryptedState<Track[]>(`recent_searches_${oldScope}`),
+              ]);
+              if (!active) return;
+              if (Array.isArray(oldLiked) && oldLiked.length > 0) {
+                hadMigratedLocalData = true;
+                const map = new Map(mergedLocalLiked.map((e) => [e.track.id, e]));
+                for (const e of oldLiked) {
+                  if (e?.track?.id && !map.has(e.track.id)) map.set(e.track.id, e);
+                }
+                mergedLocalLiked = Array.from(map.values());
+              }
+              if (Array.isArray(oldPlaylists) && oldPlaylists.length > 0) {
+                hadMigratedLocalData = true;
+                const map = new Map(mergedLocalPlaylists.map((p) => [p.id, p]));
+                for (const p of oldPlaylists) {
+                  if (p?.id && !map.has(p.id)) map.set(p.id, p);
+                }
+                mergedLocalPlaylists = Array.from(map.values());
+              }
+              if (Array.isArray(oldArtists) && oldArtists.length > 0) {
+                hadMigratedLocalData = true;
+                const map = new Map(mergedLocalArtists.map((a) => [a.id, a]));
+                for (const a of oldArtists) {
+                  if (a?.id && !map.has(a.id)) map.set(a.id, a);
+                }
+                mergedLocalArtists = Array.from(map.values());
+              }
+              if (Array.isArray(oldStats) && oldStats.length > 0) {
+                hadMigratedLocalData = true;
+                const map = new Map(mergedLocalStats.map((s) => [s.track.id, s]));
+                for (const s of oldStats) {
+                  if (s?.track?.id && !map.has(s.track.id)) map.set(s.track.id, s);
+                }
+                mergedLocalStats = Array.from(map.values());
+              }
+              if (Array.isArray(oldSearches) && oldSearches.length > 0) {
+                hadMigratedLocalData = true;
+                const map = new Map(mergedLocalSearches.map((t) => [t.id, t]));
+                for (const t of oldSearches) {
+                  if (t?.id && !map.has(t.id)) map.set(t.id, t);
+                }
+                mergedLocalSearches = Array.from(map.values());
+              }
+            }
+
+            let cloud = await loadUserAccountData(resolvedCanonicalUid);
             if (!active) return;
 
             const pendingLikesAtStart = readPendingLikes(storageScope);
@@ -1128,12 +1252,12 @@ export default function App() {
 
             // Include any pending likes or unsynced local liked entries
             const localLikedToMergeMap = new Map<string, LikedTrackEntry>();
-            for (const entry of localLiked) {
+            for (const entry of mergedLocalLiked) {
               const safeId = trySanitizeTrackId(entry.track.id);
               const isUnsyncedLocal =
                 knownCloudIds === null ||
                 (!knownCloudIds.has(entry.track.id) && !knownCloudIds.has(safeId));
-              if (!cloudLikedIds.has(safeId) && isUnsyncedLocal) {
+              if (!cloudLikedIds.has(safeId) && (isUnsyncedLocal || hadMigratedLocalData)) {
                 localLikedToMergeMap.set(safeId, entry);
               }
             }
@@ -1148,35 +1272,39 @@ export default function App() {
             }
             const candidateLocalLiked = Array.from(localLikedToMergeMap.values());
 
-            let shouldMergeLocal = false;
+            let shouldMergeLocal = hadMigratedLocalData;
             try {
               shouldMergeLocal =
+                shouldMergeLocal ||
                 localStorage.getItem(`pending_cloud_sync_${storageScope}`) === '1' ||
                 localStorage.getItem(`cloud_synced_once_${storageScope}`) !== '1' ||
                 candidateLocalLiked.length > 0 ||
                 pendingUnlikesAtStart.length > 0;
             } catch {
-              shouldMergeLocal = candidateLocalLiked.length > 0 || pendingUnlikesAtStart.length > 0;
+              shouldMergeLocal =
+                shouldMergeLocal ||
+                candidateLocalLiked.length > 0 ||
+                pendingUnlikesAtStart.length > 0;
             }
 
             if (
               shouldMergeLocal &&
               (candidateLocalLiked.length > 0 ||
                 pendingUnlikesAtStart.length > 0 ||
-                localPlaylists.length > 0 ||
-                localArtists.length > 0 ||
-                localStats.length > 0 ||
-                localSearches.length > 0)
+                mergedLocalPlaylists.length > 0 ||
+                mergedLocalArtists.length > 0 ||
+                mergedLocalStats.length > 0 ||
+                mergedLocalSearches.length > 0)
             ) {
               cloud = await syncLocalUserDataToCloud(
-                currentUser.uid,
+                resolvedCanonicalUid,
                 {
                   likedEntries: candidateLocalLiked,
                   pendingUnlikeTrackIds: pendingUnlikesAtStart,
-                  playlists: localPlaylists,
-                  subscribedArtists: localArtists,
-                  streamStats: localStats,
-                  recentSearches: localSearches,
+                  playlists: mergedLocalPlaylists,
+                  subscribedArtists: mergedLocalArtists,
+                  streamStats: mergedLocalStats,
+                  recentSearches: mergedLocalSearches,
                 },
                 cloud
               );
@@ -1275,7 +1403,7 @@ export default function App() {
           }
         }
       } finally {
-        if (active) {
+        if (active && !redirectedScope) {
           setLoadedScope(storageScope);
           void refreshVaultStats();
         }
@@ -1288,6 +1416,7 @@ export default function App() {
   }, [
     authReady,
     currentUser,
+    effectiveAccountUid,
     effectiveOffline,
     refreshVaultStats,
     reportCloudError,
@@ -1713,6 +1842,7 @@ export default function App() {
       cloudUid,
       (cloudLiked) => {
         if (!active) return;
+        firestoreRecoveryAttemptsRef.current = 0;
         writeKnownCloudLikedIds(
           storageScope,
           cloudLiked.map((e) => trySanitizeTrackId(e.track.id))
@@ -1731,7 +1861,15 @@ export default function App() {
       active = false;
       unsubscribe();
     };
-  }, [cloudUid, effectiveOffline, flushPendingLikedSync, loadedScope, reportCloudError, storageScope]);
+  }, [
+    cloudUid,
+    effectiveOffline,
+    firestoreRecoveryGen,
+    flushPendingLikedSync,
+    loadedScope,
+    reportCloudError,
+    storageScope,
+  ]);
 
   useEffect(() => {
     if (activePage !== 'liked' || !cloudUid || effectiveOffline || loadedScope !== storageScope) {
@@ -1841,7 +1979,12 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
-          settings.proxyServerUrl
+          settings.proxyServerUrl,
+          {
+            title: track.title,
+            artist: track.artist,
+            isAudio: track.isAudio,
+          }
         );
         if (res.ok && res.encryptedBytes) {
           const mimeType = res.mimeType || 'audio/mp4';
@@ -2674,6 +2817,7 @@ export default function App() {
   }, [refreshVaultStats]);
 
   const handleSignOut = useCallback(async () => {
+    setCanonicalUid(null);
     await signOut(auth);
     await refreshVaultStats();
   }, [refreshVaultStats]);
@@ -2681,17 +2825,18 @@ export default function App() {
   const handleUpdateDisplayName = useCallback(
     async (newName: string) => {
       if (!currentUser) return;
-      try {
-        const { updateProfile } = await import('./lib/firebase');
-        await updateProfile(currentUser, { displayName: newName });
-        setCurrentUser((prev) => (prev ? ({ ...prev, displayName: newName } as User) : null));
-        const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
-          ? 'google'
-          : 'password';
-        await ensureUserProfile(currentUser, provider, newName).catch(() => {});
-      } catch (err) {
-        console.warn('Failed updating display name:', err);
+      const trimmed = newName.trim().slice(0, 120);
+      if (!trimmed) {
+        throw new Error('Display name cannot be empty.');
       }
+      const { updateProfile } = await import('./lib/firebase');
+      await updateProfile(currentUser, { displayName: trimmed });
+      await currentUser.reload().catch(() => {});
+      setProfileVersion((v) => v + 1);
+      const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
+        ? 'google'
+        : 'password';
+      await ensureUserProfile(currentUser, provider, trimmed).catch(() => {});
     },
     [currentUser]
   );
@@ -3318,6 +3463,7 @@ export default function App() {
                     playlistsCount={userPlaylists.length}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     onSignOut={handleSignOut}
+                    onUpdateDisplayName={handleUpdateDisplayName}
                     appVersion={appVersion}
                     updateChecking={updateChecking}
                     availableUpdateVersion={availableUpdate?.version ?? null}

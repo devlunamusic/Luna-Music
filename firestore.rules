@@ -21,6 +21,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isOwnerOrVerifiedSameEmail(userId) {
+      return isOwner(userId) || (
+        isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 320
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.email is string
+        && get(/databases/$(database)/documents/users/$(userId)).data.email.lower() == request.auth.token.email.lower()
+      );
+    }
+
     function isValidId(id) {
       return id is string
         && id.size() >= 1
@@ -28,8 +40,18 @@ service cloud.firestore {
         && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidEmailHash(emailHash) {
+      return emailHash is string
+        && emailHash.size() == 64
+        && emailHash.matches('^[a-f0-9]{64}$');
+    }
+
     function isValidOptionalString(data, field, maxLen) {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalBool(data, field) {
+      return !(field in data) || (data[field] is bool);
     }
 
     function isValidTrackSource(source) {
@@ -65,7 +87,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'authProvider', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'authProvider', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'authProvider', 'hasPassword', 'hasGoogle', 'createdAt', 'updatedAt'])
         && data.uid is string
         && data.uid.size() <= 128
         && data.uid == userId
@@ -79,8 +101,48 @@ service cloud.firestore {
         && data.authProvider is string
         && data.authProvider.size() <= 20
         && data.authProvider in ['google', 'password']
+        && isValidOptionalBool(data, 'hasPassword')
+        && isValidOptionalBool(data, 'hasGoogle')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailAccount(data, emailHash) {
+      return data.keys().hasAll(['emailHash', 'email', 'primaryUid', 'primaryVerified', 'linkedUids', 'displayName', 'hasPassword', 'hasGoogle', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['emailHash', 'email', 'primaryUid', 'primaryVerified', 'linkedUids', 'displayName', 'photoURL', 'hasPassword', 'hasGoogle', 'createdAt', 'updatedAt'])
+        && isValidEmailHash(data.emailHash)
+        && data.emailHash == emailHash
+        && data.email is string
+        && data.email.size() >= 1
+        && data.email.size() <= 320
+        && isValidId(data.primaryUid)
+        && data.primaryVerified is bool
+        && data.linkedUids is list
+        && data.linkedUids.size() >= 1
+        && data.linkedUids.size() <= 10
+        && data.linkedUids[0] is string
+        && data.linkedUids[0].size() <= 128
+        && data.primaryUid in data.linkedUids
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 120
+        && isValidOptionalString(data, 'photoURL', 1000)
+        && data.hasPassword is bool
+        && data.hasGoogle is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function canAccessEmailAccount(data) {
+      return isSignedIn() && (
+        (request.auth.uid in data.linkedUids) ||
+        (
+          request.auth.token.email_verified == true
+          && request.auth.token.email is string
+          && request.auth.token.email.size() <= 320
+          && data.email == request.auth.token.email.lower()
+        )
+      );
     }
 
     function isValidLikedTrack(data, userId, trackId) {
@@ -169,34 +231,79 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    match /emailAccounts/{emailHash} {
+      allow get: if isValidEmailHash(emailHash) && (resource == null || canAccessEmailAccount(existing()));
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidEmailHash(emailHash)
+        && isValidEmailAccount(incoming(), emailHash)
+        && request.auth.token.email is string
+        && request.auth.token.email.size() <= 320
+        && incoming().email == request.auth.token.email.lower()
+        && incoming().primaryUid == request.auth.uid
+        && incoming().primaryVerified == (request.auth.token.email_verified == true)
+        && incoming().linkedUids.size() == 1
+        && incoming().linkedUids[0] == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidEmailHash(emailHash)
+        && canAccessEmailAccount(existing())
+        && isValidEmailAccount(incoming(), emailHash)
+        && incoming().emailHash == existing().emailHash
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['primaryUid', 'primaryVerified', 'linkedUids', 'displayName', 'photoURL', 'hasPassword', 'hasGoogle', 'updatedAt'])
+        && (
+          (
+            incoming().primaryUid == existing().primaryUid
+            && incoming().linkedUids.hasAll(existing().linkedUids)
+            && (!existing().primaryVerified || incoming().primaryVerified == true)
+            && (incoming().primaryVerified == existing().primaryVerified || (request.auth.uid == existing().primaryUid && request.auth.token.email_verified == true && incoming().primaryVerified == true))
+          ) || (
+            !existing().primaryVerified
+            && request.auth.token.email_verified == true
+            && request.auth.token.email is string
+            && request.auth.token.email.size() <= 320
+            && existing().email == request.auth.token.email.lower()
+            && incoming().primaryUid == request.auth.uid
+            && incoming().primaryVerified == true
+            && incoming().linkedUids.size() == 1
+            && incoming().linkedUids[0] == request.auth.uid
+          )
+        );
+      allow delete: if false;
+    }
+
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
+      allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
       allow list: if false;
       allow create: if isOwner(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if isOwner(userId)
+      allow update: if isOwnerOrVerifiedSameEmail(userId)
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'authProvider', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'authProvider', 'hasPassword', 'hasGoogle', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId);
 
       match /likedTracks/{trackId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isOwner(userId) && isValidId(userId);
-        allow create: if isOwner(userId)
+        allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
+        allow create: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidLikedTrack(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
+        allow update: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidLikedTrack(incoming(), userId, trackId)
@@ -205,19 +312,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'likedAt', 'updatedAt']);
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
       }
 
       match /playlists/{playlistId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(playlistId);
-        allow list: if isOwner(userId) && isValidId(userId);
-        allow create: if isOwner(userId)
+        allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(playlistId);
+        allow list: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
+        allow create: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(playlistId)
           && isValidUserPlaylist(incoming(), userId, playlistId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
+        allow update: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(playlistId)
           && isValidUserPlaylist(incoming(), userId, playlistId)
@@ -227,18 +334,18 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'coverImage', 'trackCount', 'sourceType', 'sourcePlaylistId', 'updatedAt']);
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(playlistId);
+        allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(playlistId);
 
         match /tracks/{trackId} {
-          allow get: if isOwner(userId)
+          allow get: if isOwnerOrVerifiedSameEmail(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId));
-          allow list: if isOwner(userId)
+          allow list: if isOwnerOrVerifiedSameEmail(userId)
             && isValidId(userId)
             && isValidId(playlistId);
-          allow create: if isOwner(userId)
+          allow create: if isOwnerOrVerifiedSameEmail(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -247,7 +354,7 @@ service cloud.firestore {
             && incoming().updatedAt == request.time
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId))
             && get(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId)).data.uid == userId;
-          allow update: if isOwner(userId)
+          allow update: if isOwnerOrVerifiedSameEmail(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -260,7 +367,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'addedAt', 'updatedAt'])
             && exists(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId))
             && get(/databases/$(database)/documents/users/$(userId)/playlists/$(playlistId)).data.uid == userId;
-          allow delete: if isOwner(userId)
+          allow delete: if isOwnerOrVerifiedSameEmail(userId)
             && isValidId(userId)
             && isValidId(playlistId)
             && isValidId(trackId)
@@ -269,15 +376,15 @@ service cloud.firestore {
       }
 
       match /searchHistory/{trackId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isOwner(userId) && isValidId(userId);
-        allow create: if isOwner(userId)
+        allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
+        allow create: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidSearchHistoryItem(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
+        allow update: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidSearchHistoryItem(incoming(), userId, trackId)
@@ -286,19 +393,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'queryText', 'searchedAt', 'updatedAt']);
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
       }
 
       match /streamHistory/{trackId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
-        allow list: if isOwner(userId) && isValidId(userId);
-        allow create: if isOwner(userId)
+        allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
+        allow list: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
+        allow create: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidStreamHistoryItem(incoming(), userId, trackId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
+        allow update: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(trackId)
           && isValidStreamHistoryItem(incoming(), userId, trackId)
@@ -307,19 +414,19 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'updatedAt']);
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(trackId);
+        allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
       }
 
       match /subscribedArtists/{artistId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(artistId);
-        allow list: if isOwner(userId) && isValidId(userId);
-        allow create: if isOwner(userId)
+        allow get: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(artistId);
+        allow list: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId);
+        allow create: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(artistId)
           && isValidSubscribedArtist(incoming(), userId, artistId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
+        allow update: if isOwnerOrVerifiedSameEmail(userId)
           && isValidId(userId)
           && isValidId(artistId)
           && isValidSubscribedArtist(incoming(), userId, artistId)
@@ -328,9 +435,8 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'thumbnail', 'subscriberText', 'subscribedAt', 'updatedAt']);
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(artistId);
+        allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(artistId);
       }
     }
   }
 }
-

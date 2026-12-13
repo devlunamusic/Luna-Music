@@ -15,6 +15,7 @@ import {
   sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
+  deleteUser,
   onAuthStateChanged,
   type AuthCredential,
   type User,
@@ -24,7 +25,9 @@ import {
   doc,
   enableNetwork,
   getDocFromServer,
-  initializeFirestore,
+  getFirestore,
+  terminate,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -34,12 +37,57 @@ const databaseId =
     ? firebaseConfig.firestoreDatabaseId
     : undefined;
 
-export const db = databaseId
-  ? initializeFirestore(app, { experimentalForceLongPolling: true }, databaseId)
-  : initializeFirestore(app, { experimentalForceLongPolling: true });
+function createFirestoreDb(): Firestore {
+  return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+}
+
+export let db: Firestore = createFirestoreDb();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export function isFirestoreInternalAssertionError(error: unknown): boolean {
+  const msg = (
+    error instanceof Error
+      ? `${error.name} ${error.message}`
+      : typeof error === 'object' && error !== null
+        ? JSON.stringify(error)
+        : String(error || '')
+  ).toLowerCase();
+  return (
+    msg.includes('internal assertion failed') ||
+    msg.includes('unexpected state (id: b815)') ||
+    msg.includes('unexpected state (id: ca9)') ||
+    msg.includes('client has already been terminated')
+  );
+}
+
+let recoveryInFlight: Promise<Firestore> | null = null;
+let lastRecoveryAt = 0;
+
+export async function recoverFirestoreClient(): Promise<Firestore> {
+  if (recoveryInFlight) return recoveryInFlight;
+  const now = Date.now();
+  if (now - lastRecoveryAt < 1500) {
+    return db;
+  }
+  lastRecoveryAt = now;
+  recoveryInFlight = (async () => {
+    try {
+      await terminate(db).catch(() => {});
+    } catch {
+      // ignore termination failure
+    }
+    db = createFirestoreDb();
+    connectionTested = false;
+    return db;
+  })();
+  try {
+    return await recoveryInFlight;
+  } finally {
+    recoveryInFlight = null;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -72,6 +120,9 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (isFirestoreInternalAssertionError(error)) {
+    void recoverFirestoreClient();
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -118,6 +169,11 @@ export async function testConnection(): Promise<void> {
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
+    if (isFirestoreInternalAssertionError(error)) {
+      connectionTested = false;
+      void recoverFirestoreClient();
+      return;
+    }
     if (isFirestoreOfflineError(error)) {
       console.warn('Firestore backend unreachable; operating in local encrypted vault mode.');
     }
@@ -139,6 +195,7 @@ export {
   sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
+  deleteUser,
   onAuthStateChanged,
   enableNetwork,
   disableNetwork,

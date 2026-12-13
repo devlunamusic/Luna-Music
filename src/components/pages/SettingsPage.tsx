@@ -58,6 +58,7 @@ interface SettingsPageProps {
   playlistsCount: number;
   onOpenAuth: () => void;
   onSignOut: () => Promise<void>;
+  onUpdateDisplayName?: (newName: string) => Promise<void>;
   appVersion?: string;
   updateChecking?: boolean;
   availableUpdateVersion?: string | null;
@@ -87,7 +88,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'account',
         label: 'Account',
         keywords:
-          'account profile email password google login sign out sync database library',
+          'account profile display name email password google login sign out sync database library',
         icon: UserIcon,
       },
     ],
@@ -99,7 +100,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'playback',
         label: 'Playback',
         keywords:
-          'playback streaming audio quality bitrate download quality skip silence auto mix fade out echo out delay tail equalizer eq speed normalization sound level transitions',
+          'playback streaming audio quality bitrate download quality auto mix fade out echo out delay tail equalizer eq speed normalization sound level transitions',
         icon: Play,
       },
     ],
@@ -197,6 +198,7 @@ export function SettingsPage({
   playlistsCount: _playlistsCount,
   onOpenAuth,
   onSignOut,
+  onUpdateDisplayName,
   appVersion = '1.0.0',
   updateChecking = false,
   availableUpdateVersion = null,
@@ -219,6 +221,8 @@ export function SettingsPage({
   const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
@@ -316,6 +320,30 @@ export function SettingsPage({
     }
   };
 
+  const handleSaveDisplayName = async () => {
+    if (!user || !onUpdateDisplayName || savingDisplayName) return;
+    const trimmed = displayNameInput.trim().slice(0, 120);
+    if (!trimmed) {
+      setAccountNotice('Display name cannot be empty.');
+      return;
+    }
+    if (trimmed === (user.displayName || '').trim()) {
+      return;
+    }
+    setSavingDisplayName(true);
+    setAccountNotice(null);
+    try {
+      await onUpdateDisplayName(trimmed);
+      setAccountNotice(`Display name updated to ${trimmed}.`);
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to update display name.'
+      );
+    } finally {
+      setSavingDisplayName(false);
+    }
+  };
+
   const providerData = auth.currentUser?.providerData || user?.providerData || [];
   const isGoogleUser = Boolean(
     providerData.some((p: { providerId?: string | null }) => p.providerId === 'google.com')
@@ -330,7 +358,11 @@ export function SettingsPage({
         ? 'Google account'
         : 'Email account';
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
-  const avatarInitial = displayName.charAt(0).toUpperCase();
+  const avatarInitial = displayName.trim().charAt(0).toUpperCase() || 'L';
+
+  useEffect(() => {
+    setDisplayNameInput(user?.displayName || user?.email?.split('@')[0] || '');
+  }, [user?.uid, user?.displayName, user?.email]);
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
@@ -496,18 +528,9 @@ export function SettingsPage({
                 <>
                   {/* Profile Header */}
                   <div className="flex items-center gap-4">
-                    {user.photoURL ? (
-                      <img
-                        src={user.photoURL}
-                        alt={displayName}
-                        referrerPolicy="no-referrer"
-                        className="w-14 h-14 rounded-xl object-cover border border-white/10 shrink-0"
-                      />
-                    ) : (
-                      <div className="w-14 h-14 rounded-xl bg-[#202020] border border-white/10 flex items-center justify-center text-xl font-semibold text-white shrink-0">
-                        {avatarInitial}
-                      </div>
-                    )}
+                    <div className="w-14 h-14 rounded-xl bg-black border border-white/15 flex items-center justify-center text-xl font-semibold text-white shrink-0">
+                      {avatarInitial}
+                    </div>
                     <div className="min-w-0 flex-1">
                       <h2
                         className="text-lg font-semibold text-white truncate"
@@ -536,6 +559,51 @@ export function SettingsPage({
                   <section className="flex flex-col gap-1">
                     <h3 className="text-xs font-medium text-zinc-300 px-1">Sign-in</h3>
                     <div className="divide-y divide-white/[0.06]">
+                      <div className="px-1 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                            <UserIcon className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white">Display name</p>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              Shown on your profile and synced across your account
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <input
+                            type="text"
+                            value={displayNameInput}
+                            maxLength={120}
+                            disabled={savingDisplayName || accountBusy}
+                            onChange={(e) => setDisplayNameInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                void handleSaveDisplayName();
+                              }
+                            }}
+                            placeholder="Your display name"
+                            aria-label="Display name"
+                            className="h-8 w-44 sm:w-52 px-3 rounded-lg bg-[#1A1A1A] border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/30 transition-colors disabled:opacity-50"
+                          />
+                          <button
+                            type="button"
+                            disabled={
+                              savingDisplayName ||
+                              accountBusy ||
+                              !displayNameInput.trim() ||
+                              displayNameInput.trim() === (user.displayName || '').trim()
+                            }
+                            onClick={() => void handleSaveDisplayName()}
+                            className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 disabled:bg-[#262626] disabled:text-zinc-500 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:cursor-not-allowed"
+                          >
+                            {savingDisplayName ? 'Saving...' : 'Save'}
+                          </button>
+                        </div>
+                      </div>
+
                       <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
@@ -757,23 +825,6 @@ export function SettingsPage({
                   </div>
                 </div>
               )}
-
-              {/* Skip Silence */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-white">Skip Silence</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Skip silent intros and trailing silence to play the next song instantly
-                  </p>
-                </div>
-                <ToggleSwitch
-                  checked={settings.skipSilence ?? true}
-                  label="Toggle Skip Silence"
-                  onToggle={() =>
-                    onUpdateSettings({ skipSilence: !(settings.skipSilence ?? true) })
-                  }
-                />
-              </div>
 
               {/* Auto Mix */}
               <div className="px-1 py-4 flex items-center justify-between gap-4">

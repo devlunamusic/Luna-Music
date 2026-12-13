@@ -10,10 +10,31 @@
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "photoURL": { "type": "string", "maxLength": 1000 },
         "authProvider": { "type": "string", "enum": ["google", "password"], "maxLength": 20 },
+        "hasPassword": { "type": "boolean" },
+        "hasGoogle": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "displayName", "authProvider", "createdAt", "updatedAt"]
+    },
+    "EmailAccount": {
+      "title": "EmailAccount",
+      "description": "Canonical email-to-account mapping preserving one unified Luna Music account across Email and Google sign-in",
+      "type": "object",
+      "properties": {
+        "emailHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
+        "email": { "type": "string", "minLength": 1, "maxLength": 320 },
+        "primaryUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "primaryVerified": { "type": "boolean" },
+        "linkedUids": { "type": "array" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 1000 },
+        "hasPassword": { "type": "boolean" },
+        "hasGoogle": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailHash", "email", "primaryUid", "primaryVerified", "linkedUids", "displayName", "hasPassword", "hasGoogle", "createdAt", "updatedAt"]
     },
     "LikedTrack": {
       "title": "LikedTrack",
@@ -135,6 +156,10 @@
     }
   },
   "firestore": {
+    "/emailAccounts/{emailHash}": {
+      "schema": "EmailAccount",
+      "description": "Canonical email-to-account pointer unifying Email & Password and Google sign-in"
+    },
     "/users/{userId}": {
       "schema": "UserProfile",
       "description": "User profile document"

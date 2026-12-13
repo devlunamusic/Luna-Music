@@ -1169,7 +1169,7 @@ export async function getStreamInfo(
       streamProxyUrl: string | null;
       durationSeconds?: number;
       provider?: string;
-    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 30000 : 12000) });
+    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 20000 : 10000) });
 
     if (result.ok && result.data) {
       if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
@@ -1192,13 +1192,23 @@ export async function getStreamInfo(
     }
   }
 
+  // In Tauri desktop without custom proxy server, native Rust resolver already raced Innertube, Piped, Invidious, and yt-dlp without CORS.
+  // Skip redundant browser fetch() probes that would waste 3.5-7s before recovery.
+  if (isTauriRuntime() && !base) {
+    return (
+      serverEmbedFallback || {
+        playbackMode: 'embed',
+        streamProxyUrl: null,
+        durationSeconds: 180,
+      }
+    );
+  }
+
   // Browser direct Piped / Invidious mirror fallback (verify URL actually plays from current IP before returning)
   const pipedMirrors = [
     ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
-    ...(preset === 'piped_adminforge' ? ['https://pipedapi.adminforge.de'] : []),
     'https://api.piped.private.coffee',
     'https://pipedapi.ducks.party',
-    'https://pipedapi.adminforge.de',
     'https://pipedapi.kavin.rocks',
   ].filter((v, i, a) => a.indexOf(v) === i);
 
@@ -1326,7 +1336,7 @@ export async function getStreamAudioBlob(
     const targetUrl = `${base}/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
     try {
       const resp = await fetch(targetUrl, {
-        signal: AbortSignal.timeout(55000),
+        signal: AbortSignal.timeout(28000),
       });
       const contentType = resp.headers.get('content-type') || '';
       const expectedLen = Number(resp.headers.get('content-length') || 0);
@@ -1348,7 +1358,7 @@ export async function getStreamAudioBlob(
 
   const mirrors = [
     'https://api.piped.private.coffee',
-    'https://pipedapi.adminforge.de',
+    'https://pipedapi.ducks.party',
     'https://pipedapi.kavin.rocks',
     'https://pipedapi-libre.kavin.rocks',
   ];
@@ -1382,7 +1392,7 @@ export async function getStreamAudioBlob(
         });
         for (const candidate of audioStreams.slice(0, 3)) {
           if (!candidate.url) continue;
-          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(45000) });
+          const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(20000) });
           if (!audioResp.ok) continue;
           const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
           if (
@@ -1410,7 +1420,7 @@ export async function getStreamAudioBlob(
         for (const itag of ['140', '251']) {
           const audioResp = await fetch(
             `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
-            { signal: AbortSignal.timeout(45000) }
+            { signal: AbortSignal.timeout(20000) }
           );
           if (!audioResp.ok) continue;
           const ct = (audioResp.headers.get('content-type') || '').toLowerCase();

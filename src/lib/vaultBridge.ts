@@ -7,7 +7,7 @@ import type {
   Track,
   VaultStats,
 } from '../types/music';
-import { getArtistImage, getStreamAudioBlob } from './apiClient';
+import { getArtistImage, getStreamAudioBlob, searchMusic } from './apiClient';
 
 import {
   cleanArtistLookupName,
@@ -326,7 +326,8 @@ export async function downloadAndCacheTrackAudio(
   trackId: string,
   preset: AppSettings['instancePreset'],
   audioQuality: AppSettings['audioQuality'],
-  customProxyUrl?: string
+  customProxyUrl?: string,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
 
@@ -342,6 +343,9 @@ export async function downloadAndCacheTrackAudio(
         audioQuality,
         customProxyUrl: customProxyUrl || null,
         skipMirrors: false,
+        title: trackMeta?.title || null,
+        artist: trackMeta?.artist || null,
+        isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
       });
       return {
         ok: true,
@@ -357,24 +361,42 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via stream proxy (accepts WebM or M4A)
-  const blobRes = await getStreamAudioBlob(cleanId, preset, customProxyUrl);
-  if (!blobRes.ok || !blobRes.buffer) {
-    return {
-      ok: false,
-      error: blobRes.error || 'Audio stream unavailable for offline download',
-    };
+  // Web preview fallback via stream proxy — prefer official audio-only version if track is a video
+  let candidateIds = [cleanId];
+  if (trackMeta?.isAudio === false && trackMeta.title) {
+    try {
+      const q = `${trackMeta.title} ${trackMeta.artist || ''}`.trim();
+      const res = await searchMusic(q, 'songs', customProxyUrl);
+      const audioCand = res.tracks.find((t) => t.id && t.id !== cleanId && t.isAudio !== false);
+      if (audioCand?.id) {
+        candidateIds = [audioCand.id, cleanId];
+      }
+    } catch {
+      // ignore
+    }
   }
-  const bytes = new Uint8Array(blobRes.buffer);
-  if (!isValidAudioPayload(bytes)) {
-    return {
-      ok: false,
-      error: 'Audio stream response was not a valid audio container',
-    };
+
+  let lastErr = 'Audio stream unavailable for offline download';
+  for (const targetId of candidateIds) {
+    const blobRes = await getStreamAudioBlob(targetId, preset, customProxyUrl);
+    if (!blobRes.ok || !blobRes.buffer) {
+      lastErr = blobRes.error || lastErr;
+      continue;
+    }
+    const bytes = new Uint8Array(blobRes.buffer);
+    if (!isValidAudioPayload(bytes)) {
+      lastErr = 'Audio stream response was not a valid audio container';
+      continue;
+    }
+    const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
+    const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
+    return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
   }
-  const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
-  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
-  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
+
+  return {
+    ok: false,
+    error: lastErr,
+  };
 }
 
 export async function readEncryptedAudio(
@@ -1211,6 +1233,7 @@ export async function fetchYouTubePlaylistNative(
         duration_label: string;
         thumbnail: string;
         source: string;
+        is_audio?: boolean | null;
       }>;
     }>('vault_fetch_youtube_playlist', {
       playlistId,
@@ -1230,6 +1253,7 @@ export async function fetchYouTubePlaylistNative(
       durationLabel: t.duration_label || '0:00',
       thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+      ...(typeof t.is_audio === 'boolean' ? { isAudio: t.is_audio } : {}),
     }));
 
     return {
@@ -1260,6 +1284,7 @@ export async function fetchQueueSuggestionsNative(
         duration_label: string;
         thumbnail: string;
         source: string;
+        is_audio?: boolean | null;
       }>
     >('vault_fetch_queue_suggestions', {
       videoId: track.id,
@@ -1280,6 +1305,7 @@ export async function fetchQueueSuggestionsNative(
         durationLabel: t.duration_label || '0:00',
         thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
         source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+        ...(typeof t.is_audio === 'boolean' ? { isAudio: t.is_audio } : {}),
       }));
   } catch {
     return [];
@@ -1313,6 +1339,7 @@ export async function fetchHomeFeedNative(
         duration_label: string;
         thumbnail: string;
         source: string;
+        is_audio?: boolean | null;
       }>;
       playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
       playlist_rows: Array<{
@@ -1338,6 +1365,7 @@ export async function fetchHomeFeedNative(
       durationLabel: t.duration_label || '0:00',
       thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+      ...(typeof t.is_audio === 'boolean' ? { isAudio: t.is_audio } : {}),
     }));
     const playlistRows = (res.playlist_rows || []).map((row) => ({
       id: row.id,
@@ -1389,6 +1417,7 @@ export async function fetchSearchNative(
         duration_label: string;
         thumbnail: string;
         source: string;
+        is_audio?: boolean | null;
       }>;
       playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
       artists: Array<{
@@ -1413,6 +1442,7 @@ export async function fetchSearchNative(
       durationLabel: t.duration_label || '0:00',
       thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+      ...(typeof t.is_audio === 'boolean' ? { isAudio: t.is_audio } : {}),
     }));
     const playlists = (res.playlists || []).map((p) => ({
       ...p,
@@ -1457,6 +1487,7 @@ export async function fetchArtistDetailsNative(
         duration_label: string;
         thumbnail: string;
         source: string;
+        is_audio?: boolean | null;
       }>;
       albums: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
       playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
@@ -1484,6 +1515,7 @@ export async function fetchArtistDetailsNative(
       durationLabel: t.duration_label || '0:00',
       thumbnail: upgradeThumbnailUrl(t.thumbnail, t.id),
       source: t.source === 'newpipe' ? 'newpipe' : 'ytmusic',
+      ...(typeof t.is_audio === 'boolean' ? { isAudio: t.is_audio } : {}),
     }));
 
     const albums = (res.albums || []).map((al) => ({

@@ -184,19 +184,15 @@ export function ProfileModal({
         {/* Top Profile Header */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            {/* Avatar with bottom-left green online dot */}
+            {/* Profile Initial Avatar */}
             <div className="relative shrink-0">
-              <div className="w-12 h-12 rounded-2xl bg-[#1F1F1F] border border-white/10 flex items-center justify-center overflow-hidden shadow-lg">
-                {user?.photoURL ? (
-                  <img src={user.photoURL} alt={displayName} className="w-full h-full object-cover" />
-                ) : (
-                  <span
-                    className="text-2xl font-bold text-white select-none"
-                    style={{ fontFamily: 'var(--font-display)' }}
-                  >
-                    {initial}
-                  </span>
-                )}
+              <div className="w-12 h-12 rounded-2xl bg-black border border-white/15 flex items-center justify-center overflow-hidden shadow-lg">
+                <span
+                  className="text-2xl font-bold text-white select-none"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  {initial}
+                </span>
               </div>
             </div>
 

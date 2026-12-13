@@ -14,6 +14,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   auth,
   createUserWithEmailAndPassword,
+  deleteUser,
   EmailAuthProvider,
   fetchSignInMethodsForEmail,
   GoogleAuthProvider,
@@ -21,6 +22,7 @@ import {
   linkWithCredential,
   linkWithPopup,
   reauthenticateWithPopup,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -30,7 +32,12 @@ import {
   type FirebaseError,
   type User,
 } from '../lib/firebase';
-import { ensureUserProfile } from '../lib/userDataService';
+import {
+  ensureUserProfile,
+  getCachedCanonicalUid,
+  markPasswordProviderState,
+  setCachedCanonicalUid,
+} from '../lib/userDataService';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -52,6 +59,12 @@ interface EmailConflictAction {
   email: string;
   type: 'signup-exists' | 'google-only-signin';
   hasGoogleHint: boolean;
+}
+
+interface RestorePasswordPrompt {
+  email: string;
+  displayName: string;
+  canonicalUid: string;
 }
 
 function GoogleMark() {
@@ -140,6 +153,10 @@ export function AuthModal({
   const [info, setInfo] = useState<string | null>(null);
   const [pendingGoogleLink, setPendingGoogleLink] = useState<PendingGoogleLink | null>(null);
   const [emailConflictAction, setEmailConflictAction] = useState<EmailConflictAction | null>(null);
+  const [restorePasswordPrompt, setRestorePasswordPrompt] =
+    useState<RestorePasswordPrompt | null>(null);
+  const [restorePassword, setRestorePassword] = useState('');
+  const [showRestorePassword, setShowRestorePassword] = useState(false);
   const [, setProviderTick] = useState(0);
 
   const onCloseRef = useRef(onClose);
@@ -157,6 +174,9 @@ export function AuthModal({
       setInfo(null);
       setPendingGoogleLink(null);
       setEmailConflictAction(null);
+      setRestorePasswordPrompt(null);
+      setRestorePassword('');
+      setShowRestorePassword(false);
       setNewPassword('');
       setShowNewPassword(false);
       setBusy(false);
@@ -234,7 +254,15 @@ export function AuthModal({
         await liveUser.reload().catch(() => {});
         setNewPassword('');
         setProviderTick((t) => t + 1);
-        void ensureUserProfile(liveUser, hasGoogle ? 'google' : 'password').catch(() => {});
+        const profileRes = await ensureUserProfile(
+          liveUser,
+          hasGoogle ? 'google' : 'password'
+        ).catch(() => null);
+        await markPasswordProviderState(
+          liveUser,
+          profileRes?.canonicalUid || getCachedCanonicalUid(liveUser.uid) || liveUser.uid,
+          true
+        ).catch(() => {});
         setInfo('Password added! Both Google and Email & Password now sign into this same account.');
       } catch (err) {
         const code = getAuthErrorCode(err);
@@ -245,6 +273,11 @@ export function AuthModal({
             await liveUser.reload().catch(() => {});
             setNewPassword('');
             setProviderTick((t) => t + 1);
+            await markPasswordProviderState(
+              liveUser,
+              getCachedCanonicalUid(liveUser.uid) || liveUser.uid,
+              true
+            ).catch(() => {});
             setInfo('Password added! Both Google and Email & Password now sign into this same account.');
           } catch (reauthErr) {
             setError(formatAuthError(reauthErr));
@@ -282,7 +315,14 @@ export function AuthModal({
         await liveUser.reload().catch(() => {});
         setProviderTick((t) => t + 1);
         const remaining = providerId === 'google.com' ? 'password' : 'google';
-        void ensureUserProfile(liveUser, remaining).catch(() => {});
+        const profileRes = await ensureUserProfile(liveUser, remaining).catch(() => null);
+        if (providerId === 'password') {
+          await markPasswordProviderState(
+            liveUser,
+            profileRes?.canonicalUid || getCachedCanonicalUid(liveUser.uid) || liveUser.uid,
+            false
+          ).catch(() => {});
+        }
         setInfo(
           providerId === 'google.com'
             ? 'Google sign-in unlinked. Email & Password remains active.'
@@ -466,6 +506,170 @@ export function AuthModal({
     );
   }
 
+  const handleConfirmRestorePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy || !restorePasswordPrompt || restorePassword.length < 6) return;
+    const liveUser = auth.currentUser || user;
+    if (!liveUser) return;
+    const targetEmail = liveUser.email || restorePasswordPrompt.email;
+    if (!targetEmail) return;
+
+    setBusy(true);
+    setError(null);
+    const cred = EmailAuthProvider.credential(targetEmail, restorePassword);
+    try {
+      try {
+        await linkWithCredential(liveUser, cred);
+      } catch (err) {
+        const code = getAuthErrorCode(err);
+        if (code === 'auth/requires-recent-login') {
+          await reauthenticateWithPopup(liveUser, googleProvider);
+          await linkWithCredential(liveUser, cred);
+        } else if (code !== 'auth/provider-already-linked') {
+          throw err;
+        }
+      }
+      await liveUser.reload().catch(() => {});
+      await markPasswordProviderState(
+        liveUser,
+        restorePasswordPrompt.canonicalUid,
+        true
+      ).catch(() => {});
+      setRestorePassword('');
+      setRestorePasswordPrompt(null);
+      linkingInProgressRef.current = false;
+      setBusy(false);
+      onClose();
+    } catch (err) {
+      setError(formatAuthError(err));
+      setBusy(false);
+    }
+  };
+
+  const handleSkipRestorePassword = () => {
+    const liveUser = auth.currentUser || user;
+    if (liveUser && restorePasswordPrompt) {
+      void markPasswordProviderState(
+        liveUser,
+        restorePasswordPrompt.canonicalUid,
+        false
+      ).catch(() => {});
+    }
+    setRestorePassword('');
+    setRestorePasswordPrompt(null);
+    linkingInProgressRef.current = false;
+    onClose();
+  };
+
+  if (user && restorePasswordPrompt) {
+    return (
+      <div
+        className="fixed inset-0 z-[70] bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+        onClick={handleSkipRestorePassword}
+      >
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Keep Email & Password sign-in"
+          onClick={(e) => e.stopPropagation()}
+          className="w-full max-w-md rounded-2xl bg-[#141414] border border-white/10 shadow-2xl overflow-hidden text-white"
+        >
+          <div className="px-6 py-4 border-b border-white/10 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <img src="/luna-icon.ico" alt="" className="w-5 h-5 object-contain" />
+              <h2
+                className="text-base font-semibold tracking-tight"
+                style={{ fontFamily: 'var(--font-display)' }}
+              >
+                Unified Account Connected
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={handleSkipRestorePassword}
+              aria-label="Close modal"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="p-6 flex flex-col gap-4">
+            {error && (
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200 flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{error}</span>
+              </div>
+            )}
+
+            <div className="p-3.5 rounded-xl bg-white/10 border border-white/15 text-xs text-zinc-100 flex items-start gap-2.5">
+              <CheckCircle2 className="w-4 h-4 text-white shrink-0 mt-0.5" />
+              <div className="leading-relaxed">
+                <p className="font-semibold text-white">
+                  Signed into {restorePasswordPrompt.displayName}
+                </p>
+                <p className="text-zinc-300 mt-1">
+                  Your Luna Music library and profile ({restorePasswordPrompt.email}) are preserved. Because this email wasn&apos;t verified yet, Google temporarily replaced your password login—enter a password below to keep both Google and Email &amp; Password active.
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={(e) => void handleConfirmRestorePassword(e)}
+              className="flex flex-col gap-3"
+            >
+              <div className="flex flex-col gap-1">
+                <label className="text-xs text-zinc-400">Password for {restorePasswordPrompt.email}</label>
+                <div className="relative">
+                  <input
+                    type={showRestorePassword ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={restorePassword}
+                    onChange={(e) => setRestorePassword(e.target.value)}
+                    placeholder="Enter password (min 6 chars)"
+                    className="w-full h-10 pl-3 pr-9 rounded-xl bg-black border border-white/10 text-xs text-white placeholder:text-zinc-500 focus:outline-none focus:border-white/35"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRestorePassword((s) => !s)}
+                    aria-label={showRestorePassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    {showRestorePassword ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={busy || restorePassword.length < 6}
+                  className="h-10 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>Save Password &amp; Continue</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleSkipRestorePassword}
+                  className="h-9 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-zinc-200 cursor-pointer disabled:opacity-50"
+                >
+                  Continue with Google only
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (user) return null;
 
   const handleGoogleLogin = async () => {
@@ -476,9 +680,25 @@ export function AuthModal({
     linkingInProgressRef.current = true;
     try {
       const cred = await signInWithPopup(auth, googleProvider);
+      const profileRes = await ensureUserProfile(cred.user, 'google').catch(() => null);
+      if (profileRes) {
+        setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
+      }
+      await cred.user.reload().catch(() => {});
+
+      if (profileRes?.passwordUnlinkedByGoogle) {
+        setRestorePasswordPrompt({
+          email: cred.user.email || '',
+          displayName: profileRes.displayName,
+          canonicalUid: profileRes.canonicalUid,
+        });
+        setBusy(false);
+        return;
+      }
+
       linkingInProgressRef.current = false;
+      setBusy(false);
       onClose();
-      void ensureUserProfile(cred.user, 'google').catch(() => {});
     } catch (err) {
       linkingInProgressRef.current = false;
       const code = getAuthErrorCode(err);
@@ -520,6 +740,7 @@ export function AuthModal({
       const signedEmail = res.user.email?.trim().toLowerCase() || '';
       const enteredEmail = email.trim().toLowerCase();
       const alreadyHasPassword = res.user.providerData.some((p) => p.providerId === 'password');
+      let linkedEnteredPassword = false;
 
       if (
         enteredEmail &&
@@ -533,9 +754,12 @@ export function AuthModal({
             EmailAuthProvider.credential(res.user.email || email.trim(), password)
           );
           await res.user.reload().catch(() => {});
+          linkedEnteredPassword = true;
         } catch (linkErr) {
           const linkCode = getAuthErrorCode(linkErr);
-          if (linkCode !== 'auth/provider-already-linked') {
+          if (linkCode === 'auth/provider-already-linked') {
+            linkedEnteredPassword = true;
+          } else {
             console.warn('Could not link email/password after Google sign-in:', linkErr);
           }
         }
@@ -545,9 +769,30 @@ export function AuthModal({
         await updateProfile(res.user, { displayName: displayName.trim() }).catch(() => {});
       }
 
+      const profileRes = await ensureUserProfile(
+        res.user,
+        'google',
+        displayName.trim() || undefined
+      ).catch(() => null);
+      if (profileRes) {
+        setCachedCanonicalUid(res.user.uid, profileRes.canonicalUid);
+        if (linkedEnteredPassword) {
+          await markPasswordProviderState(res.user, profileRes.canonicalUid, true).catch(() => {});
+        } else if (profileRes.passwordUnlinkedByGoogle) {
+          setRestorePasswordPrompt({
+            email: res.user.email || '',
+            displayName: profileRes.displayName,
+            canonicalUid: profileRes.canonicalUid,
+          });
+          setBusy(false);
+          return;
+        }
+      }
+      await res.user.reload().catch(() => {});
+
       linkingInProgressRef.current = false;
+      setBusy(false);
       onClose();
-      void ensureUserProfile(res.user, 'google', displayName.trim() || undefined).catch(() => {});
     } catch (err) {
       linkingInProgressRef.current = false;
       setError(formatAuthError(err));
@@ -569,35 +814,72 @@ export function AuthModal({
       if (mode === 'signup') {
         const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
         const cleanName = displayName.trim() || cleanEmail.split('@')[0] || 'Luna Listener';
+        await updateProfile(cred.user, { displayName: cleanName }).catch(() => {});
+        const profileRes = await ensureUserProfile(cred.user, 'password', cleanName).catch(
+          () => null
+        );
+        if (profileRes?.emailAlreadyRegistered) {
+          await deleteUser(cred.user).catch(() => {});
+          linkingInProgressRef.current = false;
+          setBusy(false);
+          setEmailConflictAction({
+            email: cleanEmail,
+            type: 'signup-exists',
+            hasGoogleHint: true,
+          });
+          setError(
+            `${cleanEmail} already has a Luna Music account. Continue with Google below to connect this password to that same account, or switch to Sign in.`
+          );
+          return;
+        }
+        if (profileRes) {
+          setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
+        }
+        void sendEmailVerification(cred.user).catch(() => {});
         linkingInProgressRef.current = false;
+        setBusy(false);
         onClose();
-        void updateProfile(cred.user, { displayName: cleanName })
-          .then(() => ensureUserProfile(cred.user, 'password', cleanName))
-          .catch(() => {});
       } else {
         const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
         if (
-          pendingGoogleLink?.credential &&
+          pendingGoogleLink &&
           (!pendingGoogleLink.email ||
             pendingGoogleLink.email.toLowerCase() === cleanEmail.toLowerCase())
         ) {
           try {
-            await linkWithCredential(cred.user, pendingGoogleLink.credential);
+            if (pendingGoogleLink.credential) {
+              await linkWithCredential(cred.user, pendingGoogleLink.credential);
+            } else {
+              await linkWithPopup(cred.user, googleProvider);
+            }
             await cred.user.reload().catch(() => {});
           } catch (linkErr) {
             const linkCode = getAuthErrorCode(linkErr);
-            if (linkCode !== 'auth/provider-already-linked') {
-              console.warn('Could not link pending Google credential:', linkErr);
+            if (
+              linkCode !== 'auth/provider-already-linked' &&
+              linkCode !== 'auth/credential-already-in-use'
+            ) {
+              try {
+                await linkWithPopup(cred.user, googleProvider);
+                await cred.user.reload().catch(() => {});
+              } catch (popupErr) {
+                console.warn('Could not link pending Google credential:', popupErr);
+              }
             }
           }
         }
         const provider = cred.user.providerData.some((p) => p.providerId === 'google.com')
           ? 'google'
           : 'password';
+        const profileRes = await ensureUserProfile(cred.user, provider).catch(() => null);
+        if (profileRes) {
+          setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
+        }
+        await cred.user.reload().catch(() => {});
         setPendingGoogleLink(null);
         linkingInProgressRef.current = false;
+        setBusy(false);
         onClose();
-        void ensureUserProfile(cred.user, provider).catch(() => {});
       }
     } catch (err) {
       linkingInProgressRef.current = false;
@@ -637,6 +919,11 @@ export function AuthModal({
             `${cleanEmail} currently uses Google sign-in and has no password yet. Continue with Google below to sign in (or link this password).`
           );
         } else {
+          setEmailConflictAction({
+            email: cleanEmail,
+            type: 'google-only-signin',
+            hasGoogleHint: false,
+          });
           setError(formatAuthError(err));
         }
       } else {
@@ -714,7 +1001,9 @@ export function AuthModal({
                   >
                     <GoogleMark />
                     <span>
-                      {password.length >= 6
+                      {password.length >= 6 &&
+                      (emailConflictAction.type === 'signup-exists' ||
+                        emailConflictAction.hasGoogleHint)
                         ? 'Continue with Google & Link Password'
                         : 'Continue with Google'}
                     </span>

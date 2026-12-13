@@ -28,7 +28,15 @@ import type {
   Track,
   UserPlaylist,
 } from '../types/music';
-import { db, handleFirestoreError, isFirestoreOfflineError, OperationType } from './firebase';
+import {
+  db,
+  handleFirestoreError,
+  isFirestoreInternalAssertionError,
+  isFirestoreOfflineError,
+  OperationType,
+  recoverFirestoreClient,
+  updateProfile,
+} from './firebase';
 
 export class FirestoreOfflineError extends Error {
   constructor() {
@@ -122,51 +130,394 @@ function parseLikedTrackDoc(d: QueryDocumentSnapshot<DocumentData>): LikedTrackE
   };
 }
 
-export async function ensureUserProfile(
+const CANONICAL_UID_CACHE_PREFIX = 'luna_canonical_uid_v1_';
+const LOCAL_EMAIL_UID_PREFIX = 'luna_local_email_uid_v1_';
+
+export function getCachedCanonicalUid(authUid: string): string | null {
+  try {
+    const clean = sanitizeId(authUid);
+    const val = localStorage.getItem(`${CANONICAL_UID_CACHE_PREFIX}${clean}`);
+    return val ? sanitizeId(val) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedCanonicalUid(authUid: string, canonicalUid: string): void {
+  try {
+    const cleanAuth = sanitizeId(authUid);
+    const cleanCanonical = sanitizeId(canonicalUid);
+    localStorage.setItem(`${CANONICAL_UID_CACHE_PREFIX}${cleanAuth}`, cleanCanonical);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getLocalEmailUid(emailHash: string): string | null {
+  try {
+    const val = localStorage.getItem(`${LOCAL_EMAIL_UID_PREFIX}${emailHash}`);
+    return val ? sanitizeId(val) : null;
+  } catch {
+    return null;
+  }
+}
+
+function registerLocalEmailUid(emailHash: string, uid: string): void {
+  try {
+    localStorage.setItem(`${LOCAL_EMAIL_UID_PREFIX}${emailHash}`, sanitizeId(uid));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function computeEmailHash(email: string): Promise<string> {
+  const normalized = email.trim().toLowerCase();
+  const data = new TextEncoder().encode(normalized);
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  // Fallback deterministic 64-hex pad if SubtleCrypto unavailable
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < normalized.length; i++) {
+    const c = normalized.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return (h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0')).repeat(4);
+}
+
+function isPermissionDeniedError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: unknown; message?: unknown };
+  const code = typeof errObj.code === 'string' ? errObj.code.toLowerCase() : '';
+  const msg = typeof errObj.message === 'string' ? errObj.message.toLowerCase() : '';
+  return code === 'permission-denied' || msg.includes('missing or insufficient permissions');
+}
+
+export interface EnsureProfileResult {
+  canonicalUid: string;
+  displayName: string;
+  photoURL?: string;
+  hasPassword: boolean;
+  hasGoogle: boolean;
+  passwordUnlinkedByGoogle: boolean;
+  emailAlreadyRegistered: boolean;
+  migratedFromLocalUid?: string;
+}
+
+export async function markPasswordProviderState(
   user: User,
-  provider: 'google' | 'password',
-  overrideDisplayName?: string
+  canonicalUidRaw: string,
+  hasPassword: boolean
 ): Promise<void> {
-  const uid = sanitizeId(user.uid);
-  const path = `users/${uid}`;
-  const ref = doc(db, 'users', uid);
-
-  const email = clampString(user.email, MAX_EMAIL_LEN) || `${uid}@users.lunamusic.local`;
-  const fallbackName = email.split('@')[0] || 'Luna Listener';
-  const displayName =
-    clampString(overrideDisplayName || user.displayName, MAX_DISPLAY_NAME_LEN, fallbackName) ||
-    fallbackName;
-  const photoURL = sanitizeImageUrl(user.photoURL);
-
+  const canonicalUid = sanitizeId(canonicalUidRaw);
+  const path = `users/${canonicalUid}`;
+  const ref = doc(db, 'users', canonicalUid);
   try {
     const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      await setDoc(ref, {
-        uid,
-        email,
-        displayName,
-        ...(photoURL ? { photoURL } : {}),
-        authProvider: provider,
-        createdAt: serverTimestamp(),
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        hasPassword,
         updatedAt: serverTimestamp(),
       });
-    } else {
-      const existing = snap.data();
-      const changed =
-        existing.displayName !== displayName ||
-        (photoURL || '') !== (existing.photoURL || '') ||
-        existing.authProvider !== provider;
-      if (changed) {
-        await updateDoc(ref, {
-          displayName,
-          ...(photoURL ? { photoURL } : {}),
-          authProvider: provider,
+    }
+    if (user.email && user.email.includes('@')) {
+      const emailHash = await computeEmailHash(user.email);
+      const emailRef = doc(db, 'emailAccounts', emailHash);
+      const emailSnap = await getDoc(emailRef).catch(() => null);
+      if (emailSnap?.exists()) {
+        await updateDoc(emailRef, {
+          hasPassword,
           updatedAt: serverTimestamp(),
         });
       }
     }
   } catch (error) {
     if (isFirestoreOfflineError(error)) {
+      throw new FirestoreOfflineError();
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function ensureUserProfile(
+  user: User,
+  provider: 'google' | 'password',
+  overrideDisplayName?: string
+): Promise<EnsureProfileResult> {
+  const authUid = sanitizeId(user.uid);
+  const hasRealEmail = Boolean(user.email && user.email.includes('@'));
+  const normalizedEmail = (
+    clampString(user.email, MAX_EMAIL_LEN) || `${authUid}@users.lunamusic.local`
+  ).toLowerCase();
+  const fallbackName = normalizedEmail.split('@')[0] || 'Luna Listener';
+  const authPhotoURL = sanitizeImageUrl(user.photoURL);
+  const authHasGoogle =
+    provider === 'google' || user.providerData.some((p) => p.providerId === 'google.com');
+  const authHasPasswordInToken = user.providerData.some((p) => p.providerId === 'password');
+  const authHasPassword = provider === 'password' || authHasPasswordInToken;
+
+  let canonicalUid = authUid;
+  let emailHash: string | null = null;
+  let existingEmailData: DocumentData | null = null;
+  let emailAlreadyRegistered = false;
+  let migratedFromLocalUid: string | undefined;
+
+  if (hasRealEmail) {
+    emailHash = await computeEmailHash(normalizedEmail);
+    const emailRef = doc(db, 'emailAccounts', emailHash);
+    try {
+      const emailSnap = await getDoc(emailRef);
+      if (emailSnap.exists()) {
+        existingEmailData = emailSnap.data();
+        const storedPrimaryUid =
+          typeof existingEmailData.primaryUid === 'string' && existingEmailData.primaryUid
+            ? sanitizeId(existingEmailData.primaryUid)
+            : authUid;
+        const primaryVerified = Boolean(existingEmailData.primaryVerified);
+        if (primaryVerified || storedPrimaryUid === authUid) {
+          canonicalUid = storedPrimaryUid;
+        } else if (user.emailVerified) {
+          // Verified Google sign-in reclaiming an unverified email account created on this device
+          const localUid = getLocalEmailUid(emailHash);
+          if (localUid && localUid === storedPrimaryUid) {
+            migratedFromLocalUid = storedPrimaryUid;
+          }
+          canonicalUid = authUid;
+        }
+      }
+    } catch (emailReadErr) {
+      if (isFirestoreOfflineError(emailReadErr)) {
+        throw new FirestoreOfflineError();
+      }
+      if (isPermissionDeniedError(emailReadErr) && !user.emailVerified) {
+        // An existing verified account already claims this email in /emailAccounts
+        emailAlreadyRegistered = true;
+      } else {
+        handleFirestoreError(emailReadErr, OperationType.GET, `emailAccounts/${emailHash}`);
+      }
+    }
+  }
+
+  if (emailAlreadyRegistered) {
+    return {
+      canonicalUid,
+      displayName:
+        clampString(overrideDisplayName || user.displayName, MAX_DISPLAY_NAME_LEN, fallbackName) ||
+        fallbackName,
+      photoURL: authPhotoURL || undefined,
+      hasPassword: authHasPassword,
+      hasGoogle: authHasGoogle,
+      passwordUnlinkedByGoogle: false,
+      emailAlreadyRegistered: true,
+    };
+  }
+
+  const path = `users/${canonicalUid}`;
+  const ref = doc(db, 'users', canonicalUid);
+
+  try {
+    const snap = await getDoc(ref);
+    let finalDisplayName =
+      clampString(overrideDisplayName || user.displayName, MAX_DISPLAY_NAME_LEN, fallbackName) ||
+      fallbackName;
+    let finalPhotoURL = authPhotoURL;
+    let finalHasPassword = authHasPassword;
+    let finalHasGoogle = authHasGoogle;
+    let passwordUnlinkedByGoogle = false;
+
+    if (!snap.exists()) {
+      const preservedEmailName =
+        typeof existingEmailData?.displayName === 'string' && existingEmailData.displayName.trim()
+          ? clampString(existingEmailData.displayName, MAX_DISPLAY_NAME_LEN, fallbackName)
+          : '';
+      if (!overrideDisplayName && preservedEmailName) {
+        finalDisplayName = preservedEmailName;
+      }
+      const preservedEmailPhoto =
+        typeof existingEmailData?.photoURL === 'string'
+          ? sanitizeImageUrl(existingEmailData.photoURL)
+          : '';
+      if (!finalPhotoURL && preservedEmailPhoto) {
+        finalPhotoURL = preservedEmailPhoto;
+      }
+
+      await setDoc(ref, {
+        uid: canonicalUid,
+        email: normalizedEmail,
+        displayName: finalDisplayName,
+        ...(finalPhotoURL ? { photoURL: finalPhotoURL } : {}),
+        authProvider: provider,
+        hasPassword: finalHasPassword,
+        hasGoogle: finalHasGoogle,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existing = snap.data();
+      const existingName =
+        typeof existing.displayName === 'string' && existing.displayName.trim()
+          ? clampString(existing.displayName, MAX_DISPLAY_NAME_LEN, fallbackName)
+          : '';
+      // Never overwrite an email-created display name with Google's display name unless explicitly edited
+      finalDisplayName =
+        clampString(
+          overrideDisplayName || existingName || user.displayName,
+          MAX_DISPLAY_NAME_LEN,
+          fallbackName
+        ) || fallbackName;
+
+      const existingPhoto = sanitizeImageUrl(
+        typeof existing.photoURL === 'string' ? existing.photoURL : ''
+      );
+      finalPhotoURL = existingPhoto || authPhotoURL;
+
+      const hadPasswordBefore = Boolean(
+        existing.hasPassword || existing.authProvider === 'password'
+      );
+      if (
+        provider === 'google' &&
+        canonicalUid === authUid &&
+        hadPasswordBefore &&
+        !authHasPasswordInToken
+      ) {
+        passwordUnlinkedByGoogle = true;
+      }
+
+      finalHasGoogle = Boolean(existing.hasGoogle || authHasGoogle);
+      finalHasPassword =
+        canonicalUid === authUid
+          ? authHasPassword
+          : Boolean(existing.hasPassword || authHasPassword);
+
+      const nextAuthProvider =
+        existing.authProvider === 'password' || existing.authProvider === 'google'
+          ? existing.authProvider
+          : provider;
+
+      const changed =
+        existing.displayName !== finalDisplayName ||
+        (finalPhotoURL || '') !== (existingPhoto || '') ||
+        existing.authProvider !== nextAuthProvider ||
+        Boolean(existing.hasPassword) !== finalHasPassword ||
+        Boolean(existing.hasGoogle) !== finalHasGoogle;
+
+      if (changed) {
+        await updateDoc(ref, {
+          displayName: finalDisplayName,
+          ...(finalPhotoURL ? { photoURL: finalPhotoURL } : {}),
+          authProvider: nextAuthProvider,
+          hasPassword: finalHasPassword,
+          hasGoogle: finalHasGoogle,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Keep Firebase Auth displayName synced to the preserved Luna Music profile name
+    if (!overrideDisplayName && finalDisplayName && user.displayName !== finalDisplayName) {
+      await updateProfile(user, { displayName: finalDisplayName }).catch(() => {});
+    }
+
+    // Upsert canonical email pointer so Email and Google always resolve to the same account
+    if (emailHash && !emailAlreadyRegistered) {
+      const emailRef = doc(db, 'emailAccounts', emailHash);
+      const nextPrimaryVerified = Boolean(
+        user.emailVerified || existingEmailData?.primaryVerified
+      );
+      try {
+        if (!existingEmailData) {
+          await setDoc(emailRef, {
+            emailHash,
+            email: normalizedEmail,
+            primaryUid: canonicalUid,
+            primaryVerified: Boolean(user.emailVerified),
+            linkedUids: [canonicalUid],
+            displayName: finalDisplayName,
+            ...(finalPhotoURL ? { photoURL: finalPhotoURL } : {}),
+            hasPassword: finalHasPassword,
+            hasGoogle: finalHasGoogle,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const existingLinked: string[] = Array.isArray(existingEmailData.linkedUids)
+            ? existingEmailData.linkedUids.filter(
+                (v): v is string => typeof v === 'string' && v.length > 0
+              )
+            : [];
+          const shouldReclaimUnverified =
+            !existingEmailData.primaryVerified &&
+            user.emailVerified &&
+            canonicalUid === authUid &&
+            existingEmailData.primaryUid !== authUid;
+
+          const nextLinkedUids = shouldReclaimUnverified
+            ? [authUid]
+            : Array.from(new Set([...existingLinked, canonicalUid, authUid])).slice(0, 10);
+
+          const emailUpdateNeeded =
+            shouldReclaimUnverified ||
+            existingEmailData.displayName !== finalDisplayName ||
+            (finalPhotoURL || '') !== (existingEmailData.photoURL || '') ||
+            Boolean(existingEmailData.hasPassword) !== finalHasPassword ||
+            Boolean(existingEmailData.hasGoogle) !== finalHasGoogle ||
+            Boolean(existingEmailData.primaryVerified) !== nextPrimaryVerified ||
+            nextLinkedUids.length !== existingLinked.length;
+
+          if (emailUpdateNeeded) {
+            await updateDoc(emailRef, {
+              ...(shouldReclaimUnverified
+                ? { primaryUid: canonicalUid, primaryVerified: true }
+                : existingEmailData.primaryVerified !== nextPrimaryVerified &&
+                    nextPrimaryVerified &&
+                    canonicalUid === authUid
+                  ? { primaryVerified: true }
+                  : {}),
+              linkedUids: nextLinkedUids,
+              displayName: finalDisplayName,
+              ...(finalPhotoURL ? { photoURL: finalPhotoURL } : {}),
+              hasPassword: finalHasPassword,
+              hasGoogle: finalHasGoogle,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      } catch (emailWriteErr) {
+        if (isFirestoreOfflineError(emailWriteErr)) {
+          throw new FirestoreOfflineError();
+        }
+        if (isPermissionDeniedError(emailWriteErr) && !user.emailVerified) {
+          emailAlreadyRegistered = true;
+        } else {
+          handleFirestoreError(emailWriteErr, OperationType.WRITE, `emailAccounts/${emailHash}`);
+        }
+      }
+    }
+
+    if (!emailAlreadyRegistered) {
+      setCachedCanonicalUid(authUid, canonicalUid);
+      if (emailHash) {
+        registerLocalEmailUid(emailHash, canonicalUid);
+      }
+    }
+
+    return {
+      canonicalUid,
+      displayName: finalDisplayName,
+      photoURL: finalPhotoURL || undefined,
+      hasPassword: finalHasPassword,
+      hasGoogle: finalHasGoogle,
+      passwordUnlinkedByGoogle,
+      emailAlreadyRegistered,
+      migratedFromLocalUid,
+    };
+  } catch (error) {
+    if (error instanceof FirestoreOfflineError || isFirestoreOfflineError(error)) {
       throw new FirestoreOfflineError();
     }
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -193,22 +544,41 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
 
   const runListQuery = async (
     qPath: string,
-    qRef: Query<DocumentData>
+    buildQuery: () => Query<DocumentData>
   ): Promise<QuerySnapshot<DocumentData>> => {
     try {
-      return await getDocs(qRef);
+      return await getDocs(buildQuery());
     } catch (error) {
       if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+      if (isFirestoreInternalAssertionError(error)) {
+        await recoverFirestoreClient();
+        try {
+          return await getDocs(buildQuery());
+        } catch (retryError) {
+          if (isFirestoreOfflineError(retryError)) throw new FirestoreOfflineError();
+          handleFirestoreError(retryError, OperationType.LIST, qPath);
+        }
+      }
       handleFirestoreError(error, OperationType.LIST, qPath);
     }
   };
 
   const [likedSnap, playlistsSnap, searchSnap, streamSnap, artistsSnap] = await Promise.all([
-    runListQuery(likedPath, query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))),
-    runListQuery(playlistsPath, query(collection(db, playlistsPath), orderBy('createdAtMs', 'desc'), limit(50))),
-    runListQuery(searchPath, query(collection(db, searchPath), orderBy('searchedAt', 'desc'), limit(30))),
-    runListQuery(streamPath, query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(200))),
-    runListQuery(artistsPath, query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))),
+    runListQuery(likedPath, () =>
+      query(collection(db, likedPath), orderBy('likedAt', 'desc'), limit(250))
+    ),
+    runListQuery(playlistsPath, () =>
+      query(collection(db, playlistsPath), orderBy('createdAtMs', 'desc'), limit(50))
+    ),
+    runListQuery(searchPath, () =>
+      query(collection(db, searchPath), orderBy('searchedAt', 'desc'), limit(30))
+    ),
+    runListQuery(streamPath, () =>
+      query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(200))
+    ),
+    runListQuery(artistsPath, () =>
+      query(collection(db, artistsPath), orderBy('subscribedAt', 'desc'), limit(150))
+    ),
   ]);
 
   const likedEntries: LikedTrackEntry[] = likedSnap.docs.map(parseLikedTrackDoc);
@@ -218,15 +588,9 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
       const data = plDoc.data();
       const playlistId = String(data.playlistId || plDoc.id);
       const tracksPath = `users/${uid}/playlists/${playlistId}/tracks`;
-      let tracksSnap;
-      try {
-        tracksSnap = await getDocs(
-          query(collection(db, tracksPath), orderBy('addedAt', 'asc'), limit(250))
-        );
-      } catch (error) {
-        if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
-        handleFirestoreError(error, OperationType.LIST, tracksPath);
-      }
+      const tracksSnap = await runListQuery(tracksPath, () =>
+        query(collection(db, tracksPath), orderBy('addedAt', 'asc'), limit(250))
+      );
       const tracks: Track[] = tracksSnap.docs.map((td) => {
         const t = td.data();
         return {
@@ -478,6 +842,12 @@ export function subscribeLikedTracksFromCloud(
       },
       (error) => {
         if (isFirestoreOfflineError(error)) return;
+        if (isFirestoreInternalAssertionError(error)) {
+          void recoverFirestoreClient().finally(() => {
+            onError?.(error);
+          });
+          return;
+        }
         try {
           handleFirestoreError(error, OperationType.LIST, likedPath);
         } catch (wrapped) {
@@ -486,6 +856,12 @@ export function subscribeLikedTracksFromCloud(
       }
     );
   } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      void recoverFirestoreClient().finally(() => {
+        onError?.(err);
+      });
+      return () => {};
+    }
     onError?.(err);
     return () => {};
   }
