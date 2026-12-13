@@ -21,7 +21,7 @@
         "shadow": false,
         "resizable": true,
         "backgroundColor": "#000000",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults"
       }
     ],
     "security": {

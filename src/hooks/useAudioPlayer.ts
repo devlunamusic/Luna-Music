@@ -188,29 +188,47 @@ function ensureYouTubeIframeApi(): Promise<void> {
       resolve();
       return;
     }
+    let settled = false;
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(interval);
+      window.clearTimeout(timeoutId);
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(interval);
+      window.clearTimeout(timeoutId);
+      ytApiPromise = null;
+      reject(err);
+    };
     const prevCallback = window.onYouTubeIframeAPIReady;
     window.onYouTubeIframeAPIReady = () => {
       prevCallback?.();
-      resolve();
+      finishResolve();
     };
     const existing = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
     if (!existing) {
       const script = document.createElement('script');
       script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
-      script.onerror = () => reject(new Error('Failed loading YouTube IFrame API'));
+      script.onerror = () => finishReject(new Error('Failed loading YouTube IFrame API'));
       document.head.appendChild(script);
     }
-    const interval = setInterval(() => {
+    const interval = window.setInterval(() => {
       if (window.YT?.Player) {
-        clearInterval(interval);
-        resolve();
+        finishResolve();
       }
     }, 100);
-    setTimeout(() => {
-      clearInterval(interval);
-      if (window.YT?.Player) resolve();
-    }, 5000);
+    const timeoutId = window.setTimeout(() => {
+      if (window.YT?.Player) {
+        finishResolve();
+      } else {
+        finishReject(new Error('Timed out loading YouTube IFrame API'));
+      }
+    }, 6000);
   });
   return ytApiPromise;
 }
@@ -1010,6 +1028,7 @@ export function useAudioPlayer(
       if (!ytPlayerRef.current) {
         const allowOriginParam =
           typeof window !== 'undefined' &&
+          !isTauriRuntime() &&
           (window.location.protocol === 'https:' || window.location.protocol === 'http:');
         const mountEl = document.createElement('div');
         ytContainerRef.current.replaceChildren(mountEl);
@@ -1460,10 +1479,29 @@ export function useAudioPlayer(
           setIsBuffering(true);
           setPlaybackError(null);
 
-          if (
+          if (isTauriRuntime()) {
+            // In Tauri desktop:
+            // 1. If localhost stream was already resolved but WebView2 <audio> failed/stalled on it, convert that fast source to a same-origin blob: URL first
+            if (sourceFailureReason === 'html5' && ytState.directTried && !ytState.blobTried) {
+              ytState.blobTried = true;
+              const reusedBlobOk = await tryPlayBlobForId(track.id, false);
+              if (reusedBlobOk || seq !== playSeqRef.current) {
+                return true;
+              }
+            }
+
+            // 2. Otherwise run force_fallback blob download (Invidious + yt-dlp -> same-origin blob:)
+            if (sourceFailureReason === 'html5' && !ytState.fallbackDirectTried) {
+              ytState.fallbackDirectTried = true;
+              ytState.blobTried = true;
+              const fallbackBlobOk = await tryPlayBlobForId(track.id, true);
+              if (fallbackBlobOk || seq !== playSeqRef.current) {
+                return true;
+              }
+            }
+          } else if (
             sourceFailureReason === 'html5' &&
-            !ytState.fallbackDirectTried &&
-            (!isTauriRuntime() || ytState.directTried)
+            !ytState.fallbackDirectTried
           ) {
             ytState.fallbackDirectTried = true;
             ytState.directTried = true;
@@ -1473,27 +1511,7 @@ export function useAudioPlayer(
             }
           }
 
-          const canUseYtEmbed = !isTauriRuntime();
-
-          const skipPreBlobBecauseNativeExhausted =
-            isTauriRuntime() && !ytState.directTried && sourceFailureReason === 'html5';
-
-          // In Tauri desktop (no YT embed), try full blob download next; in web browser, jump straight to fast YT embed on stall instead of blocking 8-15s on full blob download
-          if (
-            !canUseYtEmbed &&
-            sourceFailureReason === 'html5' &&
-            !skipPreBlobBecauseNativeExhausted &&
-            !ytState.blobTried
-          ) {
-            ytState.directTried = true;
-            ytState.blobTried = true;
-            const blobOk = await tryPlayBlobForId(track.id, true);
-            if (blobOk || seq !== playSeqRef.current) {
-              return true;
-            }
-          }
-
-          if (canUseYtEmbed && sourceFailureReason === 'html5' && !ytState.ytTried && seq === playSeqRef.current) {
+          if (!isTauriRuntime() && sourceFailureReason === 'html5' && !ytState.ytTried && seq === playSeqRef.current) {
             ytState.ytTried = true;
             try {
               stopAllEngines();
@@ -1506,8 +1524,8 @@ export function useAudioPlayer(
             }
           }
 
-          // Bypass Stage 3: Switch between youtube-nocookie.com and standard youtube.com host
-          if (canUseYtEmbed && !ytState.altHostTried && seq === playSeqRef.current) {
+          // Bypass Stage 3: Switch between youtube-nocookie.com and standard youtube.com host (browser path)
+          if (!isTauriRuntime() && !ytState.altHostTried && seq === playSeqRef.current) {
             ytState.altHostTried = true;
             const altHost = ytHostModeRef.current === 'nocookie' ? 'standard' : 'nocookie';
             stopAllEngines();
@@ -1518,11 +1536,7 @@ export function useAudioPlayer(
           }
 
           // If yt_embed failed on both hosts, try direct blob download before substituting an alternate track
-          if (
-            sourceFailureReason === 'yt_embed' &&
-            !skipPreBlobBecauseNativeExhausted &&
-            !ytState.blobTried
-          ) {
+          if (sourceFailureReason === 'yt_embed' && !ytState.blobTried) {
             ytState.directTried = true;
             ytState.blobTried = true;
             const blobOk = await tryPlayBlobForId(track.id, true);
@@ -1594,14 +1608,12 @@ export function useAudioPlayer(
             if (directAltOk || seq !== playSeqRef.current) {
               return true;
             }
-            if (!isTauriRuntime()) {
-              const blobAltOk = await tryPlayBlobForId(alt.id, true);
-              if (blobAltOk || seq !== playSeqRef.current) {
-                return true;
-              }
+            const blobAltOk = await tryPlayBlobForId(alt.id, !isTauriRuntime());
+            if (blobAltOk || seq !== playSeqRef.current) {
+              return true;
             }
 
-            if (canUseYtEmbed) {
+            if (!isTauriRuntime()) {
               stopAllEngines();
               activeEngineRef.current = 'yt';
               setPlaybackOrigin('youtube_embed');
@@ -1611,12 +1623,17 @@ export function useAudioPlayer(
             }
           }
 
-          if (skipPreBlobBecauseNativeExhausted && !ytState.blobTried && seq === playSeqRef.current) {
-            ytState.directTried = true;
-            ytState.blobTried = true;
-            const blobOk = await tryPlayBlobForId(track.id, true);
-            if (blobOk || seq !== playSeqRef.current) {
+          // Final desktop rescue: try YouTube IFrame embed only after all native direct, blob, and alt-track extractors fail
+          if (isTauriRuntime() && !ytState.ytTried && seq === playSeqRef.current) {
+            ytState.ytTried = true;
+            try {
+              stopAllEngines();
+              activeEngineRef.current = 'yt';
+              setPlaybackOrigin('youtube_embed');
+              await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, 'standard');
               return true;
+            } catch {
+              // ignore embed failure
             }
           }
         } catch (err) {
@@ -2933,7 +2950,8 @@ export function useAudioPlayer(
                 ? 'https://www.youtube.com'
                 : 'https://www.youtube-nocookie.com';
             const allowOriginParam =
-              window.location.protocol === 'https:' || window.location.protocol === 'http:';
+              !isTauriRuntime() &&
+              (window.location.protocol === 'https:' || window.location.protocol === 'http:');
 
             ytPlayerRef.current = new window.YT.Player(mountEl, {
               host: embedHost,

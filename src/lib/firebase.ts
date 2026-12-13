@@ -22,6 +22,8 @@ import {
   enableNetwork,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
+  setLogLevel,
   terminate,
   type Firestore,
 } from 'firebase/firestore';
@@ -34,10 +36,22 @@ const databaseId =
     : undefined;
 
 function createFirestoreDb(): Firestore {
-  return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
+      databaseId
+    );
+  } catch {
+    return databaseId ? getFirestore(app, databaseId) : getFirestore(app);
+  }
 }
 
 export let db: Firestore = createFirestoreDb();
+setLogLevel('silent');
 export const auth = getAuth(app);
 
 export function isFirestoreInternalAssertionError(error: unknown): boolean {
@@ -161,7 +175,10 @@ export async function testConnection(): Promise<void> {
   if (typeof navigator !== 'undefined' && !navigator.onLine) return;
   connectionTested = true;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => reject(new Error('connection timeout')), 2500);
+    });
+    await Promise.race([getDocFromServer(doc(db, 'test', 'connection')), timeoutPromise]);
   } catch (error) {
     if (isFirestoreInternalAssertionError(error)) {
       connectionTested = false;

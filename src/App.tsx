@@ -3026,6 +3026,7 @@ export default function App() {
         searchHistoryCount={recentSearches.length}
         streamHistoryCount={recentTracks.length}
         onClose={handleCloseAuthModal}
+        onUserUpdated={() => setProfileVersion((v) => v + 1)}
       />
 
       {/* Listening Stats & User Profile Popup Modal matching reference screenshot */}
@@ -3460,6 +3461,7 @@ export default function App() {
                     onOpenAuth={() => setAuthModalOpen(true)}
                     onSignOut={handleSignOut}
                     onUpdateDisplayName={handleUpdateDisplayName}
+                    onUserUpdated={() => setProfileVersion((v) => v + 1)}
                     appVersion={appVersion}
                     updateChecking={updateChecking}
                     availableUpdateVersion={availableUpdate?.version ?? null}

@@ -21,7 +21,12 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
-import { auth, sendPasswordResetEmail, type User } from '../../lib/firebase';
+import {
+  auth,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  type User,
+} from '../../lib/firebase';
 import { isTauriRuntime } from '../../lib/vaultBridge';
 import type {
   ApiStatus,
@@ -59,6 +64,7 @@ interface SettingsPageProps {
   onOpenAuth: () => void;
   onSignOut: () => Promise<void>;
   onUpdateDisplayName?: (newName: string) => Promise<void>;
+  onUserUpdated?: () => void;
   appVersion?: string;
   updateChecking?: boolean;
   availableUpdateVersion?: string | null;
@@ -199,6 +205,7 @@ export function SettingsPage({
   onOpenAuth,
   onSignOut,
   onUpdateDisplayName,
+  onUserUpdated,
   appVersion = '1.0.0',
   updateChecking = false,
   availableUpdateVersion = null,
@@ -221,6 +228,8 @@ export function SettingsPage({
   const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [emailVerificationSent, setEmailVerificationSent] = useState(false);
+  const [emailVerifiedNow, setEmailVerifiedNow] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -309,6 +318,53 @@ export function SettingsPage({
     }
   };
 
+  const handleSendVerification = async () => {
+    const liveUser = auth.currentUser || user;
+    if (!liveUser?.email || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await sendEmailVerification(liveUser);
+      setEmailVerificationSent(true);
+      setAccountNotice(
+        `Verification email sent to ${liveUser.email}. Open the link in your inbox, then click I've verified.`
+      );
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to send verification email.'
+      );
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleCheckEmailVerification = async () => {
+    const liveUser = auth.currentUser || user;
+    if (!liveUser || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await liveUser.reload();
+      const refreshed = auth.currentUser || liveUser;
+      if (refreshed.emailVerified) {
+        setEmailVerifiedNow(true);
+        setEmailVerificationSent(false);
+        onUserUpdated?.();
+        setAccountNotice('Your email address has been verified.');
+      } else {
+        setAccountNotice(
+          'Your email is not verified yet. Open the link in your inbox, then try again.'
+        );
+      }
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to check verification status.'
+      );
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
   const handleSignOutClick = async () => {
     if (accountBusy) return;
     setAccountBusy(true);
@@ -350,7 +406,9 @@ export function SettingsPage({
 
   useEffect(() => {
     setDisplayNameInput(user?.displayName || user?.email?.split('@')[0] || '');
-  }, [user?.uid, user?.displayName, user?.email]);
+    setEmailVerificationSent(false);
+    setEmailVerifiedNow(Boolean(user?.emailVerified));
+  }, [user?.uid, user?.displayName, user?.email, user?.emailVerified]);
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
@@ -516,7 +574,7 @@ export function SettingsPage({
                 <>
                   {/* Profile Header */}
                   <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-xl bg-black border border-white/15 flex items-center justify-center text-xl font-semibold text-white shrink-0">
+                    <div className="w-14 h-14 rounded-xl bg-[#242424] border border-white/15 flex items-center justify-center text-xl font-semibold text-white shrink-0">
                       {avatarInitial}
                     </div>
                     <div className="min-w-0 flex-1">
@@ -604,13 +662,43 @@ export function SettingsPage({
                             </p>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          onClick={onOpenAuth}
-                          className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                        >
-                          Manage
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {user.email && !user.emailVerified && !emailVerifiedNow && (
+                            <>
+                              {emailVerificationSent && (
+                                <button
+                                  type="button"
+                                  disabled={accountBusy}
+                                  onClick={() => void handleCheckEmailVerification()}
+                                  className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                >
+                                  I&apos;ve verified
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={accountBusy}
+                                onClick={() => void handleSendVerification()}
+                                className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                              >
+                                {emailVerificationSent ? 'Resend' : 'Verify email'}
+                              </button>
+                            </>
+                          )}
+                          {user.email && (user.emailVerified || emailVerifiedNow) && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 mr-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Verified
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={onOpenAuth}
+                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                          >
+                            Manage
+                          </button>
+                        </div>
                       </div>
 
                       <div className="px-1 py-4 flex items-center justify-between gap-4">
@@ -646,9 +734,20 @@ export function SettingsPage({
                             </p>
                           </div>
                         </div>
-                        <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
-                          {isCloudSynced ? 'Active' : 'Verify email'}
-                        </span>
+                        {isCloudSynced ? (
+                          <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
+                            Active
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={accountBusy}
+                            onClick={() => void handleSendVerification()}
+                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                          >
+                            Verify email
+                          </button>
+                        )}
                       </div>
                     </div>
                   </section>

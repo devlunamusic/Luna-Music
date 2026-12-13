@@ -186,7 +186,7 @@ export function ProfileModal({
           <div className="flex items-center gap-3 min-w-0">
             {/* Profile Initial Avatar */}
             <div className="relative shrink-0">
-              <div className="w-12 h-12 rounded-2xl bg-black border border-white/15 flex items-center justify-center overflow-hidden shadow-lg">
+              <div className="w-12 h-12 rounded-2xl bg-[#242424] border border-white/15 flex items-center justify-center overflow-hidden shadow-lg">
                 <span
                   className="text-2xl font-bold text-white select-none"
                   style={{ fontFamily: 'var(--font-display)' }}

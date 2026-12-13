@@ -76,7 +76,7 @@ pub struct NativeStreamInfoResult {
 static LOCAL_STREAM_SERVER: OnceLock<tokio::sync::OnceCell<(u16, String)>> = OnceLock::new();
 static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, CachedStreamEntry>>> =
     OnceLock::new();
-static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, reqwest::Client>>> =
+static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, (reqwest::Client, u64)>>> =
     OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
@@ -481,11 +481,14 @@ async fn get_cached_http1_ipv4_client(
     sorted_hosts.dedup();
     let cache_key = format!("{timeout_secs}:{}", sorted_hosts.join(","));
 
+    let now = now_millis();
     let cache = HTTP1_IPV4_CLIENT_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
     {
         let guard = cache.read().await;
-        if let Some(client) = guard.get(&cache_key) {
-            return Ok(client.clone());
+        if let Some((client, created_ms)) = guard.get(&cache_key) {
+            if now.saturating_sub(*created_ms) < 120_000 {
+                return Ok(client.clone());
+            }
         }
     }
 
@@ -495,7 +498,7 @@ async fn get_cached_http1_ipv4_client(
     if guard.len() >= 16 {
         guard.clear();
     }
-    guard.insert(cache_key, client.clone());
+    guard.insert(cache_key, (client.clone(), now_millis()));
     Ok(client)
 }
 
@@ -2418,7 +2421,7 @@ fn is_innertube_bot_cooldown_active() -> bool {
 }
 
 fn note_innertube_bot_block() {
-    let until = now_millis().saturating_add(90_000);
+    let until = now_millis().saturating_add(15_000);
     INNERTUBE_BOT_COOLDOWN_UNTIL
         .get_or_init(|| AtomicU64::new(0))
         .store(until, Ordering::Relaxed);
@@ -2444,8 +2447,7 @@ async fn fetch_innertube_player_candidates(
         format!("https://youtubei.googleapis.com/youtubei/v1/player?key={api_key}&prettyPrint=false")
     };
 
-    let mut last_transport_err = String::new();
-    let mut body_text_opt: Option<String> = None;
+    let mut last_err = String::new();
 
     for attempt in 0..2 {
         if attempt == 1 && visitor_data.is_none() {
@@ -2475,19 +2477,19 @@ async fn fetch_innertube_player_candidates(
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_millis(1800), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_millis(2400), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
-                last_transport_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
+                last_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
                 if attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 }
-                return Err(last_transport_err);
+                return Err(last_err);
             }
             Err(_) => {
-                last_transport_err = format!("{}: player request timed out", profile.id);
-                return Err(last_transport_err);
+                last_err = format!("{}: player request timed out", profile.id);
+                return Err(last_err);
             }
         };
 
@@ -2495,63 +2497,66 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        match tokio::time::timeout(Duration::from_millis(1800), resp.text()).await {
-            Ok(Ok(txt)) => {
-                body_text_opt = Some(txt);
-                break;
-            }
+        let body_text = match tokio::time::timeout(Duration::from_millis(2400), resp.text()).await {
+            Ok(Ok(txt)) => txt,
             Ok(Err(e)) => {
-                last_transport_err = format!("{}: player body read error: {}", profile.id, format_reqwest_error(&e));
+                last_err = format!("{}: player body read error: {}", profile.id, format_reqwest_error(&e));
                 if attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     continue;
                 }
-                return Err(last_transport_err);
+                return Err(last_err);
             }
             Err(_) => {
-                last_transport_err = format!("{}: player body read timed out", profile.id);
-                return Err(last_transport_err);
+                last_err = format!("{}: player body read timed out", profile.id);
+                return Err(last_err);
             }
+        };
+
+        let json: serde_json::Value = serde_json::from_str(&body_text)
+            .map_err(|e| format!("{}: invalid player JSON: {e}", profile.id))?;
+
+        if let Some(vd) = json
+            .get("responseContext")
+            .and_then(|c| c.get("visitorData"))
+            .and_then(|v| v.as_str())
+        {
+            store_cached_visitor_data_for_profile(profile.id, vd).await;
         }
-    }
 
-    let body_text = body_text_opt.ok_or_else(|| {
-        if last_transport_err.is_empty() {
-            format!("{}: player body empty", profile.id)
-        } else {
-            last_transport_err
+        let status = json
+            .get("playabilityStatus")
+            .and_then(|p| p.get("status"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN");
+        if status == "OK" {
+            let candidates = pick_innertube_audio_candidates(&json, quality);
+            if candidates.is_empty() {
+                return Err(format!("{}: no direct audio stream", profile.id));
+            }
+            return Ok(candidates);
         }
-    })?;
-    let json: serde_json::Value = serde_json::from_str(&body_text)
-        .map_err(|e| format!("{}: invalid player JSON: {e}", profile.id))?;
 
-    if let Some(vd) = json
-        .get("responseContext")
-        .and_then(|c| c.get("visitorData"))
-        .and_then(|v| v.as_str())
-    {
-        store_cached_visitor_data_for_profile(profile.id, vd).await;
-    }
-
-    let status = json
-        .get("playabilityStatus")
-        .and_then(|p| p.get("status"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
-    if status != "OK" {
         let reason = json
             .get("playabilityStatus")
             .and_then(|p| p.get("reason"))
             .and_then(|v| v.as_str())
             .unwrap_or(status);
-        return Err(format!("{}: {reason}", profile.id));
+        last_err = format!("{}: {reason}", profile.id);
+        if attempt == 0 {
+            if let Some(fresh_vd) = fetch_youtube_visitor_data_for_profile(client, profile, api_key).await {
+                visitor_data = Some(fresh_vd);
+                continue;
+            }
+        }
+        return Err(last_err);
     }
 
-    let candidates = pick_innertube_audio_candidates(&json, quality);
-    if candidates.is_empty() {
-        return Err(format!("{}: no direct audio stream", profile.id));
-    }
-    Ok(candidates)
+    Err(if last_err.is_empty() {
+        format!("{}: player body empty", profile.id)
+    } else {
+        last_err
+    })
 }
 
 async fn ordered_innertube_profiles() -> Vec<InnertubeClientProfile> {
@@ -3132,17 +3137,10 @@ async fn try_ytdlp_stream_urls(
     track_id: &str,
     quality: &str,
 ) -> Result<Vec<LocalStreamSource>, String> {
-    let bin_path = tokio::time::timeout(Duration::from_millis(2500), ensure_ytdlp_binary(setup_client))
+    let bin_path = tokio::time::timeout(Duration::from_secs(12), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary not ready yet".to_string())??;
-    let js_runtime = find_existing_js_runtime().or_else(|| None);
-    let js_runtime = match js_runtime {
-        Some(rt) => Some(rt),
-        None => tokio::time::timeout(Duration::from_millis(1200), ensure_js_runtime(setup_client))
-            .await
-            .ok()
-            .flatten(),
-    };
+    let js_runtime = find_existing_js_runtime();
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -3263,7 +3261,15 @@ async fn try_ytdlp_download(
 ) -> Result<(Vec<u8>, String, String), String> {
     let (bin_res, js_runtime) = tokio::join!(
         ensure_ytdlp_binary(setup_client),
-        ensure_js_runtime(setup_client),
+        async {
+            if let Some(rt) = find_existing_js_runtime() {
+                return Some(rt);
+            }
+            tokio::time::timeout(Duration::from_secs(12), ensure_js_runtime(setup_client))
+                .await
+                .ok()
+                .flatten()
+        }
     );
     let bin_path = bin_res?;
 
@@ -4335,7 +4341,7 @@ async fn probe_stream_source(
     let mut req = req_client
         .get(parsed.clone())
         .header("Accept", "*/*")
-        .header("Range", "bytes=0-32767");
+        .header("Range", "bytes=0-16383");
     if let Some(ref ua) = src.user_agent {
         req = req.header("User-Agent", ua);
     }
@@ -4345,7 +4351,7 @@ async fn probe_stream_source(
             .header("Referer", "https://www.youtube.com/");
     }
 
-    let resp = tokio::time::timeout(Duration::from_millis(1800), req.send())
+    let mut resp = tokio::time::timeout(Duration::from_millis(3000), req.send())
         .await
         .ok()?
         .ok()?;
@@ -4378,10 +4384,28 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    let chunk = tokio::time::timeout(Duration::from_millis(1800), resp.bytes())
-        .await
-        .ok()?
-        .ok()?;
+    // Read bounded prefix chunks so 200 OK non-ranged mirrors (e.g. Invidious local=true) don't buffer megabytes
+    let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
+    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
+    while chunk.len() < 16_384 {
+        let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, resp.chunk()).await {
+            Ok(Ok(Some(piece))) => {
+                let need = 16_384 - chunk.len();
+                let take = piece.len().min(need);
+                chunk.extend_from_slice(&piece[..take]);
+                if chunk.len() >= 1024 && is_likely_audio_header(&chunk) {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    drop(resp);
+
     if !is_likely_audio_header(&chunk) {
         return None;
     }
@@ -4512,6 +4536,49 @@ async fn fetch_upstream_slice(
     })
 }
 
+async fn fetch_upstream_slice_with_retry(
+    client: &reqwest::Client,
+    primary: &LocalStreamSource,
+    sources: &[LocalStreamSource],
+    expected_total: Option<u64>,
+    start: u64,
+    end_incl: u64,
+) -> Result<UpstreamSliceResult, String> {
+    let mut last_err = String::new();
+    for retry in 0..2 {
+        match fetch_upstream_slice(client, primary, start, end_incl).await {
+            Ok(res) if !res.slice.is_empty() => return Ok(res),
+            Ok(_) => last_err = "Empty upstream slice".to_string(),
+            Err(e) => last_err = e,
+        }
+        if retry == 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+    }
+    for alt in sources {
+        if alt.url == primary.url {
+            continue;
+        }
+        if let (Some(exp), Some(alt_len)) = (expected_total, alt.content_length) {
+            if exp != alt_len {
+                continue;
+            }
+        } else if expected_total.is_some() && alt.content_length.is_none() {
+            continue;
+        }
+        if let Ok(res) = fetch_upstream_slice(client, alt, start, end_incl).await {
+            if !res.slice.is_empty() {
+                return Ok(res);
+            }
+        }
+    }
+    Err(if last_err.is_empty() {
+        "Upstream slice failed".to_string()
+    } else {
+        last_err
+    })
+}
+
 async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_token: String) {
     let (reader, mut writer) = stream.into_split();
     let mut buf_reader = BufReader::new(reader);
@@ -4546,12 +4613,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
         }
     }
 
-    let cors_origin = headers_map
-        .get("origin")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty() && !s.contains('\r') && !s.contains('\n'))
-        .unwrap_or("*");
-    let vary_hdr = if cors_origin == "*" { "" } else { "Vary: Origin\r\n" };
+    let cors_origin = "*";
+    let vary_hdr = "";
 
     if method == "OPTIONS" {
         let resp = format!(
@@ -4773,7 +4836,16 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let mut offset = start + first_write_len as u64;
                     while offset <= clamped_end {
                         let next_end = (offset + SLICE_SIZE - 1).min(clamped_end);
-                        match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                        match fetch_upstream_slice_with_retry(
+                            &proxy_client,
+                            &src,
+                            &sources,
+                            total_opt,
+                            offset,
+                            next_end,
+                        )
+                        .await
+                        {
                             Ok(next_res) if !next_res.slice.is_empty() => {
                                 let take_len = next_res.slice.len().min((clamped_end - offset + 1) as usize);
                                 if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
@@ -4822,7 +4894,16 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let mut offset = start + first_write_len as u64;
                     while offset < total {
                         let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
-                        match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                        match fetch_upstream_slice_with_retry(
+                            &proxy_client,
+                            &src,
+                            &sources,
+                            Some(total),
+                            offset,
+                            next_end,
+                        )
+                        .await
+                        {
                             Ok(next_res) if !next_res.slice.is_empty() => {
                                 let take_len = next_res.slice.len().min((total - offset) as usize);
                                 if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
@@ -4881,7 +4962,16 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let mut offset = first_bytes.len() as u64;
                     loop {
                         let next_end = offset + SLICE_SIZE - 1;
-                        match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                        match fetch_upstream_slice_with_retry(
+                            &proxy_client,
+                            &src,
+                            &sources,
+                            None,
+                            offset,
+                            next_end,
+                        )
+                        .await
+                        {
                             Ok(next_res) if !next_res.slice.is_empty() => {
                                 if writer.write_all(&next_res.slice).await.is_err() {
                                     return;
@@ -4909,7 +4999,16 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 let mut offset = first_bytes.len() as u64;
                 while offset < total {
                     let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
-                    match fetch_upstream_slice(&proxy_client, &src, offset, next_end).await {
+                    match fetch_upstream_slice_with_retry(
+                        &proxy_client,
+                        &src,
+                        &sources,
+                        Some(total),
+                        offset,
+                        next_end,
+                    )
+                    .await
+                    {
                         Ok(next_res) if !next_res.slice.is_empty() => {
                             if writer.write_all(&next_res.slice).await.is_err() {
                                 return;
