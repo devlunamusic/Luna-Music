@@ -246,7 +246,7 @@ export async function markPasswordProviderState(
 
 export async function ensureUserProfile(
   user: User,
-  provider: 'google' | 'password',
+  provider: 'password' | 'google' = 'password',
   overrideDisplayName?: string
 ): Promise<EnsureProfileResult> {
   const authUid = sanitizeId(user.uid);
@@ -256,10 +256,8 @@ export async function ensureUserProfile(
   ).toLowerCase();
   const fallbackName = normalizedEmail.split('@')[0] || 'Luna Listener';
   const authPhotoURL = sanitizeImageUrl(user.photoURL);
-  const authHasGoogle =
-    provider === 'google' || user.providerData.some((p) => p.providerId === 'google.com');
-  const authHasPasswordInToken = user.providerData.some((p) => p.providerId === 'password');
-  const authHasPassword = provider === 'password' || authHasPasswordInToken;
+  const authHasGoogle = false;
+  const authHasPassword = true;
 
   let canonicalUid = authUid;
   let emailHash: string | null = null;
@@ -379,14 +377,6 @@ export async function ensureUserProfile(
       const hadPasswordBefore = Boolean(
         existing.hasPassword || existing.authProvider === 'password'
       );
-      if (
-        provider === 'google' &&
-        canonicalUid === authUid &&
-        hadPasswordBefore &&
-        !authHasPasswordInToken
-      ) {
-        passwordUnlinkedByGoogle = true;
-      }
 
       finalHasGoogle = Boolean(existing.hasGoogle || authHasGoogle);
       finalHasPassword =

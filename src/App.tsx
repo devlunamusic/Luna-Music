@@ -1145,9 +1145,7 @@ export default function App() {
         }
 
         if (!effectiveOffline && currentUser) {
-          const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
-            ? 'google'
-            : 'password';
+          const provider = 'password';
           try {
             let resolvedCanonicalUid = effectiveAccountUid || currentUser.uid;
             let migratedLocalUid: string | undefined;
@@ -2833,9 +2831,7 @@ export default function App() {
       await updateProfile(currentUser, { displayName: trimmed });
       await currentUser.reload().catch(() => {});
       setProfileVersion((v) => v + 1);
-      const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
-        ? 'google'
-        : 'password';
+      const provider = 'password';
       await ensureUserProfile(currentUser, provider, trimmed).catch(() => {});
     },
     [currentUser]

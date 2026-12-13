@@ -1,15 +1,11 @@
 import { initializeApp, type FirebaseError } from 'firebase/app';
 import {
   getAuth,
-  GoogleAuthProvider,
   EmailAuthProvider,
-  signInWithPopup,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   fetchSignInMethodsForEmail,
   linkWithCredential,
-  linkWithPopup,
-  reauthenticateWithPopup,
   unlink,
   signOut,
   sendEmailVerification,
@@ -43,8 +39,6 @@ function createFirestoreDb(): Firestore {
 
 export let db: Firestore = createFirestoreDb();
 export const auth = getAuth(app);
-export const googleProvider = new GoogleAuthProvider();
-googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export function isFirestoreInternalAssertionError(error: unknown): boolean {
   const msg = (
@@ -181,15 +175,11 @@ export async function testConnection(): Promise<void> {
 }
 
 export {
-  GoogleAuthProvider,
   EmailAuthProvider,
-  signInWithPopup,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   fetchSignInMethodsForEmail,
   linkWithCredential,
-  linkWithPopup,
-  reauthenticateWithPopup,
   unlink,
   signOut,
   sendEmailVerification,
