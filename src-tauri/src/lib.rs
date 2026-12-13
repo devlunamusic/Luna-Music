@@ -28,6 +28,7 @@ pub fn run() {
                 let _ = win.set_focus();
             }
             tauri::async_runtime::spawn(async {
+                let _ = crypto_vault::ensure_local_stream_server().await;
                 crypto_vault::prewarm_ytdlp_if_missing().await;
             });
             Ok(())
@@ -61,6 +62,8 @@ pub fn run() {
             crypto_vault::vault_fetch_search,
             crypto_vault::vault_fetch_artist_details,
             crypto_vault::vault_resolve_stream_info,
+            crypto_vault::vault_open_offline_stream,
+            crypto_vault::vault_prewarm_stream,
             crypto_vault::vault_fetch_stream_blob,
             crypto_vault::vault_start_google_oauth,
             crypto_vault::vault_await_google_oauth,

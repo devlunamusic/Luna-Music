@@ -341,7 +341,7 @@ export async function downloadAndCacheTrackAudio(
         trackId: cleanId,
         preset,
         audioQuality,
-        customProxyUrl: customProxyUrl || null,
+        customProxyUrl: null,
         skipMirrors: false,
         title: trackMeta?.title || null,
         artist: trackMeta?.artist || null,
@@ -1764,11 +1764,65 @@ export function getLastNativeStreamError(): string | null {
   return lastNativeStreamError;
 }
 
+export async function openNativeOfflineStream(
+  trackId: string
+): Promise<{
+  playbackMode: 'direct';
+  streamProxyUrl: string;
+  mimeType: string;
+  durationSeconds: number;
+  provider: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  const cleanId = assertValidId(trackId);
+  try {
+    const res = await invoke<{
+      playback_mode: string;
+      stream_url: string | null;
+      mime_type: string;
+      duration_seconds: number;
+      provider: string;
+    } | null>('vault_open_offline_stream', {
+      trackId: cleanId,
+    });
+    if (res?.playback_mode === 'direct' && res.stream_url) {
+      return {
+        playbackMode: 'direct',
+        streamProxyUrl: res.stream_url,
+        mimeType: res.mime_type || 'audio/mp4',
+        durationSeconds: Number(res.duration_seconds || 0),
+        provider: res.provider || 'offline_vault',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function prewarmNativeStream(
+  trackId: string,
+  preset: AppSettings['instancePreset'] = 'auto',
+  audioQuality: AppSettings['audioQuality'] = 'best'
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const cleanId = assertValidId(trackId);
+    await invoke('vault_prewarm_stream', {
+      trackId: cleanId,
+      preset,
+      audioQuality,
+    });
+  } catch {
+    // ignore background prewarm failure
+  }
+}
+
 export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  customProxyUrl?: string,
+  _customProxyUrl?: string,
   forceFallback = false
 ): Promise<{
   playbackMode: 'direct' | 'embed';
@@ -1790,7 +1844,7 @@ export async function resolveNativeStreamInfo(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: customProxyUrl || null,
+      customProxyUrl: null,
       forceFallback,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
@@ -1815,7 +1869,7 @@ export async function fetchNativeStreamBlob(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  customProxyUrl?: string,
+  _customProxyUrl?: string,
   forceFallback = true
 ): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
@@ -1827,7 +1881,7 @@ export async function fetchNativeStreamBlob(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: customProxyUrl || null,
+      customProxyUrl: null,
       forceFallback,
     });
     const bytes = base64ToBytes(res.base64);

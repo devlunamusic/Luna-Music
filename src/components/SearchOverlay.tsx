@@ -1,6 +1,6 @@
 import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { searchMusic } from '../lib/apiClient';
+import { prewarmStreamInfo, searchMusic } from '../lib/apiClient';
 import type { ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
@@ -21,7 +21,6 @@ interface SearchOverlayProps {
   onOpenRemotePlaylist: (playlist: PlaylistSummary) => void;
   onOpenArtist: (artist: { id?: string; name: string }) => void;
   monochromeArtwork: boolean;
-  proxyServerUrl?: string;
   isLoggedIn?: boolean;
   onOpenAuth?: () => void;
 }
@@ -42,7 +41,6 @@ export function SearchOverlay({
   onOpenRemotePlaylist,
   onOpenArtist,
   monochromeArtwork,
-  proxyServerUrl,
   isLoggedIn = true,
   onOpenAuth,
 }: SearchOverlayProps) {
@@ -90,7 +88,7 @@ export function SearchOverlay({
        setLoading(true);
        setError(null);
        try {
-         const data = await searchMusic(trimmed, 'all', proxyServerUrl, controller.signal);
+         const data = await searchMusic(trimmed, 'all', undefined, controller.signal);
          setTracks(data.tracks || []);
          setPlaylists(data.playlists || []);
          setArtists(data.artists || []);
@@ -107,7 +105,7 @@ export function SearchOverlay({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [isOffline, isOpen, proxyServerUrl, query]);
+  }, [isOffline, isOpen, query]);
 
   if (!isOpen) return null;
 
@@ -241,6 +239,8 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
+                  onMouseEnter={() => prewarmStreamInfo(track.id)}
+                  onPointerDown={() => prewarmStreamInfo(track.id)}
                   onClick={() => {
                     onAddRecentSearch(track);
                     onPlayTrack(track, [track], { suggestQueue: true });

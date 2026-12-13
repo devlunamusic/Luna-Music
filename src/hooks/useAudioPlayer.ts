@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getStreamAudioBlob, getStreamInfo, searchMusic } from '../lib/apiClient';
+import { getStreamAudioBlob, getStreamInfo, prewarmStreamInfo, searchMusic } from '../lib/apiClient';
 import {
   fetchNativeStreamBlob,
   getLastNativeStreamError,
   isTauriRuntime,
   isValidAudioPayload,
+  openNativeOfflineStream,
   readEncryptedAudio,
   resolveNativeStreamInfo,
   sniffAudioMime,
@@ -811,6 +812,59 @@ export function useAudioPlayer(
         currentIndexRef.current === activeTrackIndex &&
         !crossfadeInProgressRef.current;
 
+      const nativeOffline = isTauriRuntime()
+        ? await openNativeOfflineStream(nextTrackObj.id).catch(() => null)
+        : null;
+      if (!isStillValid()) return;
+
+      if (nativeOffline?.streamProxyUrl) {
+        try {
+          ensureAudioGraph(eqGainsRef.current, true);
+          const standby = getDeck(standbyId);
+          if (!standby) return;
+
+          assignAudioSource(standby.audio, nativeOffline.streamProxyUrl);
+          standby.audio.playbackRate = playbackRateRef.current;
+          setDeckLevel(standbyId, 0);
+
+          await new Promise<void>((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              resolve();
+            };
+            const timer = window.setTimeout(done, 2500);
+            const onReady = () => {
+              window.clearTimeout(timer);
+              done();
+            };
+            if (standby.audio.readyState >= 1) {
+              onReady();
+            } else {
+              standby.audio.addEventListener('loadedmetadata', onReady, { once: true });
+              standby.audio.addEventListener('error', onReady, { once: true });
+            }
+          });
+
+          if (!isStillValid()) {
+            clearDeckAudio(standbyId);
+            return;
+          }
+
+          if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
+            state.durationSeconds = standby.audio.duration;
+          }
+          state.origin = 'offline_vault';
+          state.mode = 'html5';
+          state.ready = true;
+          state.loading = false;
+        } catch {
+          state.loading = false;
+        }
+        return;
+      }
+
       const cachedPreload = await readEncryptedAudio(nextTrackObj.id).catch(() => null);
       if (!isStillValid()) return;
 
@@ -886,7 +940,7 @@ export function useAudioPlayer(
         const info = await getStreamInfo(
           cachedAudioId,
           settingsRef.current.instancePreset,
-          settingsRef.current.proxyServerUrl,
+          undefined,
           settingsRef.current.audioQuality || 'best'
         );
         if (!isStillValid()) return;
@@ -1413,7 +1467,7 @@ export function useAudioPlayer(
               targetVideoId,
               settingsRef.current.instancePreset,
               settingsRef.current.audioQuality || 'best',
-              settingsRef.current.proxyServerUrl,
+              undefined,
               forceFb
             );
             if (seq !== playSeqRef.current) return true;
@@ -1441,7 +1495,7 @@ export function useAudioPlayer(
           const blobRes = await getStreamAudioBlob(
             targetVideoId,
             settingsRef.current.instancePreset,
-            settingsRef.current.proxyServerUrl,
+            undefined,
             forceFb
           );
           if (seq !== playSeqRef.current) return true;
@@ -1472,7 +1526,7 @@ export function useAudioPlayer(
               targetVideoId,
               settingsRef.current.instancePreset,
               settingsRef.current.audioQuality || 'best',
-              settingsRef.current.proxyServerUrl,
+              undefined,
               forceFb
             );
             if (seq !== playSeqRef.current) return true;
@@ -1494,7 +1548,7 @@ export function useAudioPlayer(
             const streamFallback = await getStreamInfo(
               targetVideoId,
               settingsRef.current.instancePreset,
-              settingsRef.current.proxyServerUrl,
+              undefined,
               settingsRef.current.audioQuality || 'best',
               forceFb
             );
@@ -1600,8 +1654,7 @@ export function useAudioPlayer(
 
             const songRes = await searchMusic(
               baseQuery,
-              'songs',
-              settingsRef.current.proxyServerUrl
+              'songs'
             ).catch(() => ({
               tracks: [] as Track[],
               playlists: [],
@@ -1612,8 +1665,7 @@ export function useAudioPlayer(
             if (strictCandidates.length === 0) {
               const broadRes = await searchMusic(
                 `${baseQuery} audio`.trim(),
-                'all',
-                settingsRef.current.proxyServerUrl
+                'all'
               ).catch(() => ({ tracks: [] as Track[], playlists: [], artists: [] }));
               for (const cand of broadRes.tracks) pushCandidate(cand);
             }
@@ -1781,12 +1833,67 @@ export function useAudioPlayer(
         }
       };
 
+      const prewarmQueueAhead = (playingTrackId: string) => {
+        if (isOfflineRef.current) return;
+        const q = queueRef.current;
+        const idx = currentIndexRef.current;
+        const candidates = [q[idx + 1], q[idx + 2]].filter(
+          (t): t is Track => Boolean(t?.id && t.id !== playingTrackId)
+        );
+        for (const t of candidates) {
+          prewarmStreamInfo(
+            t.id,
+            settingsRef.current.instancePreset,
+            settingsRef.current.audioQuality || 'best'
+          );
+        }
+      };
+
       const tryPlayVaultId = async (vaultTrackId: string): Promise<boolean> => {
         try {
+          const deck = getDeck(targetDeckId);
+          if (!deck) return false;
+
+          // Zero-copy native loopback stream for offline files on PC desktop (avoids base64 IPC / atob / Blob delay)
+          if (isTauriRuntime()) {
+            const nativeOffline = await openNativeOfflineStream(vaultTrackId);
+            if (seq !== playSeqRef.current) return true;
+            if (nativeOffline?.streamProxyUrl) {
+              ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
+              const effectiveStartSec = resumeAt;
+              activeEngineRef.current = 'html5';
+              assignAudioSource(deck.audio, nativeOffline.streamProxyUrl);
+              deck.audio.playbackRate = playbackRateRef.current;
+              setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
+              setPlaybackOrigin('offline_vault');
+              applyHtml5ResumeSeek(deck.audio, effectiveStartSec);
+              await deck.audio.play();
+              if (seq !== playSeqRef.current) return true;
+
+              if (
+                effectiveStartSec > 0 &&
+                Math.abs((deck.audio.currentTime || 0) - effectiveStartSec) > 0.35
+              ) {
+                try {
+                  deck.audio.currentTime = effectiveStartSec;
+                } catch {
+                  // ignore
+                }
+              }
+              setCurrentTime(effectiveStartSec);
+              if (crossfadeInMs > 0) {
+                rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
+              }
+              setIsPlaying(true);
+              setIsBuffering(false);
+              prewarmQueueAhead(vaultTrackId);
+              return true;
+            }
+          }
+
           const cached = await readEncryptedAudio(vaultTrackId);
           if (seq !== playSeqRef.current) return true;
-          const deck = getDeck(targetDeckId);
-          if (cached && isValidAudioPayload(cached.bytes) && deck) {
+          if (cached && isValidAudioPayload(cached.bytes)) {
             ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
             const effectiveStartSec = resumeAt;
 
@@ -1821,6 +1928,7 @@ export function useAudioPlayer(
 
             setIsPlaying(true);
             setIsBuffering(false);
+            prewarmQueueAhead(vaultTrackId);
             return true;
           }
         } catch {
@@ -1866,7 +1974,7 @@ export function useAudioPlayer(
         const info = await getStreamInfo(
           playVideoId,
           settingsRef.current.instancePreset,
-          settingsRef.current.proxyServerUrl,
+          undefined,
           settingsRef.current.audioQuality || 'best'
         );
         if (seq !== playSeqRef.current) return;
@@ -1931,6 +2039,7 @@ export function useAudioPlayer(
 
           setIsPlaying(true);
           setIsBuffering(false);
+          prewarmQueueAhead(playVideoId);
           return;
         }
 
@@ -2534,6 +2643,13 @@ export function useAudioPlayer(
       const existing = new Set(prev.map((t) => t.id));
       const fresh = tracksToAdd.filter((t) => !existing.has(t.id));
       if (fresh.length === 0) return prev;
+      if (!isOfflineRef.current && fresh[0]?.id) {
+        prewarmStreamInfo(
+          fresh[0].id,
+          settingsRef.current.instancePreset,
+          settingsRef.current.audioQuality || 'best'
+        );
+      }
       return [...prev, ...fresh];
     });
   }, []);

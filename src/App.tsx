@@ -1382,8 +1382,7 @@ export default function App() {
               if (cloudSeeds.length > 0) {
                 void getPersonalizedTopTracks(
                   cloudSeeds,
-                  settingsRef.current.instancePreset,
-                  settingsRef.current.proxyServerUrl
+                  settingsRef.current.instancePreset
                 )
                   .then((suggested) => {
                     if (!active || suggested.length === 0) return;
@@ -1608,7 +1607,7 @@ export default function App() {
       setHomeLoading(true);
     }
     setHomeError(null);
-    void getApiStatus(settings.proxyServerUrl)
+    void getApiStatus()
       .then((status) => setApiStatus(status))
       .catch(() => {});
 
@@ -1624,14 +1623,13 @@ export default function App() {
         getHomeFeed(
           1,
           settings.instancePreset,
-          settings.proxyServerUrl,
+          undefined,
           forceSpinner
         ),
         historySeeds.length > 0
           ? getPersonalizedTopTracks(
               historySeeds,
-              settings.instancePreset,
-              settings.proxyServerUrl
+              settings.instancePreset
             )
           : Promise.resolve([] as Track[]),
       ]);
@@ -1687,7 +1685,7 @@ export default function App() {
     } finally {
       setHomeLoading(false);
     }
-  }, [settings.instancePreset, settings.proxyServerUrl]);
+  }, [settings.instancePreset]);
 
   const fetchMoreHomeFeed = useCallback(async () => {
     if (homeLoadingMore || !homeHasMore || effectiveOffline) return;
@@ -1696,7 +1694,7 @@ export default function App() {
       const data = await getHomeFeed(
         2,
         settings.instancePreset,
-        settings.proxyServerUrl,
+        undefined,
         false
       );
       setHomeTracks((prev) => {
@@ -1731,7 +1729,7 @@ export default function App() {
     } finally {
       setHomeLoadingMore(false);
     }
-  }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset, settings.proxyServerUrl]);
+  }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset]);
 
   useEffect(() => {
     if (effectiveOffline) {
@@ -1998,7 +1996,7 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
-          settings.proxyServerUrl,
+          undefined,
           {
             title: track.title,
             artist: track.artist,
@@ -2050,7 +2048,6 @@ export default function App() {
       settings.downloadLimitGb,
       settings.downloadQuality,
       settings.instancePreset,
-      settings.proxyServerUrl,
       upsertDownloadEntry,
     ]
   );
@@ -2117,7 +2114,7 @@ export default function App() {
 
       let success = false;
       try {
-        success = await cacheTrackArtistImage(track, settings.proxyServerUrl);
+        success = await cacheTrackArtistImage(track);
       } catch {
         success = false;
       } finally {
@@ -2140,7 +2137,7 @@ export default function App() {
       }
       return success;
     },
-    [refreshVaultStats, settings.proxyServerUrl]
+    [refreshVaultStats]
   );
 
   const cacheLyricsOnlyToVault = useCallback(
@@ -2160,7 +2157,7 @@ export default function App() {
         if (existing) {
           success = true;
         } else {
-          const fetched = await prefetchLyricsForTrack(track, settings.proxyServerUrl);
+          const fetched = await prefetchLyricsForTrack(track);
           if (fetched) {
             await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
             success = true;
@@ -2191,7 +2188,7 @@ export default function App() {
       }
       return success;
     },
-    [refreshVaultStats, settings.proxyServerUrl, upsertDownloadEntry]
+    [refreshVaultStats, upsertDownloadEntry]
   );
 
   const cacheTrackAudioToVault = useCallback(
@@ -2437,7 +2434,7 @@ export default function App() {
         void getSuggestedQueueForTrack(
           track,
           settings.instancePreset,
-          settings.proxyServerUrl,
+          undefined,
           controller.signal
         )
           .then((suggestions) => {
@@ -2456,7 +2453,7 @@ export default function App() {
         setQueueSuggestLoading(false);
       }
     },
-    [effectiveOffline, player, settings.instancePreset, settings.proxyServerUrl]
+    [effectiveOffline, player, settings.instancePreset]
   );
 
   const handleAddTracksToQueue = useCallback(
@@ -2588,7 +2585,7 @@ export default function App() {
         };
       }
       try {
-        const details = await getPlaylistDetails(ytPlaylistId, settings.proxyServerUrl, true);
+        const details = await getPlaylistDetails(ytPlaylistId, undefined, true);
         const dedupedTracks: Track[] = [];
         const seenIds = new Set<string>();
         for (const t of details.tracks || []) {
@@ -2639,7 +2636,7 @@ export default function App() {
         };
       }
     },
-    [cloudUid, effectiveOffline, markPendingCloudSync, reportCloudError, settings.proxyServerUrl, storageScope, userPlaylists.length, verifiedUser]
+    [cloudUid, effectiveOffline, markPendingCloudSync, reportCloudError, storageScope, userPlaylists.length, verifiedUser]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -2736,8 +2733,7 @@ export default function App() {
 
       try {
         const details = await getArtistDetails(
-          { id: artist.id, name: cleanName, preset: settings.instancePreset },
-          settings.proxyServerUrl
+          { id: artist.id, name: cleanName, preset: settings.instancePreset }
         );
         if (artistFetchSeqRef.current !== seq) return;
         setArtistPageState({
@@ -2758,7 +2754,7 @@ export default function App() {
         });
       }
     },
-    [effectiveOffline, navIndex, settings.instancePreset, settings.proxyServerUrl]
+    [effectiveOffline, navIndex, settings.instancePreset]
   );
 
   const handleOpenRemotePlaylist = useCallback(async (summary: PlaylistSummary) => {
@@ -2771,12 +2767,12 @@ export default function App() {
     });
     setRemotePlaylist({ summary, tracks: [], loading: true });
     try {
-      const data = await getPlaylistDetails(summary.id, settings.proxyServerUrl);
+      const data = await getPlaylistDetails(summary.id);
       setRemotePlaylist({ summary, tracks: data.tracks || [], loading: false });
     } catch {
       setRemotePlaylist({ summary, tracks: [], loading: false });
     }
-  }, [navIndex, settings.proxyServerUrl]);
+  }, [navIndex]);
 
   const handleSaveRemotePlaylistLocally = useCallback(
     (summary: PlaylistSummary, tracks: Track[]) => {
@@ -3033,7 +3029,6 @@ export default function App() {
         onOpenRemotePlaylist={handleOpenRemotePlaylist}
         onOpenArtist={(a) => void handleOpenArtist(a)}
         monochromeArtwork={settings.monochromeArtwork}
-        proxyServerUrl={settings.proxyServerUrl}
         isLoggedIn={Boolean(verifiedUser)}
         onOpenAuth={() => setAuthModalOpen(true)}
       />
