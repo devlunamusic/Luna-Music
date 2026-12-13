@@ -1862,12 +1862,19 @@ async fn download_audio_url_full(
     let parsed = validate_external_url(url_str, allow_local)?;
     let attach_web_origin = should_attach_web_origin(&parsed, attach_web_origin_override);
 
-    let attempt_download = |active_client: &reqwest::Client| async {
-        if is_googlevideo_url(&parsed) {
+    async fn attempt_download(
+        active_client: &reqwest::Client,
+        parsed: &url::Url,
+        content_length_hint: Option<u64>,
+        attach_web_origin: bool,
+        hint_mime: Option<&str>,
+        ua_override: Option<&str>,
+    ) -> Result<(Vec<u8>, String), String> {
+        if is_googlevideo_url(parsed) {
             if let Some(total_len) = content_length_hint.filter(|&n| n > 0) {
                 match download_audio_googlevideo_chunked(
                     active_client,
-                    &parsed,
+                    parsed,
                     total_len,
                     attach_web_origin,
                     hint_mime,
@@ -1882,7 +1889,7 @@ async fn download_audio_url_full(
                         }
                         download_audio_single_get(
                             active_client,
-                            &parsed,
+                            parsed,
                             attach_web_origin,
                             hint_mime,
                             ua_override,
@@ -1894,7 +1901,7 @@ async fn download_audio_url_full(
             } else {
                 download_audio_fallback_modes(
                     active_client,
-                    &parsed,
+                    parsed,
                     attach_web_origin,
                     hint_mime,
                     ua_override,
@@ -1904,22 +1911,40 @@ async fn download_audio_url_full(
         } else {
             download_audio_fallback_modes(
                 active_client,
-                &parsed,
+                parsed,
                 attach_web_origin,
                 hint_mime,
                 ua_override,
             )
             .await
         }
-    };
+    }
 
-    let (bytes, mime) = match attempt_download(client).await {
+    let (bytes, mime) = match attempt_download(
+        client,
+        &parsed,
+        content_length_hint,
+        attach_web_origin,
+        hint_mime,
+        ua_override,
+    )
+    .await
+    {
         Ok(res) => res,
         Err(primary_err) => {
             if is_googlevideo_url(&parsed) && has_ipv4_route() {
                 if let Some(host) = parsed.host_str() {
                     if let Ok(fallback_client) = get_cached_http1_ipv4_client(65, &[host]).await {
-                        attempt_download(&fallback_client).await.or(Err(primary_err))?
+                        attempt_download(
+                            &fallback_client,
+                            &parsed,
+                            content_length_hint,
+                            attach_web_origin,
+                            hint_mime,
+                            ua_override,
+                        )
+                        .await
+                        .or(Err(primary_err))?
                     } else {
                         return Err(primary_err);
                     }
@@ -4496,7 +4521,6 @@ pub async fn vault_download_liked_audio(
             if let Ok(master_key) = load_or_create_master_key() {
                 if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
                     if is_valid_audio_payload(&plaintext) {
-                        is_valid_existing = true;
                         cleanup_other_audio_files(&audio_dir, id);
                         let detected_mime = sniff_audio_mime(&plaintext, None);
                         return Ok(DownloadAudioResult {
@@ -9877,7 +9901,7 @@ pub async fn vault_fetch_search(
     let client = build_http_client(12)?;
 
     let mut tracks: Vec<PlaylistTrackResult> = Vec::new();
-    let mut playlists: Vec<HomePlaylistSummary> = Vec::new();
+    let playlists: Vec<HomePlaylistSummary>;
     let mut artists: Vec<ArtistSummaryResult> = Vec::new();
     let mut seen_tracks: HashSet<String> = HashSet::new();
     let mut seen_artists: HashSet<String> = HashSet::new();
