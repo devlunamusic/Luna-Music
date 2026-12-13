@@ -10205,7 +10205,9 @@ fn open_oauth_webview_window(
     url: &str,
     label: &str,
 ) -> Result<(), String> {
-    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
+    let parsed = url
+        .parse()
+        .map_err(|e| format!("Invalid OAuth URL: {e}"))?;
     if let Some(existing) = app.get_webview_window(label) {
         let _ = existing.unminimize();
         let _ = existing.show();
@@ -10401,7 +10403,7 @@ pub async fn vault_open_external_url(
     session_id: Option<String>,
     prefer_in_app: Option<bool>,
 ) -> Result<(), String> {
-    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Invalid URL".to_string())?;
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "Invalid URL".to_string())?;
     let host = parsed.host_str().unwrap_or("");
     let is_safe_oauth_url = (parsed.scheme() == "http" && (host == "localhost" || host == "127.0.0.1"))
         || parsed.scheme() == "https";
