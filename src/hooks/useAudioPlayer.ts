@@ -121,7 +121,7 @@ declare global {
 }
 
 interface YTPlayer {
-  loadVideoById: (id: string) => void;
+  loadVideoById: (idOrOpts: string | { videoId: string; startSeconds?: number }) => void;
   playVideo: () => void;
   pauseVideo: () => void;
   stopVideo: () => void;
@@ -301,6 +301,7 @@ export function useAudioPlayer(
   const ytBufferingSinceRef = useRef<number | null>(null);
   const ytLastProgressRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const html5StallBaseTimeRef = useRef<number | null>(null);
+  const lastPlaybackPosRef = useRef<{ seq: number; sec: number }>({ seq: 0, sec: 0 });
 
   const needsInitialLoadRef = useRef(false);
   const pendingSeekRef = useRef(0);
@@ -522,6 +523,12 @@ export function useAudioPlayer(
       window.removeEventListener('touchstart', onGesture, true);
     };
   }, []);
+
+  useEffect(() => {
+    if (!isTauriRuntime() && !isOffline) {
+      void ensureYouTubeIframeApi().catch(() => {});
+    }
+  }, [isOffline]);
 
   const ensureAudioGraph = useCallback(
     (gains: number[], forceConnect: boolean = false) => {
@@ -929,9 +936,12 @@ export function useAudioPlayer(
         }
       }
 
+      const initialSeek = initialSeekSeconds > 0 ? initialSeekSeconds : 0;
       pendingYtVideoIdRef.current = videoId;
-      pendingYtSeekRef.current = initialSeekSeconds > 0 ? initialSeekSeconds : 0;
+      pendingYtSeekRef.current = initialSeek;
       pendingYtSeqRef.current = seq;
+      ytBufferingSinceRef.current = null;
+      ytLastProgressRef.current = { t: initialSeek, at: Date.now() };
 
       const startYtFadeIn = () => {
         if (ytFadeTimerRef.current) {
@@ -994,7 +1004,7 @@ export function useAudioPlayer(
               setPlaybackError(lastPlaybackErrorDetailRef.current || 'Unable to play this track.');
             }
           })();
-        }, 7000);
+        }, 8000);
       };
 
       if (!ytPlayerRef.current) {
@@ -1032,6 +1042,7 @@ export function useAudioPlayer(
               rel: 0,
               playsinline: 1,
               enablejsapi: 1,
+              ...(initialSeek > 0 ? { start: Math.floor(initialSeek) } : {}),
               ...(allowOriginParam
                 ? { origin: window.location.origin, widget_referrer: window.location.href }
                 : {}),
@@ -1057,11 +1068,11 @@ export function useAudioPlayer(
                 startYtFadeIn();
                 ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
                 if (pendingYtVideoIdRef.current !== videoId) {
-                  ytPlayerRef.current?.loadVideoById?.(pendingYtVideoIdRef.current);
-                }
-                if (pendingYtSeekRef.current > 0) {
-                  ytPlayerRef.current?.seekTo?.(pendingYtSeekRef.current, true);
-                  pendingYtSeekRef.current = 0;
+                  const targetId = pendingYtVideoIdRef.current;
+                  const targetSeek = pendingYtSeekRef.current;
+                  ytPlayerRef.current?.loadVideoById?.(
+                    targetSeek > 0 ? { videoId: targetId, startSeconds: targetSeek } : targetId
+                  );
                 }
                 ytPlayerRef.current?.playVideo?.();
                 armYtWatchdog();
@@ -1088,7 +1099,10 @@ export function useAudioPlayer(
                   if (pendingYtSeekRef.current > 0) {
                     const seekSec = pendingYtSeekRef.current;
                     pendingYtSeekRef.current = 0;
-                    ytPlayerRef.current?.seekTo?.(seekSec, true);
+                    const curYt = ytPlayerRef.current?.getCurrentTime?.() || 0;
+                    if (Math.abs(curYt - seekSec) > 1.2) {
+                      ytPlayerRef.current?.seekTo?.(seekSec, true);
+                    }
                   }
                   ytLastProgressRef.current = {
                     t: ytPlayerRef.current?.getCurrentTime?.() || 0,
@@ -1146,10 +1160,13 @@ export function useAudioPlayer(
       } else {
         if (seq !== playSeqRef.current || activeEngineRef.current !== 'yt') return;
         const startSec = initialSeekSeconds > 0 ? initialSeekSeconds : 0;
+        pendingYtSeekRef.current = startSec;
         if (ytReadyRef.current && typeof ytPlayerRef.current?.loadVideoById === 'function') {
           ytPlayerRef.current.unMute?.();
           startYtFadeIn();
-          ytPlayerRef.current.loadVideoById(videoId);
+          ytPlayerRef.current.loadVideoById(
+            startSec > 0 ? { videoId, startSeconds: startSec } : videoId
+          );
           ytPlayerRef.current.setPlaybackRate?.(playbackRateRef.current);
           if (typeof ytPlayerRef.current.playVideo === 'function') {
             ytPlayerRef.current.playVideo();
@@ -1164,7 +1181,9 @@ export function useAudioPlayer(
                 window.clearInterval(checkTimer);
                 ytPlayerRef.current.unMute?.();
                 startYtFadeIn();
-                ytPlayerRef.current.loadVideoById(videoId);
+                ytPlayerRef.current.loadVideoById(
+                  startSec > 0 ? { videoId, startSeconds: startSec } : videoId
+                );
                 ytPlayerRef.current.setPlaybackRate?.(playbackRateRef.current);
                 ytPlayerRef.current.playVideo?.();
                 armYtWatchdog();
@@ -1224,11 +1243,14 @@ export function useAudioPlayer(
           return false;
         }
 
+        const trackedPos =
+          lastPlaybackPosRef.current.seq === seq ? lastPlaybackPosRef.current.sec : 0;
         const rawPos =
           activeEngineRef.current === 'html5'
             ? deck.audio.currentTime || 0
             : ytPlayerRef.current?.getCurrentTime?.() || 0;
-        const resumeAtSec = Number.isFinite(rawPos) && rawPos > 0.5 ? rawPos : 0;
+        const bestPos = Math.max(Number.isFinite(rawPos) ? rawPos : 0, trackedPos);
+        const resumeAtSec = Number.isFinite(bestPos) && bestPos > 0.4 ? bestPos : 0;
 
         const clearHtml5Watchdog = () => {
           if (html5WatchdogTimerRef.current) {
@@ -1261,7 +1283,7 @@ export function useAudioPlayer(
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 4000);
+          }, 5500);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -1288,10 +1310,14 @@ export function useAudioPlayer(
           setDeckLevel(deckId, crossfadeInMs > 0 ? 0 : 1);
           setPlaybackOrigin('newpipe_stream');
           if (resumeAtSec > 0) {
+            let seekApplied = false;
             const doResumeSeek = () => {
-              if (seq !== playSeqRef.current) return;
+              if (seekApplied || seq !== playSeqRef.current) return;
               try {
-                deck.audio.currentTime = resumeAtSec;
+                if (Math.abs((deck.audio.currentTime || 0) - resumeAtSec) > 0.8) {
+                  deck.audio.currentTime = resumeAtSec;
+                }
+                seekApplied = true;
               } catch {
                 // ignore
               }
@@ -1300,6 +1326,7 @@ export function useAudioPlayer(
               doResumeSeek();
             } else {
               deck.audio.addEventListener('loadedmetadata', doResumeSeek, { once: true });
+              deck.audio.addEventListener('canplay', doResumeSeek, { once: true });
             }
           }
           if (!isBlobUrl) {
@@ -1446,11 +1473,14 @@ export function useAudioPlayer(
             }
           }
 
+          const canUseYtEmbed = !isTauriRuntime();
+
           const skipPreBlobBecauseNativeExhausted =
             isTauriRuntime() && !ytState.directTried && sourceFailureReason === 'html5';
 
-          // For HTML5 stream failures, try blob URL next; for yt_embed mid-playback stalls, switch embed host fast instead of waiting 9-15s on blob downloads
+          // In Tauri desktop (no YT embed), try full blob download next; in web browser, jump straight to fast YT embed on stall instead of blocking 8-15s on full blob download
           if (
+            !canUseYtEmbed &&
             sourceFailureReason === 'html5' &&
             !skipPreBlobBecauseNativeExhausted &&
             !ytState.blobTried
@@ -1462,8 +1492,6 @@ export function useAudioPlayer(
               return true;
             }
           }
-
-          const canUseYtEmbed = !isTauriRuntime();
 
           if (canUseYtEmbed && sourceFailureReason === 'html5' && !ytState.ytTried && seq === playSeqRef.current) {
             ytState.ytTried = true;
@@ -1485,7 +1513,6 @@ export function useAudioPlayer(
             stopAllEngines();
             activeEngineRef.current = 'yt';
             setPlaybackOrigin('youtube_embed');
-            ytState.inFlight = false;
             await loadYtAndPlayRef.current(track.id, resumeAtSec, seq, crossfadeInMs, altHost);
             return true;
           }
@@ -1642,7 +1669,7 @@ export function useAudioPlayer(
       const songRes = await Promise.race([
         searchMusic(query, 'songs', settingsRef.current.proxyServerUrl),
         new Promise<{ tracks: Track[]; playlists: never[]; artists: never[] }>((resolve) =>
-          window.setTimeout(() => resolve({ tracks: [], playlists: [], artists: [] }), 1000)
+          window.setTimeout(() => resolve({ tracks: [], playlists: [], artists: [] }), 650)
         ),
       ]);
       const match =
@@ -1689,6 +1716,7 @@ export function useAudioPlayer(
         inFlight: false,
       };
       const resumeAt = Math.max(0, initialSeekSeconds || 0);
+      lastPlaybackPosRef.current = { seq, sec: resumeAt };
       const crossfadeInMs = options?.crossfadeInMs ?? 0;
       const preserveOutgoing = options?.preserveOutgoingDeckId;
       activeOnlineTrackRef.current = null;
@@ -2186,7 +2214,7 @@ export function useAudioPlayer(
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
             void recoveryFnRef.current('html5');
           }
-        }, 3500);
+        }, 5500);
       };
 
       const onTime = () => {
@@ -2194,6 +2222,9 @@ export function useAudioPlayer(
           return;
         }
         const cur = audio.currentTime || 0;
+        if (cur > 0) {
+          lastPlaybackPosRef.current = { seq: playSeqRef.current, sec: cur };
+        }
         if (
           html5StallBaseTimeRef.current !== null &&
           Math.abs(cur - html5StallBaseTimeRef.current) >= 0.15
@@ -2366,6 +2397,9 @@ export function useAudioPlayer(
           const pState = ytPlayerRef.current.getPlayerState?.();
           if (Number.isFinite(t)) {
             setCurrentTime(t);
+            if (t > 0 && st && pState === st.PLAYING) {
+              lastPlaybackPosRef.current = { seq: playSeqRef.current, sec: t };
+            }
             if (Math.abs(t - ytLastProgressRef.current.t) >= 0.1) {
               ytLastProgressRef.current = { t, at: Date.now() };
               ytBufferingSinceRef.current = null;
@@ -2383,7 +2417,7 @@ export function useAudioPlayer(
             if (!ytBufferingSinceRef.current) {
               ytBufferingSinceRef.current = Date.now();
             } else if (
-              Date.now() - ytBufferingSinceRef.current > 4500 &&
+              Date.now() - ytBufferingSinceRef.current > 7500 &&
               !ytWatchdogTimerRef.current
             ) {
               ytBufferingSinceRef.current = null;

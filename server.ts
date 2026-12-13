@@ -564,12 +564,54 @@ async function executeYtMusicSearch(
   const data = (await resp.json()) as Record<string, unknown>;
 
   const rawItems = collectNodesByKey(data, 'musicResponsiveListItemRenderer');
+  const rawTopCards = collectNodesByKey(data, 'musicCardShelfRenderer');
   const seenTracks = new Set<string>();
   const tracks: NormalizedTrack[] = [];
   const playlists: NormalizedPlaylist[] = [];
   const seenPlaylists = new Set<string>();
   const artists: NormalizedArtist[] = [];
   const seenArtists = new Set<string>();
+
+  for (const card of rawTopCards) {
+    const titleObj = card.title as Record<string, unknown> | undefined;
+    const titleRuns = (titleObj?.runs as Array<Record<string, unknown>> | undefined) || [];
+    const navEp =
+      (titleRuns[0]?.navigationEndpoint as Record<string, unknown> | undefined) ??
+      (card.onTap as Record<string, unknown> | undefined);
+    const browseEp = navEp?.browseEndpoint as Record<string, unknown> | undefined;
+    const browseId = browseEp?.browseId;
+    const pageType = (
+      (browseEp?.browseEndpointContextSupportedConfigs as Record<string, unknown> | undefined)
+        ?.browseEndpointContextMusicConfig as Record<string, unknown> | undefined
+    )?.pageType;
+    const rawSub = extractText(card.subtitle as Record<string, unknown> | undefined).trim();
+    const isProfileSub = /^Profile\b/i.test(rawSub);
+    const isArtistCard =
+      !isProfileSub &&
+      typeof browseId === 'string' &&
+      (pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
+        (pageType !== 'MUSIC_PAGE_TYPE_USER_CHANNEL' &&
+          /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId) &&
+          /^Artist\b/i.test(rawSub)));
+
+    if (isArtistCard && !seenArtists.has(browseId)) {
+      const name = stripTopicSuffix(extractText(titleObj));
+      const subscriberText = rawSub
+        .replace(/^Artist\s*[•·-]\s*/i, '')
+        .replace(/^Artist$/i, '')
+        .trim();
+      const thumb = cleanArtistAvatarUrl(pickLargestThumbnail(card.thumbnail));
+      if (name) {
+        seenArtists.add(browseId);
+        artists.push({
+          id: browseId,
+          name,
+          thumbnail: thumb,
+          ...(subscriberText ? { subscriberText } : {}),
+        });
+      }
+    }
+  }
 
   for (const item of rawItems) {
     const nav = item.navigationEndpoint as Record<string, unknown> | undefined;
@@ -580,16 +622,30 @@ async function executeYtMusicSearch(
         ?.browseEndpointContextMusicConfig as Record<string, unknown> | undefined
     )?.pageType;
 
+    const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+    const rawSub = extractText(
+      (flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text
+    ).trim();
+    const isProfileOrUserChannel =
+      pageType === 'MUSIC_PAGE_TYPE_USER_CHANNEL' || /^Profile\b/i.test(rawSub);
+
     if (
       typeof browseId === 'string' &&
-      ((browseId.startsWith('UC') && /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId)) ||
-        pageType === 'MUSIC_PAGE_TYPE_ARTIST')
+      /^UC[a-zA-Z0-9_-]{10,}$/.test(browseId) &&
+      isProfileOrUserChannel
     ) {
-      const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
+      continue;
+    }
+
+    if (
+      typeof browseId === 'string' &&
+      (pageType === 'MUSIC_PAGE_TYPE_ARTIST' ||
+        (/^UC[a-zA-Z0-9_-]{10,}$/.test(browseId) &&
+          (/^(?:Artist|Monthly)\b/i.test(rawSub) || rawSub.toLowerCase().includes('monthly audience'))))
+    ) {
       const name = stripTopicSuffix(
         extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text)
       );
-      const rawSub = extractText((flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text).trim();
       const subscriberText = rawSub
         .replace(/^Artist\s*[•·-]\s*/i, '')
         .replace(/^Artist$/i, '')
@@ -608,9 +664,8 @@ async function executeYtMusicSearch(
     }
 
     if (typeof browseId === 'string' && (browseId.startsWith('VL') || browseId.startsWith('PL') || browseId.startsWith('MPREb_'))) {
-      const flexCols = (item.flexColumns as Array<Record<string, unknown>> | undefined) || [];
       const title = extractText((flexCols[0]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text);
-      const subtitle = extractText((flexCols[1]?.musicResponsiveListItemFlexColumnRenderer as Record<string, unknown> | undefined)?.text);
+      const subtitle = rawSub;
       const thumb = pickLargestThumbnail(item.thumbnail);
       if (title && !seenPlaylists.has(browseId) && PLAYLIST_ID_RE.test(browseId)) {
         seenPlaylists.add(browseId);
@@ -653,6 +708,123 @@ function prioritizeAudioTracks(tracks: NormalizedTrack[]): NormalizedTrack[] {
   return [...audioTracks, ...neutralTracks, ...videoTracks];
 }
 
+function filterRelevantArtists(
+  artists: NormalizedArtist[],
+  query: string,
+  topTracks: NormalizedTrack[]
+): NormalizedArtist[] {
+  const cleanText = (s: string) =>
+    stripTopicSuffix(s)
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const qNorm = cleanText(query);
+  if (!qNorm) return [];
+
+  const stopWords = new Set([
+    'the',
+    'a',
+    'an',
+    'and',
+    'of',
+    'in',
+    'on',
+    'for',
+    'with',
+    'feat',
+    'ft',
+    'featuring',
+    'official',
+    'music',
+    'video',
+    'audio',
+    'song',
+    'songs',
+    'lyrics',
+    'remix',
+  ]);
+  const qTokens = qNorm.split(/\s+/).filter((w) => w.length >= 2 && !stopWords.has(w));
+
+  const primaryTrackArtistNames = new Set<string>();
+  const firstTrack = topTracks[0];
+  if (firstTrack?.artist) {
+    for (const part of firstTrack.artist.split(/\s*(?:,|&|\bfeat\.?\b|\bft\.?\b|\bx\b|•)\s*/i)) {
+      const n = cleanText(part);
+      if (n && n !== 'unknown artist') primaryTrackArtistNames.add(n);
+    }
+  }
+
+  const parseFollowerCount = (sub?: string): number => {
+    if (!sub) return 0;
+    const m = sub.match(/([\d.,]+)\s*([KMB])?\s*(?:monthly audience|subscribers)/i);
+    if (!m) return 0;
+    const num = Number(m[1].replace(/,/g, ''));
+    if (!Number.isFinite(num)) return 0;
+    const unit = (m[2] || '').toUpperCase();
+    const mult = unit === 'B' ? 1e9 : unit === 'M' ? 1e6 : unit === 'K' ? 1e3 : 1;
+    return Math.round(num * mult);
+  };
+
+  const firstTrackTitleNorm = firstTrack?.title ? cleanText(firstTrack.title) : '';
+
+  const scored: Array<{ artist: NormalizedArtist; score: number; followers: number }> = [];
+  for (const a of artists) {
+    if ((a.subscriberText || '').toLowerCase().startsWith('profile')) continue;
+    const aNorm = cleanText(a.name);
+    if (!aNorm) continue;
+
+    const followers = parseFollowerCount(a.subscriberText);
+    const hasMonthlyAudience = (a.subscriberText || '').toLowerCase().includes('monthly audience');
+
+    // Drop tiny spam channels named after the top song or cover bands with < 5K subscribers
+    if (followers > 0 && followers < 5000 && !hasMonthlyAudience) {
+      if (firstTrackTitleNorm && aNorm === firstTrackTitleNorm) continue;
+      if (/\b(?:cover|tribute|karaoke|instrumental)\b/i.test(a.name) && !/\b(?:cover|tribute|karaoke|instrumental)\b/i.test(query)) {
+        continue;
+      }
+    }
+
+    let score = 0;
+    if (aNorm === qNorm) {
+      score = 100;
+    } else if (qNorm.length >= 3 && aNorm.startsWith(qNorm)) {
+      score = 90;
+    } else if (qNorm.length >= 3 && aNorm.includes(qNorm)) {
+      score = 80;
+    } else if (aNorm.length >= 4 && qNorm.includes(aNorm)) {
+      score = 75;
+    } else {
+      const aTokens = aNorm.split(/\s+/).filter((w) => w.length >= 2 && !stopWords.has(w));
+      if (
+        aTokens.length > 0 &&
+        aTokens.every((at) =>
+          qTokens.some((qt) => at === qt || (qt.length >= 3 && at.startsWith(qt)))
+        )
+      ) {
+        score = 70;
+      } else if (primaryTrackArtistNames.has(aNorm)) {
+        score = 60;
+      }
+    }
+
+    if (score > 0) {
+      if (hasMonthlyAudience) score += 25;
+      else if (followers >= 100_000) score += 15;
+      scored.push({ artist: a, score, followers });
+    }
+  }
+
+  const hasMajorArtist = scored.some((s) => s.followers >= 50_000);
+  const filtered = hasMajorArtist
+    ? scored.filter((s) => s.followers === 0 || s.followers >= 5000)
+    : scored;
+
+  filtered.sort((x, y) => y.score - x.score || y.followers - x.followers);
+  return filtered.map((s) => s.artist).slice(0, 4);
+}
+
 async function fetchYtMusicSearch(
   query: string,
   filter: string
@@ -669,33 +841,19 @@ async function fetchYtMusicSearch(
     const playlists = generalOutcome.status === 'fulfilled' ? generalOutcome.value.playlists : [];
 
     const seenArtists = new Set<string>();
-    const artists: NormalizedArtist[] = [];
+    const rawArtists: NormalizedArtist[] = [];
     const addArtistList = (list: NormalizedArtist[]) => {
       for (const a of list) {
         if (!seenArtists.has(a.id)) {
           seenArtists.add(a.id);
-          artists.push(a);
+          rawArtists.push(a);
         }
       }
     };
-    if (artistsOutcome.status === 'fulfilled') addArtistList(artistsOutcome.value.artists);
     if (generalOutcome.status === 'fulfilled') addArtistList(generalOutcome.value.artists);
+    if (artistsOutcome.status === 'fulfilled') addArtistList(artistsOutcome.value.artists);
 
-    const qLower = query.trim().toLowerCase();
-    artists.sort((a, b) => {
-      const aIsProfile = (a.subscriberText || '').toLowerCase().startsWith('profile');
-      const bIsProfile = (b.subscriberText || '').toLowerCase().startsWith('profile');
-      if (aIsProfile !== bIsProfile) return aIsProfile ? 1 : -1;
-      const aExact = a.name.trim().toLowerCase() === qLower;
-      const bExact = b.name.trim().toLowerCase() === qLower;
-      if (aExact !== bExact) return aExact ? -1 : 1;
-      const aStarts = a.name.trim().toLowerCase().startsWith(qLower);
-      const bStarts = b.name.trim().toLowerCase().startsWith(qLower);
-      if (aStarts !== bStarts) return aStarts ? -1 : 1;
-      return 0;
-    });
-
-    if (songTracks.length === 0 && generalTracks.length === 0 && playlists.length === 0 && artists.length === 0) {
+    if (songTracks.length === 0 && generalTracks.length === 0 && playlists.length === 0 && rawArtists.length === 0) {
       if (generalOutcome.status === 'rejected') throw generalOutcome.reason;
       if (songsOutcome.status === 'rejected') throw songsOutcome.reason;
     }
@@ -704,16 +862,22 @@ async function fetchYtMusicSearch(
     const prioritized = prioritizeAudioTracks([...songTracks, ...generalTracks]);
     const nonVideo = prioritized.filter((t) => t.isAudio !== false);
     const tracks = nonVideo.length > 0 ? nonVideo : prioritized;
-    return { tracks, playlists, artists: artists.slice(0, 8) };
+    const artists = filterRelevantArtists(rawArtists, query, tracks);
+    return { tracks, playlists, artists };
   }
 
   const single = await executeYtMusicSearch(query, filter);
   const prioritized = prioritizeAudioTracks(single.tracks);
   const nonVideo = filter === 'videos' ? prioritized : prioritized.filter((t) => t.isAudio !== false);
+  const finalTracks = nonVideo.length > 0 ? nonVideo : prioritized;
+  const artists =
+    filter === 'artists'
+      ? filterRelevantArtists(single.artists, query, finalTracks)
+      : single.artists.slice(0, 4);
   return {
-    tracks: nonVideo.length > 0 ? nonVideo : prioritized,
+    tracks: finalTracks,
     playlists: single.playlists,
-    artists: single.artists.slice(0, 8),
+    artists,
   };
 }
 
@@ -1186,7 +1350,7 @@ async function resolveNewpipeStreamUncached(
     const endpoint = `${node.url}/streams/${videoId}${node.withKey ? keyQuery : ''}`;
     const resp = await fetch(endpoint, {
       headers: node.withKey ? buildNewpipeHeaders() : { Accept: 'application/json' },
-      signal: AbortSignal.timeout(1800),
+      signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
     });
     if (!resp.ok) throw new Error('Candidate failed');
     const json = (await resp.json()) as {
@@ -1401,7 +1565,7 @@ async function resolveNewpipeStreamUncached(
             contentCheckOk: true,
             racyCheckOk: true,
           }),
-          signal: AbortSignal.timeout(forceFallback ? 3200 : 1800),
+          signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
@@ -1467,7 +1631,7 @@ async function resolveNewpipeStreamUncached(
   const pipedTasks = publicPipedNodes.map(async (nodeUrl) => {
     const resp = await fetch(`${nodeUrl}/streams/${videoId}`, {
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(1800),
+      signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
     });
     if (!resp.ok) throw new Error('Piped HTTP error');
     const json = (await resp.json()) as {
@@ -1538,7 +1702,7 @@ async function resolveNewpipeStreamUncached(
     try {
       const resp = await fetch(`${nodeUrl}/api/v1/videos/${videoId}`, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(1800),
+        signal: AbortSignal.timeout(forceFallback ? 2600 : 1100),
       });
       if (resp.ok) {
         const json = (await resp.json()) as {
@@ -1587,11 +1751,13 @@ async function resolveNewpipeStreamUncached(
       // probe single local proxy candidate below
     }
 
-    streams.push({
-      url: `${nodeUrl}/latest_version?id=${videoId}&itag=140&local=true`,
-      type: 'audio/mp4',
-      bitrate: 128000,
-    });
+    if (streams.length > 0 || forceFallback) {
+      streams.push({
+        url: `${nodeUrl}/latest_version?id=${videoId}&itag=140&local=true`,
+        type: 'audio/mp4',
+        bitrate: 128000,
+      });
+    }
 
     for (const cand of streams) {
       if (isAllowedUpstreamAudioUrl(cand.url, configuredBase, nodeUrl) && (await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000))) {
@@ -1637,7 +1803,7 @@ async function resolveNewpipeStreamUncached(
       const fastWinner = await Promise.race([
         Promise.any(allDirectTasks),
         new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), forceFallback ? 4200 : 1800)
+          setTimeout(() => resolve(null), forceFallback ? 3400 : 1150)
         ),
       ]);
       if (fastWinner?.audioUrl) {
@@ -2198,10 +2364,11 @@ async function createApp() {
             if (tracks.length > 0 || playlists.length > 0 || artists.length > 0) {
               const prioritized = prioritizeAudioTracks(tracks);
               const nonVideo = filter === 'videos' ? prioritized : prioritized.filter((t) => t.isAudio !== false);
+              const finalTracks = nonVideo.length > 0 ? nonVideo : prioritized;
               return res.json({
-                tracks: nonVideo.length > 0 ? nonVideo : prioritized,
+                tracks: finalTracks,
                 playlists,
-                artists: artists.slice(0, 8),
+                artists: filterRelevantArtists(artists, q, finalTracks),
                 source: 'newpipe',
               });
             }
@@ -3990,7 +4157,7 @@ async function createApp() {
         reqEnd: number | null,
         isPartialResponse: boolean
       ) => {
-        const PROBE_BYTES = 262_144;
+        const PROBE_BYTES = 65_536;
         const CHUNK_BYTES = 524_288;
         const firstEnd = reqEnd !== null ? Math.min(reqStart + PROBE_BYTES - 1, reqEnd) : reqStart + PROBE_BYTES - 1;
 

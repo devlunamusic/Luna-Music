@@ -1162,49 +1162,58 @@ export async function getStreamInfo(
   } | null = null;
 
   const base = getCleanBaseUrl(customProxyUrl);
-  if (!isTauriRuntime() || Boolean(base)) {
-    const targetUrl = `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`;
-    const result = await safeFetchJson<{
-      playbackMode: 'direct' | 'embed';
-      streamProxyUrl: string | null;
-      durationSeconds?: number;
-      provider?: string;
-    }>(targetUrl, { signal: AbortSignal.timeout(forceFallback ? 6500 : 3500) });
+  const canUseServer = !isTauriRuntime() || Boolean(base);
 
-    if (result.ok && result.data) {
-      if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
-        const resolvedUrl = result.data.streamProxyUrl.startsWith('/')
-          ? `${base}${result.data.streamProxyUrl}`
-          : result.data.streamProxyUrl;
-        return {
-          ...result.data,
-          streamProxyUrl: resolvedUrl,
-        };
-      }
-      if (result.data.playbackMode === 'embed') {
-        serverEmbedFallback = {
+  const serverTask = canUseServer
+    ? safeFetchJson<{
+        playbackMode: 'direct' | 'embed';
+        streamProxyUrl: string | null;
+        durationSeconds?: number;
+        provider?: string;
+      }>(
+        `${base}/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`,
+        { signal: AbortSignal.timeout(forceFallback ? 5000 : 1400) }
+      ).then((result) => {
+        if (result.ok && result.data) {
+          if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
+            const resolvedUrl = result.data.streamProxyUrl.startsWith('/')
+              ? `${base}${result.data.streamProxyUrl}`
+              : result.data.streamProxyUrl;
+            return {
+              ...result.data,
+              streamProxyUrl: resolvedUrl,
+            };
+          }
+          if (result.data.playbackMode === 'embed') {
+            serverEmbedFallback = {
+              playbackMode: 'embed',
+              streamProxyUrl: null,
+              durationSeconds: result.data.durationSeconds || 180,
+              provider: result.data.provider,
+            };
+          }
+        }
+        throw new Error('Server did not return direct stream');
+      })
+    : Promise.reject(new Error('No server proxy'));
+
+  // In Tauri desktop without custom proxy server, native Rust resolver already raced Innertube, Piped, Invidious, and yt-dlp without CORS.
+  // Skip redundant browser fetch() probes that would waste time before recovery.
+  if (isTauriRuntime() && !base) {
+    try {
+      return await serverTask;
+    } catch {
+      return (
+        serverEmbedFallback || {
           playbackMode: 'embed',
           streamProxyUrl: null,
-          durationSeconds: result.data.durationSeconds || 180,
-          provider: result.data.provider,
-        };
-      }
+          durationSeconds: 180,
+        }
+      );
     }
   }
 
-  // In Tauri desktop without custom proxy server, native Rust resolver already raced Innertube, Piped, Invidious, and yt-dlp without CORS.
-  // Skip redundant browser fetch() probes that would waste 3.5-7s before recovery.
-  if (isTauriRuntime() && !base) {
-    return (
-      serverEmbedFallback || {
-        playbackMode: 'embed',
-        streamProxyUrl: null,
-        durationSeconds: 180,
-      }
-    );
-  }
-
-  // Browser direct Piped / Invidious mirror fallback (verify URL actually plays from current IP before returning)
+  // Browser direct Piped / Invidious mirror fallback (raced in parallel with serverTask)
   const pipedMirrors = [
     ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
     'https://api.piped.private.coffee',
@@ -1218,13 +1227,17 @@ export async function getStreamInfo(
     'https://yewtu.be',
   ];
 
+  const mirrorTimeoutMs = forceFallback ? 2600 : 1050;
+  const raceBudgetMs = forceFallback ? 3600 : 1200;
+
   try {
-    const mirrorResult = await Promise.race([
+    const directWinner = await Promise.race([
       Promise.any([
+        serverTask,
         ...pipedMirrors.map(async (mirror) => {
           const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
             headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(1500),
+            signal: AbortSignal.timeout(mirrorTimeoutMs),
           });
           if (!resp.ok) throw new Error('Mirror failed');
           const json = (await resp.json()) as {
@@ -1275,9 +1288,9 @@ export async function getStreamInfo(
           throw new Error('Invidious local proxy unavailable');
         }),
       ]),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), raceBudgetMs)),
     ]);
-    if (mirrorResult) return mirrorResult;
+    if (directWinner) return directWinner;
   } catch {
     // final fallback to embed player
   }

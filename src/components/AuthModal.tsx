@@ -78,6 +78,7 @@ export function AuthModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
+  const [emailAlreadyInUse, setEmailAlreadyInUse] = useState(false);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -222,8 +223,6 @@ export function AuthModal({
   }
 
   if (user) return null;
-
-  const [emailAlreadyInUse, setEmailAlreadyInUse] = useState(false);
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
