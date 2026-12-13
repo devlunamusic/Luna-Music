@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     io::Cursor,
-    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -37,7 +37,24 @@ static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (S
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> =
     OnceLock::new();
 static INNERTUBE_BOT_COOLDOWN_UNTIL: OnceLock<AtomicU64> = OnceLock::new();
+static ACTIVE_RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static HAS_IPV4_ROUTE: OnceLock<bool> = OnceLock::new();
 const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+
+fn is_resolve_superseded(expected_seq: Option<u64>) -> bool {
+    match expected_seq {
+        Some(seq) => ACTIVE_RESOLVE_SEQ.load(Ordering::Relaxed) != seq,
+        None => false,
+    }
+}
+
+fn has_ipv4_route() -> bool {
+    *HAS_IPV4_ROUTE.get_or_init(|| {
+        std::net::UdpSocket::bind("0.0.0.0:0")
+            .and_then(|s| s.connect("1.1.1.1:80"))
+            .is_ok()
+    })
+}
 
 #[derive(Clone)]
 struct LocalStreamSource {
@@ -461,6 +478,10 @@ async fn build_http1_ipv4_client(timeout_secs: u64, hosts_to_pin: &[&str]) -> Re
         .pool_idle_timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(8)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36");
+
+    if has_ipv4_route() {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
 
     for &host in hosts_to_pin {
         let addrs = resolve_ipv4_addrs_for_host(host, 443).await;
@@ -2402,14 +2423,14 @@ async fn fetch_youtube_visitor_data_for_profile(
         req = apply_yt_auth_headers(req, "https://music.youtube.com", true);
     }
 
-    let resp = tokio::time::timeout(Duration::from_millis(1000), req.json(&body).send())
+    let resp = tokio::time::timeout(Duration::from_millis(2000), req.json(&body).send())
         .await
         .ok()?
         .ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let text = tokio::time::timeout(Duration::from_millis(1000), resp.text())
+    let text = tokio::time::timeout(Duration::from_millis(2000), resp.text())
         .await
         .ok()?
         .ok()?;
@@ -2522,7 +2543,7 @@ async fn fetch_innertube_player_candidates(
             req = req.header("X-Goog-Visitor-Id", vd);
         }
 
-        let resp = match tokio::time::timeout(Duration::from_millis(2400), req.json(&body).send()).await {
+        let resp = match tokio::time::timeout(Duration::from_millis(3500), req.json(&body).send()).await {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
                 last_err = format!("{}: player request failed: {}", profile.id, format_reqwest_error(&e));
@@ -2542,7 +2563,7 @@ async fn fetch_innertube_player_candidates(
             return Err(format!("{}: player HTTP {}", profile.id, resp.status()));
         }
 
-        let body_text = match tokio::time::timeout(Duration::from_millis(2400), resp.text()).await {
+        let body_text = match tokio::time::timeout(Duration::from_millis(3500), resp.text()).await {
             Ok(Ok(txt)) => txt,
             Ok(Err(e)) => {
                 last_err = format!("{}: player body read error: {}", profile.id, format_reqwest_error(&e));
@@ -2947,20 +2968,14 @@ pub async fn prewarm_ytdlp_if_missing() {
     };
     let (yt_res, _) = tokio::join!(ensure_ytdlp_binary(&client), ensure_js_runtime(&client));
     if let Ok(bin_path) = yt_res {
-        let should_update = fs::metadata(&bin_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(7 * 24 * 60 * 60));
-
         let mut warm_cmd = new_silent_std_command(&bin_path);
         warm_cmd
-            .arg(if should_update { "--update" } else { "--version" })
+            .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let mut tokio_warm = tokio::process::Command::from(warm_cmd);
-        let _ = tokio::time::timeout(Duration::from_secs(45), tokio_warm.status()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(15), tokio_warm.status()).await;
     }
 }
 
@@ -3132,9 +3147,9 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=96]/bestaudio[vcodec=none][ext=webm][abr<=96]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][abr<=96]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][abr<=96]/bestaudio[vcodec=none][acodec^=mp4a]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3]/bestaudio[vcodec=none]",
-        "balanced" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=160]/bestaudio[vcodec=none][ext=webm][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][abr<=160]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][abr<=160]/bestaudio[vcodec=none][acodec^=mp4a]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3]/bestaudio[vcodec=none]",
-        _ => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=webm][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol^=http]/bestaudio[vcodec=none][acodec^=mp4a]/bestaudio[vcodec=none][ext=webm]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3]/bestaudio[vcodec=none]",
+        "saver" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=96]/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=96]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=96]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=96]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
+        "balanced" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=160]/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=160]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=160]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
+        _ => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=webm][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=webm][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
     }
 }
 
@@ -3208,42 +3223,36 @@ async fn try_ytdlp_stream_urls(
     track_id: &str,
     quality: &str,
 ) -> Result<Vec<LocalStreamSource>, String> {
-    let bin_path = tokio::time::timeout(Duration::from_secs(12), ensure_ytdlp_binary(setup_client))
+    let bin_path = tokio::time::timeout(Duration::from_secs(8), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary not ready yet".to_string())??;
-    let js_runtime = if let Some(rt) = find_existing_js_runtime() {
-        Some(rt)
-    } else {
-        tokio::time::timeout(Duration::from_millis(1500), ensure_js_runtime(setup_client))
-            .await
-            .ok()
-            .flatten()
-    };
+    let js_runtime = find_existing_js_runtime();
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
     let mut std_cmd = new_silent_std_command(&bin_path);
-    std_cmd
-        .args([
-            "--no-playlist",
-            "--no-warnings",
-            "-4",
-            "--socket-timeout",
-            "5",
-        ]);
+    std_cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--socket-timeout",
+        "5",
+    ]);
+    if has_ipv4_route() {
+        std_cmd.arg("-4");
+    }
     if let Some((kind, ref rt_path)) = js_runtime {
         std_cmd.arg("--js-runtimes");
         std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
         std_cmd.args([
             "--extractor-args",
-            "youtube:player_client=android_vr,tv,web_embedded,mweb,web",
+            "youtube:player_client=android_vr,ios,tv,web_embedded,mweb,web",
             "--remote-components",
             "ejs:github",
         ]);
     } else {
         std_cmd.args([
             "--extractor-args",
-            "youtube:player_client=android_vr,tv,web_embedded,mweb",
+            "youtube:player_client=ios,android_vr,tv,web_embedded,mweb",
         ]);
     }
     std_cmd
@@ -3254,7 +3263,7 @@ async fn try_ytdlp_stream_urls(
 
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(11), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(14), cmd.output())
         .await
         .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
         .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
@@ -3343,21 +3352,12 @@ async fn try_ytdlp_download(
     track_id: &str,
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let (bin_res, js_runtime) = tokio::join!(
-        ensure_ytdlp_binary(setup_client),
-        async {
-            if let Some(rt) = find_existing_js_runtime() {
-                return Some(rt);
-            }
-            tokio::time::timeout(Duration::from_secs(10), ensure_js_runtime(setup_client))
-                .await
-                .ok()
-                .flatten()
-        }
-    );
-    let bin_path = bin_res?;
+    let bin_path = tokio::time::timeout(Duration::from_secs(18), ensure_ytdlp_binary(setup_client))
+        .await
+        .map_err(|_| "yt-dlp binary download timed out".to_string())??;
+    let js_runtime = find_existing_js_runtime();
 
-    // Download strictly audio-only stereo AAC (m4a) or Opus (webm) over progressive HTTPS (never video)
+    // Download strictly audio-only stereo AAC (m4a/mp4) or Opus (webm) over progressive HTTPS (never video)
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -3394,7 +3394,6 @@ async fn try_ytdlp_download(
                     || lower.ends_with(".temp")
                     || lower.ends_with(".txt")
                     || lower.ends_with(".json")
-                    || lower.ends_with(".mp4")
                     || lower.ends_with(".mkv")
                     || lower.ends_with(".ts")
                     || lower.ends_with(".avi")
@@ -3405,6 +3404,7 @@ async fn try_ytdlp_download(
                     continue;
                 }
                 let is_audio_ext = lower.ends_with(".m4a")
+                    || lower.ends_with(".mp4")
                     || lower.ends_with(".webm")
                     || lower.ends_with(".opus")
                     || lower.ends_with(".ogg")
@@ -3425,15 +3425,19 @@ async fn try_ytdlp_download(
         None
     };
 
-    let build_args = |extra: &[&str], with_runtime: bool, with_ejs: bool| -> Vec<String> {
+    let build_args = |extra: &[&str], with_runtime: bool, with_ejs: bool, force_ipv4: bool| -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--no-playlist".into(),
             "--newline".into(),
             "--no-mtime".into(),
             "--no-part".into(),
-            "-4".into(),
+        ];
+        if force_ipv4 {
+            args.push("-4".into());
+        }
+        args.extend([
             "--socket-timeout".into(),
-            "12".into(),
+            "10".into(),
             "--retries".into(),
             "2".into(),
             "--fragment-retries".into(),
@@ -3442,7 +3446,7 @@ async fn try_ytdlp_download(
             "6".into(),
             "--max-filesize".into(),
             "80M".into(),
-        ];
+        ]);
         if with_runtime {
             if let Some((kind, ref rt_path)) = js_runtime {
                 args.push("--js-runtimes".into());
@@ -3467,16 +3471,17 @@ async fn try_ytdlp_download(
     let mut attempt_errors: Vec<String> = Vec::new();
     let mut saw_bot_check = false;
 
-    // Attempt 1: yt-dlp fast audio clients over IPv4 with activity watchdog (allows up to 70s if actively downloading)
+    // Attempt 1: yt-dlp fast audio clients (IPv4 if available)
     let args1 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=android_vr,tv,web_embedded,mweb,web",
+            "youtube:player_client=android_vr,ios,tv,web_embedded,mweb,web",
         ],
         true,
         true,
+        has_ipv4_route(),
     );
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 70, 18).await?;
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 38, 15).await?;
     if att1.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3494,17 +3499,18 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(err1);
 
-    // Attempt 2: EJS-backed alternative web/TV audio clients without cookies
+    // Attempt 2: alternative client order without -4 (allows IPv6-only/VPN connections)
     clear_staging(&tmp_dir);
     let args2 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=web_embedded,tv,web,android_vr",
+            "youtube:player_client=ios,tv,web_embedded,mweb,android_vr",
         ],
         true,
         true,
+        false,
     );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 70, 18).await?;
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 32, 14).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3522,12 +3528,12 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(err2);
 
-    // Attempt 3: If IP triggered YouTube bot check, try cookies from locally installed browsers
+    // Attempt 3: If IP triggered YouTube bot check, try cookies from locally installed browsers (Firefox prioritized on Windows)
     if saw_bot_check {
         for browser in detect_installed_cookie_browsers().into_iter().take(2) {
             clear_staging(&tmp_dir);
-            let args3 = build_args(&["--cookies-from-browser", browser], true, true);
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 35, 12).await {
+            let args3 = build_args(&["--cookies-from-browser", browser], true, true, false);
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 18, 10).await {
                 if att3.success {
                     if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                         if let Ok(bytes) = fs::read(&target_file) {
@@ -3651,11 +3657,18 @@ async fn try_invidious_fallback_download(
     track_id: &str,
     quality: &str,
 ) -> Option<(Vec<u8>, String, String)> {
-    let (i0, i1, i2) = tokio::join!(
-        probe_invidious_node(api_client, "https://inv.nadeko.net", track_id, quality),
-        probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id, quality),
-        probe_invidious_node(api_client, "https://yewtu.be", track_id, quality),
-    );
+    let (i0, i1, i2) = tokio::time::timeout(
+        Duration::from_millis(2800),
+        async {
+            tokio::join!(
+                probe_invidious_node(api_client, "https://inv.nadeko.net", track_id, quality),
+                probe_invidious_node(api_client, "https://invidious.nerdvpn.de", track_id, quality),
+                probe_invidious_node(api_client, "https://yewtu.be", track_id, quality),
+            )
+        },
+    )
+    .await
+    .ok()?;
     let racers: Vec<RaceCandidate> = [i0, i1, i2]
         .into_iter()
         .flatten()
@@ -3670,7 +3683,7 @@ async fn try_invidious_fallback_download(
         })
         .collect();
 
-    match race_download_candidates(dl_client, racers, 22).await {
+    match race_download_candidates(dl_client, racers, 8).await {
         Ok((bytes, provider)) => {
             let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
             Some((bytes, mime, provider))
@@ -3914,20 +3927,19 @@ async fn download_audio_bytes_for_yt_id(
             CachedStreamEntry::Remote { sources, provider, created_ms, .. }
                 if !sources.is_empty() && now.saturating_sub(created_ms) < 5 * 60 * 1000 =>
             {
-                let ua_override = sources[0].user_agent.clone();
-                let urls: Vec<(String, String, Option<u64>)> = sources
+                let racers: Vec<RaceCandidate> = sources
                     .into_iter()
-                    .take(2)
-                    .map(|s| (s.url, s.mime_type, s.content_length))
+                    .take(3)
+                    .map(|s| RaceCandidate {
+                        provider: provider.clone(),
+                        ua_override: s.user_agent,
+                        urls: vec![(s.url, s.mime_type, s.content_length)],
+                    })
                     .collect();
-                if !urls.is_empty() {
+                if !racers.is_empty() {
                     if let Ok((bytes, won_provider)) = race_download_candidates(
                         dl_client,
-                        vec![RaceCandidate {
-                            provider,
-                            ua_override,
-                            urls,
-                        }],
+                        racers,
                         20,
                     )
                     .await
@@ -4036,17 +4048,35 @@ async fn download_audio_bytes_for_yt_id(
         let mut it_err_count: usize = 0;
         let mut it_bot_count: usize = 0;
         let it_total = if in_it_cooldown { 0 } else { wave1.len() };
-        let wave1_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        let wave1_start = tokio::time::Instant::now();
+        let cand_deadline = wave1_start + Duration::from_millis(3800);
+        let dl_deadline = wave1_start + Duration::from_millis(26_000);
 
         loop {
             if !cand_open && active_workers == 0 {
                 break;
             }
             let now = tokio::time::Instant::now();
-            if now >= wave1_deadline {
+            if cand_open && now >= cand_deadline {
+                cand_open = false;
+                dl_tx_opt.take();
+                for h in resolver_handles.drain(..) {
+                    h.abort();
+                }
+                if active_workers == 0 {
+                    break;
+                }
+            }
+            let active_deadline = if active_workers > 0 { dl_deadline } else { cand_deadline };
+            if now >= active_deadline {
                 break;
             }
-            let remaining = wave1_deadline - now;
+            let next_cutoff = if cand_open {
+                cand_deadline.min(active_deadline)
+            } else {
+                active_deadline
+            };
+            let remaining = next_cutoff.saturating_duration_since(now);
             tokio::select! {
                 maybe_cand = cand_rx.recv(), if cand_open => {
                     match maybe_cand {
@@ -4064,7 +4094,7 @@ async fn download_audio_bytes_for_yt_id(
                                                 continue;
                                             }
                                             match tokio::time::timeout(
-                                                Duration::from_secs(18),
+                                                Duration::from_secs(20),
                                                 download_audio_url_full(
                                                     &client,
                                                     &url,
@@ -4140,7 +4170,14 @@ async fn download_audio_bytes_for_yt_id(
                                 break;
                             }
                         }
-                        Ok(None) | Err(_) => {
+                        Ok(None) => {
+                            break;
+                        }
+                        Err(_) => {
+                            // If cand_deadline elapsed while downloads are active, continue loop to let dl_deadline govern
+                            if active_workers > 0 && tokio::time::Instant::now() < dl_deadline {
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -4770,8 +4807,13 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
     let vary_hdr = "";
 
     if method == "OPTIONS" {
+        let req_headers = headers_map
+            .get("access-control-request-headers")
+            .map(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Range, Content-Type, Access-Control-Request-Private-Network");
         let resp = format!(
-            "HTTP/1.1 204 No Content\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Range, Content-Type, Access-Control-Request-Private-Network\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 204 No Content\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: {req_headers}\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
         );
         let _ = writer.write_all(resp.as_bytes()).await;
         let _ = writer.flush().await;
@@ -4993,13 +5035,20 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             }
             let mut total_opt = slice_res.total_opt.or(src.content_length);
             if total_opt.is_none() {
-                if let Ok(probe_resp) = proxy_client
+                let mut probe_req = proxy_client
                     .get(&src.url)
+                    .header("Accept", "*/*")
                     .header(reqwest::header::RANGE, "bytes=0-0")
-                    .timeout(Duration::from_millis(1500))
-                    .send()
-                    .await
-                {
+                    .timeout(Duration::from_millis(1500));
+                if let Some(ref ua) = src.user_agent {
+                    probe_req = probe_req.header("User-Agent", ua);
+                }
+                if src.attach_web_origin {
+                    probe_req = probe_req
+                        .header("Origin", "https://www.youtube.com")
+                        .header("Referer", "https://www.youtube.com/");
+                }
+                if let Ok(probe_resp) = probe_req.send().await {
                     if let Some(cr) = probe_resp
                         .headers()
                         .get(reqwest::header::CONTENT_RANGE)
@@ -5230,6 +5279,12 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         return;
                     }
                     let _ = writer.flush().await;
+                    let mut ram_buf: Option<Vec<u8>> = if first_bytes.len() <= MAX_AUDIO_BYTES {
+                        Some(first_bytes.clone())
+                    } else {
+                        None
+                    };
+                    let mut clean_eof = false;
                     let mut offset = first_bytes.len() as u64;
                     loop {
                         let next_end = offset + SLICE_SIZE - 1;
@@ -5248,9 +5303,40 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                     return;
                                 }
                                 let _ = writer.flush().await;
+                                if let Some(ref mut v) = ram_buf {
+                                    if v.len().saturating_add(next_res.slice.len()) <= MAX_AUDIO_BYTES {
+                                        v.extend_from_slice(&next_res.slice);
+                                    } else {
+                                        ram_buf = None;
+                                    }
+                                }
                                 offset += next_res.slice.len() as u64;
                             }
-                            _ => break,
+                            Ok(_) => {
+                                clean_eof = true;
+                                break;
+                            }
+                            Err(err_msg) if err_msg.contains("416") || err_msg.contains("EOF") => {
+                                clean_eof = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if clean_eof {
+                        if let Some(full_bytes) = ram_buf {
+                            if is_complete_audio_container(&full_bytes) {
+                                upsert_stream_registry(
+                                    track_id,
+                                    CachedStreamEntry::Bytes {
+                                        data: Arc::new(full_bytes),
+                                        mime_type: resolved_mime,
+                                        provider,
+                                        created_ms: now_millis(),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                     }
                     let _ = writer.shutdown().await;
@@ -5351,6 +5437,8 @@ async fn spawn_remote_stream_prefetch(
     }
 
     tokio::spawn(async move {
+        // Let the HTML5 <audio> element fetch its initial byte slices first before prefetch saturates bandwidth
+        tokio::time::sleep(Duration::from_millis(1200)).await;
         if let Ok(dl_client) = get_cached_http1_ipv4_client(45, &[]).await {
             for src in sources.iter().take(2) {
                 if let Ok((bytes, mime)) = tokio::time::timeout(
@@ -5504,12 +5592,14 @@ pub async fn vault_prewarm_stream(
 
     let id_owned = id.to_string();
     tokio::spawn(async move {
-        let _ = vault_resolve_stream_info(
+        let _ = resolve_stream_info_internal(
             id_owned.clone(),
             preset,
             audio_quality,
             None,
             Some(false),
+            false,
+            None,
         )
         .await;
         let inflight = PREWARM_IN_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(HashSet::new()));
@@ -5525,10 +5615,37 @@ pub async fn vault_resolve_stream_info(
     track_id: String,
     preset: Option<String>,
     audio_quality: Option<String>,
-    _custom_proxy_url: Option<String>,
+    custom_proxy_url: Option<String>,
     force_fallback: Option<bool>,
 ) -> Result<NativeStreamInfoResult, String> {
+    let seq = ACTIVE_RESOLVE_SEQ
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    resolve_stream_info_internal(
+        track_id,
+        preset,
+        audio_quality,
+        custom_proxy_url,
+        force_fallback,
+        true,
+        Some(seq),
+    )
+    .await
+}
+
+async fn resolve_stream_info_internal(
+    track_id: String,
+    preset: Option<String>,
+    audio_quality: Option<String>,
+    _custom_proxy_url: Option<String>,
+    force_fallback: Option<bool>,
+    allow_download_rescue: bool,
+    active_seq: Option<u64>,
+) -> Result<NativeStreamInfoResult, String> {
     let id = validate_id(&track_id)?;
+    if is_resolve_superseded(active_seq) {
+        return Err("Stream request superseded by newer track".into());
+    }
     let force_fb = force_fallback.unwrap_or(false);
     let (port, token) = ensure_local_stream_server().await?;
     let local_url = format!("http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}");
@@ -5617,7 +5734,7 @@ pub async fn vault_resolve_stream_info(
     let profiles = ordered_innertube_profiles().await;
     let in_it_cooldown = is_innertube_bot_cooldown_active();
     let it_profiles: Vec<InnertubeClientProfile> = if !force_fb && !in_it_cooldown {
-        profiles.into_iter().take(6).collect()
+        profiles
     } else {
         Vec::new()
     };
@@ -5845,18 +5962,50 @@ pub async fn vault_resolve_stream_info(
     let mut errs: Vec<String> = Vec::new();
     let mut it_bot_errs: usize = 0;
     let mut winner: Option<(CachedStreamEntry, String, String)> = None;
-    let race_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while let Ok(Some(res)) = tokio::time::timeout_at(race_deadline, race_rx.recv()).await {
-        match res {
-            Ok((entry, mime, provider)) => {
+    let mut race_handles = race_handles;
+    let mut fast_aborted = false;
+    let mut superseded = false;
+    let race_start = tokio::time::Instant::now();
+    let fast_deadline = race_start + Duration::from_secs(10);
+    let yt_total_deadline = race_start + Duration::from_secs(16);
+
+    loop {
+        if is_resolve_superseded(active_seq) {
+            superseded = true;
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if !fast_aborted && now >= fast_deadline {
+            fast_aborted = true;
+            for h in race_handles.drain(..) {
+                h.abort();
+            }
+        }
+        if now >= yt_total_deadline {
+            break;
+        }
+        let next_tick = (now + Duration::from_millis(250)).min(yt_total_deadline);
+        let step_deadline = if !fast_aborted {
+            next_tick.min(fast_deadline)
+        } else {
+            next_tick
+        };
+        match tokio::time::timeout_at(step_deadline, race_rx.recv()).await {
+            Ok(Some(Ok((entry, mime, provider)))) => {
                 winner = Some((entry, mime, provider));
                 break;
             }
-            Err((is_it_bot, msg)) => {
+            Ok(Some(Err((is_it_bot, msg)))) => {
                 if is_it_bot {
                     it_bot_errs += 1;
                 }
                 errs.push(msg);
+            }
+            Ok(None) => {
+                break;
+            }
+            Err(_) => {
+                // Step tick elapsed; loop re-checks supersession & fast_deadline
             }
         }
     }
@@ -5865,6 +6014,10 @@ pub async fn vault_resolve_stream_info(
         h.abort();
     }
     yt_handle.abort();
+
+    if superseded || is_resolve_superseded(active_seq) {
+        return Err("Stream request superseded by newer track".into());
+    }
 
     if it_count > 0 && it_bot_errs == it_count && winner.as_ref().map_or(true, |(_, _, p)| !p.starts_with("innertube_")) {
         note_innertube_bot_block();
@@ -5890,6 +6043,14 @@ pub async fn vault_resolve_stream_info(
             mime_type: mime,
             duration_seconds: 0,
             provider,
+        });
+    }
+
+    if !allow_download_rescue || is_resolve_superseded(active_seq) {
+        return Err(if errs.is_empty() {
+            "Fast audio stream extractors unavailable".to_string()
+        } else {
+            errs.into_iter().take(4).collect::<Vec<_>>().join(" | ")
         });
     }
 

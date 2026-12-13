@@ -1448,6 +1448,9 @@ export function useAudioPlayer(
           if (!isBlobUrl) {
             armHtml5Watchdog();
           }
+          if (audioCtxRef.current?.state === 'suspended') {
+            void audioCtxRef.current.resume().catch(() => {});
+          }
           await targetDeck.audio.play();
           if (seq !== playSeqRef.current) return true;
 
@@ -1580,22 +1583,24 @@ export function useAudioPlayer(
           setPlaybackError(null);
 
           if (isTauriRuntime()) {
-            // In Tauri desktop:
-            // 1. Try fast progressive localhost fallback stream first (avoids blocking on whole-file download mid-song)
-            if (sourceFailureReason === 'html5' && !ytState.fallbackDirectTried) {
-              ytState.fallbackDirectTried = true;
-              const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
-              if (fallbackDirectOk || seq !== playSeqRef.current) {
-                return true;
+            // In Tauri desktop: only fall back to force-fallback URL + RAM blob when an initial
+            // direct stream actually started and failed/stalled; if initial resolution already
+            // exhausted extractors and failed, avoid re-running multi-minute downloads.
+            if (sourceFailureReason === 'html5' && ytState.directTried) {
+              if (!ytState.fallbackDirectTried) {
+                ytState.fallbackDirectTried = true;
+                const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
+                if (fallbackDirectOk || seq !== playSeqRef.current) {
+                  return true;
+                }
               }
-            }
 
-            // 2. If progressive HTTP streaming failed/stalled, buffer same-origin blob: URL into RAM
-            if (sourceFailureReason === 'html5' && !ytState.blobTried) {
-              ytState.blobTried = true;
-              const blobOk = await tryPlayBlobForId(track.id, !ytState.directTried);
-              if (blobOk || seq !== playSeqRef.current) {
-                return true;
+              if (!ytState.blobTried) {
+                ytState.blobTried = true;
+                const blobOk = await tryPlayBlobForId(track.id, false);
+                if (blobOk || seq !== playSeqRef.current) {
+                  return true;
+                }
               }
             }
           } else if (
@@ -1634,8 +1639,8 @@ export function useAudioPlayer(
             return true;
           }
 
-          // If yt_embed failed on both hosts, try direct blob download before substituting an alternate track
-          if (sourceFailureReason === 'yt_embed' && !ytState.blobTried) {
+          // If yt_embed failed on both hosts (browser path), try direct blob download
+          if (!isTauriRuntime() && sourceFailureReason === 'yt_embed' && !ytState.blobTried) {
             ytState.directTried = true;
             ytState.blobTried = true;
             const blobOk = await tryPlayBlobForId(track.id, true);
@@ -1809,6 +1814,9 @@ export function useAudioPlayer(
               setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
               setPlaybackOrigin('offline_vault');
               applyHtml5ResumeSeek(deck.audio, effectiveStartSec);
+              if (audioCtxRef.current?.state === 'suspended') {
+                void audioCtxRef.current.resume().catch(() => {});
+              }
               await deck.audio.play();
               if (seq !== playSeqRef.current) return true;
 
@@ -1849,6 +1857,9 @@ export function useAudioPlayer(
             setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
             setPlaybackOrigin('offline_vault');
             applyHtml5ResumeSeek(deck.audio, effectiveStartSec);
+            if (audioCtxRef.current?.state === 'suspended') {
+              void audioCtxRef.current.resume().catch(() => {});
+            }
             await deck.audio.play();
             if (seq !== playSeqRef.current) return true;
 
@@ -1963,6 +1974,9 @@ export function useAudioPlayer(
             }, 6500);
           }
 
+          if (audioCtxRef.current?.state === 'suspended') {
+            void audioCtxRef.current.resume().catch(() => {});
+          }
           await deck.audio.play();
           if (seq !== playSeqRef.current) return;
 
@@ -1980,7 +1994,11 @@ export function useAudioPlayer(
 
           setIsPlaying(true);
           setIsBuffering(false);
-          prewarmQueueAhead(playVideoId);
+          window.setTimeout(() => {
+            if (seq === playSeqRef.current) {
+              prewarmQueueAhead(playVideoId);
+            }
+          }, 3500);
           return;
         }
 

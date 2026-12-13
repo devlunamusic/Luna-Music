@@ -340,7 +340,6 @@ export async function downloadAndCacheTrackAudio(
         trackId: cleanId,
         preset,
         audioQuality,
-        customProxyUrl: null,
         skipMirrors: false,
         title: trackMeta?.title || null,
         artist: trackMeta?.artist || null,
