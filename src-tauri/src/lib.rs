@@ -62,6 +62,10 @@ pub fn run() {
             crypto_vault::vault_fetch_artist_details,
             crypto_vault::vault_resolve_stream_info,
             crypto_vault::vault_fetch_stream_blob,
+            crypto_vault::vault_start_google_oauth,
+            crypto_vault::vault_await_google_oauth,
+            crypto_vault::vault_cancel_google_oauth,
+            crypto_vault::vault_open_external_url,
         ])
         .run(context)
         .expect("error while running Luna Music");

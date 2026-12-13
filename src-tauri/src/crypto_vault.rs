@@ -19,7 +19,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tauri::Manager;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const KEYRING_SERVICE: &str = "luna-music-vault";
 const KEYRING_ACCOUNT: &str = "aes256-master-key";
@@ -9693,4 +9694,761 @@ pub async fn vault_fetch_artist_details(
         source: "ytmusic_native".to_string(),
     })
 }
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GoogleOAuthStartResult {
+    pub session_id: String,
+    pub auth_url: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct GoogleOAuthTokensResult {
+    pub id_token: Option<String>,
+    pub access_token: Option<String>,
+}
+
+struct GoogleOAuthSessionHandle {
+    nonce: String,
+    auth_url: String,
+    tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<GoogleOAuthTokensResult, String>>>>,
+    rx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Result<GoogleOAuthTokensResult, String>>>>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    window_label: tokio::sync::Mutex<Option<String>>,
+}
+
+static GOOGLE_OAUTH_SESSIONS: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<GoogleOAuthSessionHandle>>>> =
+    OnceLock::new();
+static GOOGLE_OAUTH_WINDOW_SEQ: OnceLock<AtomicU64> = OnceLock::new();
+
+fn random_hex_string(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    OsRng.fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn build_google_oauth_bridge_html(firebase_config_json: &str, nonce: &str) -> String {
+    let safe_config = firebase_config_json.replace('<', "\\u003c");
+    let safe_nonce = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign in with Google — Luna Music</title>
+  <style>
+    :root {{ color-scheme: dark; }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      background: #080808;
+      color: #f4f4f5;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 420px;
+      background: #141414;
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 18px;
+      padding: 28px 24px;
+      box-shadow: 0 24px 64px rgba(0,0,0,0.65);
+      text-align: center;
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 48px;
+      height: 48px;
+      border-radius: 14px;
+      background: #1f1f22;
+      border: 1px solid rgba(255,255,255,0.1);
+      margin-bottom: 16px;
+      font-weight: 700;
+      font-size: 20px;
+    }}
+    h1 {{
+      margin: 0 0 8px;
+      font-size: 19px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+    }}
+    p {{
+      margin: 0 0 20px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #a1a1aa;
+    }}
+    .btn {{
+      width: 100%;
+      height: 44px;
+      border: 0;
+      border-radius: 12px;
+      background: #ffffff;
+      color: #09090b;
+      font-size: 14px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      cursor: pointer;
+      transition: background 0.15s ease, opacity 0.15s ease;
+    }}
+    .btn:hover:not(:disabled) {{ background: #e4e4e7; }}
+    .btn:disabled {{ opacity: 0.6; cursor: wait; }}
+    .link-btn {{
+      margin-top: 14px;
+      background: transparent;
+      border: 0;
+      color: #a1a1aa;
+      font-size: 12px;
+      cursor: pointer;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }}
+    .link-btn:hover:not(:disabled) {{ color: #ffffff; }}
+    .status {{
+      margin-top: 16px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 12px;
+      line-height: 1.45;
+      display: none;
+      text-align: left;
+    }}
+    .status.show {{ display: block; }}
+    .status.info {{ background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); color: #e4e4e7; }}
+    .status.err {{ background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.3); color: #fecaca; }}
+    .status.ok {{ background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.35); color: #a7f3d0; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">L</div>
+    <h1>Sign in to Luna Music</h1>
+    <p id="subtitle">Continue with your Google account to create your Luna Music profile or sync your library.</p>
+    <button id="google-btn" class="btn" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"/>
+        <path fill="#34A853" d="M12 24c3.3 0 6.08-1.09 8.11-2.96l-3.88-3.05c-1.08.72-2.46 1.15-4.23 1.15-3.25 0-6-2.19-6.98-5.14H1.02v3.14C3.04 21.15 7.21 24 12 24Z"/>
+        <path fill="#FBBC05" d="M5.02 14c-.25-.72-.39-1.49-.39-2.29s.14-1.57.39-2.29V6.28H1.02C.37 7.57 0 9.04 0 11.71s.37 4.14 1.02 5.43L5.02 14Z"/>
+        <path fill="#EA4335" d="M12 4.75c1.79 0 3.4.62 4.67 1.83l3.5-3.5C18.07 1.19 15.29 0 12 0 7.21 0 3.04 2.85 1.02 6.28l4 3.14C6 6.94 8.75 4.75 12 4.75Z"/>
+      </svg>
+      <span>Continue with Google</span>
+    </button>
+    <div>
+      <button id="redirect-btn" class="link-btn" type="button">Having trouble with pop-ups? Use full-page redirect</button>
+    </div>
+    <div id="status" class="status"></div>
+  </main>
+  <script type="module">
+    import {{ initializeApp }} from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js';
+    import {{
+      getAuth,
+      GoogleAuthProvider,
+      getRedirectResult,
+      signInWithPopup,
+      signInWithRedirect,
+    }} from 'https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js';
+
+    const FIREBASE_CONFIG = {safe_config};
+    const SESSION_NONCE = {safe_nonce};
+
+    const googleBtn = document.getElementById('google-btn');
+    const redirectBtn = document.getElementById('redirect-btn');
+    const statusEl = document.getElementById('status');
+    const subtitleEl = document.getElementById('subtitle');
+
+    function setStatus(kind, msg) {{
+      if (!msg) {{
+        statusEl.className = 'status';
+        statusEl.textContent = '';
+        return;
+      }}
+      statusEl.className = 'status show ' + kind;
+      statusEl.textContent = msg;
+    }}
+
+    function setBusy(busy) {{
+      googleBtn.disabled = busy;
+      redirectBtn.disabled = busy;
+    }}
+
+    const app = initializeApp(FIREBASE_CONFIG);
+    const auth = getAuth(app);
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({{ prompt: 'select_account' }});
+
+    async function postCompletion(payload) {{
+      const resp = await fetch('/complete', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ nonce: SESSION_NONCE, ...payload }}),
+      }});
+      if (!resp.ok) {{
+        const txt = await resp.text().catch(() => '');
+        throw new Error(txt || 'Failed sending sign-in result back to Luna Music.');
+      }}
+    }}
+
+    async function completeWithResult(result) {{
+      const cred = GoogleAuthProvider.credentialFromResult(result);
+      const idToken = cred?.idToken || null;
+      const accessToken = cred?.accessToken || null;
+      if (!idToken && !accessToken) {{
+        setBusy(false);
+        setStatus('err', 'Google did not return a sign-in token. Please click Continue with Google to try again.');
+        return;
+      }}
+      setStatus('info', 'Finishing sign-in with Luna Music...');
+      await postCompletion({{ idToken, accessToken }});
+      subtitleEl.textContent = 'You are signed in. Returning you to Luna Music...';
+      setStatus('ok', 'Google Sign-In completed! You can close this window if it does not close automatically.');
+      googleBtn.style.display = 'none';
+      redirectBtn.style.display = 'none';
+      setTimeout(() => {{
+        try {{ window.close(); }} catch {{}}
+      }}, 800);
+    }}
+
+    setBusy(true);
+    setStatus('info', 'Checking Google sign-in session...');
+    try {{
+      const redirectResult = await getRedirectResult(auth);
+      if (redirectResult && redirectResult.user) {{
+        await completeWithResult(redirectResult);
+      }} else {{
+        setStatus('', '');
+        setBusy(false);
+      }}
+    }} catch (err) {{
+      setBusy(false);
+      setStatus('err', err?.message || 'Unable to finish Google redirect sign-in. Click Continue with Google to retry.');
+    }}
+
+    googleBtn.addEventListener('click', async () => {{
+      setBusy(true);
+      setStatus('info', 'Opening Google account chooser...');
+      try {{
+        const result = await signInWithPopup(auth, provider);
+        await completeWithResult(result);
+      }} catch (err) {{
+        const code = err?.code || '';
+        if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {{
+          setStatus('info', 'Pop-up was blocked — redirecting in this window...');
+          try {{
+            await signInWithRedirect(auth, provider);
+            return;
+          }} catch (redirectErr) {{
+            setBusy(false);
+            setStatus('err', redirectErr?.message || 'Unable to open Google Sign-In.');
+            return;
+          }}
+        }}
+        setBusy(false);
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {{
+          setStatus('info', 'Google sign-in window was closed. Click Continue with Google to try again.');
+        }} else {{
+          setStatus('err', err?.message || 'Google sign-in failed.');
+        }}
+      }}
+    }});
+
+    redirectBtn.addEventListener('click', async () => {{
+      setBusy(true);
+      setStatus('info', 'Redirecting to Google Sign-In...');
+      try {{
+        await signInWithRedirect(auth, provider);
+      }} catch (err) {{
+        setBusy(false);
+        setStatus('err', err?.message || 'Failed redirecting to Google Sign-In.');
+      }}
+    }});
+  </script>
+</body>
+</html>"#
+    )
+}
+
+async fn write_oauth_http_response(
+    stream: &mut tokio::net::TcpStream,
+    status_line: &str,
+    content_type: &str,
+    body: &[u8],
+) {
+    let header = format!(
+        "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store, max-age=0\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(body).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_google_oauth_connection(
+    stream: tokio::net::TcpStream,
+    session: Arc<GoogleOAuthSessionHandle>,
+    html_page: Arc<String>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut total_header_bytes: usize = req_line.len();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap_or(0);
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        total_header_bytes += n;
+        if total_header_bytes > 32 * 1024 {
+            let mut inner = reader.into_inner();
+            write_oauth_http_response(
+                &mut inner,
+                "431 Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                b"Headers too large",
+            )
+            .await;
+            return;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = value.trim().parse::<usize>() {
+                    content_length = len;
+                }
+            }
+        }
+    }
+
+    if method.eq_ignore_ascii_case("GET") && (path == "/" || path == "/index.html") {
+        let mut inner = reader.into_inner();
+        write_oauth_http_response(
+            &mut inner,
+            "200 OK",
+            "text/html; charset=utf-8",
+            html_page.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    if method.eq_ignore_ascii_case("POST") && path == "/complete" {
+        if content_length == 0 || content_length > 64 * 1024 {
+            let mut inner = reader.into_inner();
+            write_oauth_http_response(
+                &mut inner,
+                "400 Bad Request",
+                "application/json",
+                br#"{"ok":false,"error":"Invalid payload length"}"#,
+            )
+            .await;
+            return;
+        }
+
+        let mut body = vec![0u8; content_length];
+        if reader.read_exact(&mut body).await.is_err() {
+            let mut inner = reader.into_inner();
+            write_oauth_http_response(
+                &mut inner,
+                "400 Bad Request",
+                "application/json",
+                br#"{"ok":false,"error":"Incomplete request body"}"#,
+            )
+            .await;
+            return;
+        }
+
+        let mut inner = reader.into_inner();
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            write_oauth_http_response(
+                &mut inner,
+                "400 Bad Request",
+                "application/json",
+                br#"{"ok":false,"error":"Malformed JSON"}"#,
+            )
+            .await;
+            return;
+        };
+
+        let incoming_nonce = parsed.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        if incoming_nonce != session.nonce {
+            write_oauth_http_response(
+                &mut inner,
+                "403 Forbidden",
+                "application/json",
+                br#"{"ok":false,"error":"Invalid OAuth session nonce"}"#,
+            )
+            .await;
+            return;
+        }
+
+        if let Some(err_msg) = parsed
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(tx) = session.tx.lock().await.take() {
+                let _ = tx.send(Err(err_msg.to_string()));
+            }
+            let _ = session.shutdown_tx.send(true);
+            write_oauth_http_response(&mut inner, "200 OK", "application/json", br#"{"ok":false}"#)
+                .await;
+            return;
+        }
+
+        let id_token = parsed
+            .get("idToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let access_token = parsed
+            .get("accessToken")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        if id_token.is_none() && access_token.is_none() {
+            write_oauth_http_response(
+                &mut inner,
+                "400 Bad Request",
+                "application/json",
+                br#"{"ok":false,"error":"Missing OAuth credential tokens"}"#,
+            )
+            .await;
+            return;
+        }
+
+        if let Some(tx) = session.tx.lock().await.take() {
+            let _ = tx.send(Ok(GoogleOAuthTokensResult {
+                id_token,
+                access_token,
+            }));
+        }
+        let _ = session.shutdown_tx.send(true);
+        write_oauth_http_response(&mut inner, "200 OK", "application/json", br#"{"ok":true}"#)
+            .await;
+        return;
+    }
+
+    let mut inner = reader.into_inner();
+    write_oauth_http_response(
+        &mut inner,
+        "404 Not Found",
+        "text/plain; charset=utf-8",
+        b"Not Found",
+    )
+    .await;
+}
+
+fn spawn_system_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        return Err("Unable to open default browser on Windows".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Unable to open browser on macOS: {e}"))
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Unable to open browser on Linux: {e}"))
+    }
+}
+
+fn open_oauth_webview_window(
+    app: &tauri::AppHandle,
+    url: &str,
+    label: &str,
+) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url).map_err(|e| format!("Invalid OAuth URL: {e}"))?;
+    if let Some(existing) = app.get_webview_window(label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    let win = tauri::WebviewWindowBuilder::new(
+        app,
+        label,
+        tauri::WebviewUrl::External(parsed),
+    )
+    .title("Sign in with Google — Luna Music")
+    .inner_size(500.0, 680.0)
+    .min_inner_size(400.0, 560.0)
+    .center()
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("Failed opening Google sign-in window: {e}"))?;
+    let _ = win.show();
+    let _ = win.set_focus();
+    Ok(())
+}
+
+async fn cleanup_google_oauth_session(app: &tauri::AppHandle, session: &Arc<GoogleOAuthSessionHandle>) {
+    let _ = session.shutdown_tx.send(true);
+    if let Some(label) = session.window_label.lock().await.take() {
+        if let Some(auth_win) = app.get_webview_window(&label) {
+            let _ = auth_win.close();
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+    }
+}
+
+#[tauri::command]
+pub async fn vault_start_google_oauth(
+    app: tauri::AppHandle,
+    firebase_config_json: String,
+) -> Result<GoogleOAuthStartResult, String> {
+    let parsed_cfg: serde_json::Value = serde_json::from_str(&firebase_config_json)
+        .map_err(|e| format!("Invalid Firebase configuration: {e}"))?;
+    let canonical_cfg = serde_json::to_string(&parsed_cfg)
+        .map_err(|e| format!("Failed encoding Firebase configuration: {e}"))?;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed starting local Google sign-in callback server: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed reading local sign-in callback port: {e}"))?
+        .port();
+
+    let session_id = random_hex_string(16);
+    let nonce = random_hex_string(16);
+    let auth_url = format!("http://localhost:{port}/?s={nonce}");
+    let html_page = Arc::new(build_google_oauth_bridge_html(&canonical_cfg, &nonce));
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let session = Arc::new(GoogleOAuthSessionHandle {
+        nonce: nonce.clone(),
+        auth_url: auth_url.clone(),
+        tx: tokio::sync::Mutex::new(Some(tx)),
+        rx: tokio::sync::Mutex::new(Some(rx)),
+        shutdown_tx: shutdown_tx.clone(),
+        window_label: tokio::sync::Mutex::new(None),
+    });
+
+    {
+        let sessions = GOOGLE_OAUTH_SESSIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        let mut guard = sessions.lock().await;
+        // Cancel any previous lingering session before starting a new one
+        for (_, prev) in guard.drain() {
+            let _ = prev.shutdown_tx.send(true);
+            if let Some(prev_tx) = prev.tx.lock().await.take() {
+                let _ = prev_tx.send(Err("Replaced by a newer Google sign-in attempt.".to_string()));
+            }
+            if let Some(label) = prev.window_label.lock().await.take() {
+                if let Some(win) = app.get_webview_window(&label) {
+                    let _ = win.close();
+                }
+            }
+        }
+        guard.insert(session_id.clone(), Arc::clone(&session));
+    }
+
+    let loop_session = Arc::clone(&session);
+    tokio::spawn(async move {
+        let deadline = tokio::time::sleep(Duration::from_secs(240));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => {
+                    if let Some(tx) = loop_session.tx.lock().await.take() {
+                        let _ = tx.send(Err("Google sign-in timed out. Please try again.".to_string()));
+                    }
+                    break;
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accept_res = listener.accept() => {
+                    if let Ok((stream, _)) = accept_res {
+                        let conn_session = Arc::clone(&loop_session);
+                        let page = Arc::clone(&html_page);
+                        tokio::spawn(async move {
+                            handle_google_oauth_connection(stream, conn_session, page).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    if spawn_system_browser(&auth_url).is_err() {
+        let seq = GOOGLE_OAUTH_WINDOW_SEQ
+            .get_or_init(|| AtomicU64::new(1))
+            .fetch_add(1, Ordering::Relaxed);
+        let label = format!("luna-google-auth-{seq}");
+        open_oauth_webview_window(&app, &auth_url, &label)?;
+        *session.window_label.lock().await = Some(label);
+    }
+
+    Ok(GoogleOAuthStartResult {
+        session_id,
+        auth_url,
+    })
+}
+
+#[tauri::command]
+pub async fn vault_await_google_oauth(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<GoogleOAuthTokensResult, String> {
+    let session = {
+        let sessions = GOOGLE_OAUTH_SESSIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        let guard = sessions.lock().await;
+        guard.get(&session_id).cloned()
+    }
+    .ok_or_else(|| "Google sign-in session not found or already closed.".to_string())?;
+
+    let rx = session
+        .rx
+        .lock()
+        .await
+        .take()
+        .ok_or_else(|| "Google sign-in session is already being awaited.".to_string())?;
+
+    let outcome = match tokio::time::timeout(Duration::from_secs(210), rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err("Google sign-in was cancelled.".to_string()),
+        Err(_) => Err("Google sign-in timed out. Please try again.".to_string()),
+    };
+
+    cleanup_google_oauth_session(&app, &session).await;
+    if let Some(sessions) = GOOGLE_OAUTH_SESSIONS.get() {
+        sessions.lock().await.remove(&session_id);
+    }
+
+    outcome
+}
+
+#[tauri::command]
+pub async fn vault_cancel_google_oauth(
+    app: tauri::AppHandle,
+    session_id: String,
+) -> Result<(), String> {
+    let session = if let Some(sessions) = GOOGLE_OAUTH_SESSIONS.get() {
+        sessions.lock().await.remove(&session_id)
+    } else {
+        None
+    };
+
+    if let Some(session) = session {
+        if let Some(tx) = session.tx.lock().await.take() {
+            let _ = tx.send(Err("Google sign-in cancelled.".to_string()));
+        }
+        cleanup_google_oauth_session(&app, &session).await;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_open_external_url(
+    app: tauri::AppHandle,
+    url: String,
+    session_id: Option<String>,
+    prefer_in_app: Option<bool>,
+) -> Result<(), String> {
+    let parsed = tauri::Url::parse(url.trim()).map_err(|_| "Invalid URL".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    let is_safe_oauth_url = (parsed.scheme() == "http" && (host == "localhost" || host == "127.0.0.1"))
+        || parsed.scheme() == "https";
+    if !is_safe_oauth_url {
+        return Err("Unsupported URL scheme".to_string());
+    }
+
+    let session = if let (Some(sid), Some(sessions)) = (session_id.as_ref(), GOOGLE_OAUTH_SESSIONS.get()) {
+        sessions.lock().await.get(sid).cloned()
+    } else {
+        None
+    };
+
+    let target_url = if let Some(ref sess) = session {
+        sess.auth_url.as_str()
+    } else {
+        url.trim()
+    };
+
+    if prefer_in_app.unwrap_or(false) {
+        if let Some(ref sess) = session {
+            if let Some(existing_label) = sess.window_label.lock().await.clone() {
+                return open_oauth_webview_window(&app, target_url, &existing_label);
+            }
+        }
+        let seq = GOOGLE_OAUTH_WINDOW_SEQ
+            .get_or_init(|| AtomicU64::new(1))
+            .fetch_add(1, Ordering::Relaxed);
+        let label = format!("luna-google-auth-{seq}");
+        open_oauth_webview_window(&app, target_url, &label)?;
+        if let Some(ref sess) = session {
+            *sess.window_label.lock().await = Some(label);
+        }
+        return Ok(());
+    }
+
+    if spawn_system_browser(target_url).is_err() {
+        let seq = GOOGLE_OAUTH_WINDOW_SEQ
+            .get_or_init(|| AtomicU64::new(1))
+            .fetch_add(1, Ordering::Relaxed);
+        let label = format!("luna-google-auth-{seq}");
+        open_oauth_webview_window(&app, target_url, &label)?;
+        if let Some(ref sess) = session {
+            *sess.window_label.lock().await = Some(label);
+        }
+    }
+    Ok(())
+}
+
 
