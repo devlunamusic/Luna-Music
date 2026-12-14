@@ -122,11 +122,6 @@ jobs:
           $cfg.version = $ver
           $tag = "v$ver"
 
-          $cargoPath = (Resolve-Path "src-tauri/Cargo.toml").Path
-          if (Test-Path $cargoPath) {
-            (Get-Content $cargoPath -Raw) -replace '(?m)^version\s*=\s*"[^"]*"', "version = `"$ver`"" | Set-Content $cargoPath -Encoding utf8
-          }
-
           $pubkey = "$env:TAURI_SIGNING_PUBLIC_KEY".Trim()
           if (-not $pubkey -and $cfg.plugins -and $cfg.plugins.updater -and $cfg.plugins.updater.pubkey) {
             $pubkey = "$($cfg.plugins.updater.pubkey)".Trim()
@@ -192,20 +187,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Continue"
-
-          # 1. Ensure Windows VBScript capability is active (required by light.exe)
-          try {
-            Add-WindowsCapability -Online -Name "VBSCRIPT~~~~0.0.1.0" -ErrorAction SilentlyContinue | Out-Null
-          } catch {
-            Write-Host "VBScript capability check skipped or already enabled."
-          }
-
-          # 2. Setup target cache directories expected by Tauri bundler
-          $wix314Dir = Join-Path $env:LOCALAPPDATA "tauri\WixTools314"
-          $wixDir    = Join-Path $env:LOCALAPPDATA "tauri\WixTools"
-          New-Item -ItemType Directory -Force -Path $wix314Dir | Out-Null
-          New-Item -ItemType Directory -Force -Path $wixDir | Out-Null
-
           function Test-WixBinDir($dir) {
             if (-not $dir -or -not (Test-Path $dir)) { return $false }
             return (Test-Path (Join-Path $dir "candle.exe")) -and
@@ -213,65 +194,40 @@ jobs:
                    (Test-Path (Join-Path $dir "WixUIExtension.dll"))
           }
 
-          $installed = (Test-WixBinDir $wix314Dir) -or (Test-WixBinDir $wixDir)
-          if (-not $installed) {
-            Write-Host "Downloading WiX Toolset v3.14 binaries..."
-            $wixZip = Join-Path $env:TEMP "wix314-binaries.zip"
-            $wixUrl = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
-
-            $downloaded = $false
-            for ($attempt = 1; $attempt -le 3; $attempt++) {
-              try {
-                Invoke-WebRequest -Uri $wixUrl -OutFile $wixZip -TimeoutSec 90 -UseBasicParsing
-                if ((Test-Path $wixZip) -and ((Get-Item $wixZip).Length -gt 1000000)) {
-                  $downloaded = $true
-                  break
-                }
-              } catch {
-                Write-Warning "WiX download attempt $attempt failed: $_"
-                Start-Sleep -Seconds 3
-              }
-            }
-
-            if ($downloaded) {
-              Expand-Archive -Path $wixZip -DestinationPath $wix314Dir -Force
-              Copy-Item -Path (Join-Path $wix314Dir "*") -Destination $wixDir -Recurse -Force
-              Remove-Item $wixZip -Force -ErrorAction SilentlyContinue
-              Write-Host "WiX v3.14 binaries successfully unpacked into Tauri cache."
-            } else {
-              Write-Warning "Direct WiX download failed, attempting Chocolatey install..."
-              choco install wixtoolset --version=3.11.2 -y --no-progress
-            }
-          }
-
-          # Check candidate directories
-          $wixCandidate = @(
-            $wix314Dir,
-            $wixDir,
+          $wixPaths = @(
+            $env:WIX,
+            $(if ($env:WIX) { Join-Path $env:WIX "bin" }),
             "C:\Program Files (x86)\WiX Toolset v3.14\bin",
             "C:\Program Files\WiX Toolset v3.14\bin",
             "C:\Program Files (x86)\WiX Toolset v3.11\bin",
             "C:\Program Files\WiX Toolset v3.11\bin"
-          ) | Where-Object { Test-WixBinDir $_ } | Select-Object -First 1
+          )
 
-          if (-not $wixCandidate) {
+          $foundWix = ""
+          foreach ($p in $wixPaths) {
+            if (Test-WixBinDir $p) {
+              $foundWix = $p
+              break
+            }
+          }
+
+          if (-not $foundWix) {
+            choco install wixtoolset --version=3.11.2 -y --no-progress
             $searchRoots = @("C:\Program Files*", "C:\ProgramData\chocolatey\lib") | Where-Object { Test-Path $_ }
             if ($searchRoots) {
-              $match = Get-ChildItem -Path $searchRoots -Filter "WixUIExtension.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($match -and (Test-WixBinDir $match.Directory.FullName)) {
-                $wixCandidate = $match.Directory.FullName
+              $candidate = Get-ChildItem -Path $searchRoots -Filter "WixUIExtension.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($candidate -and (Test-WixBinDir $candidate.Directory.FullName)) {
+                $foundWix = $candidate.Directory.FullName
               }
             }
           }
 
-          if ($wixCandidate) {
-            Write-Host "Configuring WiX Toolset at: $wixCandidate"
-            "$wixCandidate" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            "WIX=$wixCandidate" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            if ($wixCandidate -ne $wix314Dir -and (Test-Path $wixCandidate)) {
-              Copy-Item -Path (Join-Path $wixCandidate "*") -Destination $wix314Dir -Recurse -Force -ErrorAction SilentlyContinue
-              Copy-Item -Path (Join-Path $wixCandidate "*") -Destination $wixDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
+          if ($foundWix) {
+            Write-Host "Found WiX Toolset v3 at: $foundWix"
+            "$foundWix" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "WIX=$foundWix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "Using Tauri's built-in WiX v3 downloader during MSI bundling."
           }
 
       - name: Build Tauri Desktop App (NSIS & MSI)
@@ -279,39 +235,10 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ErrorActionPreference = "Continue"
-
-          # 1. Primary build: NSIS setup installer (powers Windows installation & auto-updater)
-          Write-Host "Building Tauri NSIS installer..."
-          npx --no-install tauri build --verbose --ci --ignore-version-mismatches --bundles nsis
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "Tauri NSIS build failed with exit code $LASTEXITCODE."
-            exit $LASTEXITCODE
-          }
-
-          $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $nsisExe) {
-            Write-Error "NSIS build completed but no setup executable was found in src-tauri/target/release/bundle/nsis/."
-            exit 1
-          }
-          Write-Host "NSIS installer created successfully: $($nsisExe.FullName)"
-
-          # 2. Secondary build: MSI package (optional Windows installer, non-blocking)
-          Write-Host "Attempting MSI bundling..."
-          try {
-            npx --no-install tauri build --verbose --ci --ignore-version-mismatches --bundles msi
-            $msiPkg = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($msiPkg) {
-              Write-Host "MSI package created successfully: $($msiPkg.FullName)"
-            } else {
-              Write-Warning "MSI package was not generated. Proceeding with NSIS installer."
-            }
-          } catch {
-            Write-Warning "MSI packaging encountered an error: $_. Proceeding with NSIS installer."
-          }
+          npx --no-install tauri build --verbose --bundles nsis,msi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Prepare Auto-Updater Release Manifest (latest.json)
         if: steps.meta.outputs.updater_ready == 'true'
@@ -323,9 +250,9 @@ jobs:
           $stageDir = Join-Path $PWD "release-assets"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-          $nsisSig = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe.sig" -ErrorAction SilentlyContinue | Select-Object -First 1
-          $msiPkg  = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $nsisExe = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          $nsisSig = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe.sig" | Select-Object -First 1
+          $msiPkg  = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" | Select-Object -First 1
 
           if (-not $nsisExe -or -not $nsisSig) {
             throw "Expected signed NSIS installer and .sig file in src-tauri/target/release/bundle/nsis/"
@@ -365,21 +292,13 @@ jobs:
           $null = Get-Content $manifestPath -Raw | ConvertFrom-Json
           Write-Host "Generated and validated $manifestPath for $releaseRepo ($downloadUrl)"
 
-      - name: Stage Installers for Upload
-        shell: pwsh
-        run: |
-          $stage = Join-Path $PWD "dist-installers"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Get-ChildItem -Path "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
-          Get-ChildItem -Path "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue | Copy-Item -Destination $stage -Force
-          Write-Host "Staged installers:"
-          Get-ChildItem -Path $stage
-
       - name: Upload Windows Installers Artifact
         uses: actions/upload-artifact@v4
         with:
           name: luna-music-windows
-          path: dist-installers/
+          path: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/msi/*.msi
           if-no-files-found: error
 
       - name: Publish GitHub Release for Auto-Updater
@@ -395,7 +314,7 @@ jobs:
           draft: false
           prerelease: false
           make_latest: 'true'
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: |
             release-assets/latest.json
             release-assets/*.exe

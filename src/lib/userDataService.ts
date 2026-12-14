@@ -209,9 +209,44 @@ export interface EnsureProfileResult {
   migratedFromLocalUid?: string;
 }
 
+export async function markPasswordProviderState(
+  user: User,
+  canonicalUidRaw: string,
+  hasPassword: boolean
+): Promise<void> {
+  const canonicalUid = sanitizeId(canonicalUidRaw);
+  const path = `users/${canonicalUid}`;
+  const ref = doc(db, 'users', canonicalUid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        hasPassword,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    if (user.email && user.email.includes('@')) {
+      const emailHash = await computeEmailHash(user.email);
+      const emailRef = doc(db, 'emailAccounts', emailHash);
+      const emailSnap = await getDoc(emailRef).catch(() => null);
+      if (emailSnap?.exists()) {
+        await updateDoc(emailRef, {
+          hasPassword,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) {
+      throw new FirestoreOfflineError();
+    }
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 export async function ensureUserProfile(
   user: User,
-  provider: 'google' = 'google',
+  provider: 'password' | 'google' = 'password',
   overrideDisplayName?: string
 ): Promise<EnsureProfileResult> {
   const authUid = sanitizeId(user.uid);
@@ -221,8 +256,8 @@ export async function ensureUserProfile(
   ).toLowerCase();
   const fallbackName = normalizedEmail.split('@')[0] || 'Luna Listener';
   const authPhotoURL = sanitizeImageUrl(user.photoURL);
-  const authHasGoogle = true;
-  const authHasPassword = false;
+  const authHasGoogle = false;
+  const authHasPassword = true;
 
   let canonicalUid = authUid;
   let emailHash: string | null = null;
@@ -339,13 +374,20 @@ export async function ensureUserProfile(
       );
       finalPhotoURL = existingPhoto || authPhotoURL;
 
-      const hadPasswordBefore = false;
-      void hadPasswordBefore;
+      const hadPasswordBefore = Boolean(
+        existing.hasPassword || existing.authProvider === 'password'
+      );
 
-      finalHasGoogle = true;
-      finalHasPassword = false;
+      finalHasGoogle = Boolean(existing.hasGoogle || authHasGoogle);
+      finalHasPassword =
+        canonicalUid === authUid
+          ? authHasPassword
+          : Boolean(existing.hasPassword || authHasPassword);
 
-      const nextAuthProvider = provider;
+      const nextAuthProvider =
+        existing.authProvider === 'password' || existing.authProvider === 'google'
+          ? existing.authProvider
+          : provider;
 
       const changed =
         existing.displayName !== finalDisplayName ||

@@ -1,6 +1,6 @@
 import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo, searchMusic } from '../lib/apiClient';
+import { searchMusic } from '../lib/apiClient';
 import type { ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
@@ -21,6 +21,7 @@ interface SearchOverlayProps {
   onOpenRemotePlaylist: (playlist: PlaylistSummary) => void;
   onOpenArtist: (artist: { id?: string; name: string }) => void;
   monochromeArtwork: boolean;
+  proxyServerUrl?: string;
   isLoggedIn?: boolean;
   onOpenAuth?: () => void;
 }
@@ -41,6 +42,7 @@ export function SearchOverlay({
   onOpenRemotePlaylist,
   onOpenArtist,
   monochromeArtwork,
+  proxyServerUrl,
   isLoggedIn = true,
   onOpenAuth,
 }: SearchOverlayProps) {
@@ -88,7 +90,7 @@ export function SearchOverlay({
        setLoading(true);
        setError(null);
        try {
-         const data = await searchMusic(trimmed, 'all', controller.signal);
+         const data = await searchMusic(trimmed, 'all', proxyServerUrl, controller.signal);
          setTracks(data.tracks || []);
          setPlaylists(data.playlists || []);
          setArtists(data.artists || []);
@@ -105,23 +107,7 @@ export function SearchOverlay({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [isOffline, isOpen, query]);
-
-  useEffect(() => {
-    if (!isOpen || isOffline || !query.trim() || tracks.length === 0) return;
-    const timers = tracks.slice(0, 2).map((t, idx) =>
-      window.setTimeout(() => {
-        prewarmStreamInfo(t.id, 'auto', 'best', {
-          title: t.title,
-          artist: t.artist,
-          isAudio: t.isAudio,
-        });
-      }, idx === 0 ? 120 : 420)
-    );
-    return () => {
-      timers.forEach((id) => window.clearTimeout(id));
-    };
-  }, [isOpen, isOffline, query, tracks]);
+  }, [isOffline, isOpen, proxyServerUrl, query]);
 
   if (!isOpen) return null;
 
@@ -255,8 +241,6 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onMouseEnter={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
-                  onPointerDown={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onClick={() => {
                     onAddRecentSearch(track);
                     onPlayTrack(track, [track], { suggestQueue: true });

@@ -22,11 +22,9 @@ import {
   db,
   disableNetwork,
   enableNetwork,
-  getRedirectResult,
   isFirestoreInternalAssertionError,
   isFirestoreOfflineError,
   onAuthStateChanged,
-  onIdTokenChanged,
   recoverFirestoreClient,
   signOut,
   testConnection,
@@ -88,7 +86,6 @@ import {
   minimizeAppWindow,
   toggleMaximizeAppWindow,
 } from './lib/windowControls';
-import { setConfiguredProxyServer } from './lib/proxyConfig';
 import {
   checkForAppUpdate,
   downloadAndInstallAppUpdate,
@@ -140,8 +137,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   miniplayer: true,
   fullplayer: true,
   liquidGlassMiniplayer: false,
-  proxyServerUrl: String(import.meta.env.VITE_PROXY_SERVER_URL || '').trim(),
-  proxyMode: 'fallback',
 };
 
 const PLAYLIST_COVERS = [
@@ -722,7 +717,6 @@ export default function App() {
   const [queueSuggestLoading, setQueueSuggestLoading] = useState(false);
   const queueSuggestSeqRef = useRef(0);
   const queueSuggestAbortRef = useRef<AbortController | null>(null);
-  const queueSuggestTimerRef = useRef<number | null>(null);
   const restoredScopeRef = useRef<string | null>(null);
   const earlyRestoredScopeRef = useRef<string | null>(null);
   const userInteractedPlaybackRef = useRef(false);
@@ -737,12 +731,11 @@ export default function App() {
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateStatusText, setUpdateStatusText] = useState<string | null>(null);
 
-  const verifiedUser = currentUser;
-  const currentUserRef = useRef<User | null>(verifiedUser);
-  currentUserRef.current = verifiedUser;
+  const currentUserRef = useRef<User | null>(currentUser);
+  currentUserRef.current = currentUser;
 
   const effectiveOffline = !browserOnline || settings.offlineMode;
-  const effectiveAccountUid = canonicalUid || verifiedUser?.uid;
+  const effectiveAccountUid = canonicalUid || currentUser?.uid;
   const storageScope = getVaultScope(effectiveAccountUid);
   const cloudUid = !effectiveOffline && effectiveAccountUid ? effectiveAccountUid : null;
 
@@ -961,9 +954,9 @@ export default function App() {
   };
 
   useEffect(() => {
-    const handleUserSnapshot = (user: User | null) => {
+    const unsub = onAuthStateChanged(auth, (user) => {
       const cachedCanonical = user?.uid ? getCachedCanonicalUid(user.uid) : null;
-      const resolvedUid = user ? cachedCanonical || user.uid : null;
+      const resolvedUid = cachedCanonical || user?.uid || null;
       const nextScope = getVaultScope(resolvedUid || undefined);
       try {
         localStorage.setItem(LAST_ACTIVE_SCOPE_KEY, nextScope);
@@ -973,26 +966,8 @@ export default function App() {
       setCanonicalUid(resolvedUid);
       setCurrentUser(user);
       setAuthReady(true);
-    };
-    const unsubAuth = onAuthStateChanged(auth, handleUserSnapshot);
-    const unsubToken = onIdTokenChanged(auth, handleUserSnapshot);
-    if (!isTauriRuntime()) {
-      void getRedirectResult(auth)
-        .then(async (res) => {
-          if (res?.user) {
-            const profileRes = await ensureUserProfile(res.user, 'google').catch(() => null);
-            if (profileRes) {
-              setCachedCanonicalUid(res.user.uid, profileRes.canonicalUid);
-            }
-            setProfileVersion((v) => v + 1);
-          }
-        })
-        .catch(() => {});
-    }
-    return () => {
-      unsubAuth();
-      unsubToken();
-    };
+    });
+    return unsub;
   }, []);
 
   useEffect(() => {
@@ -1031,12 +1006,14 @@ export default function App() {
             echoOnStop: _legacyEcho,
             fadeOutOnStop: _legacyFade,
             echoStyle: _legacyStyle,
+            proxyServerUrl: _legacyProxy,
             ...cleanSavedSettings
           } = savedSettings as AppSettings & {
             liquidGlassStyle?: unknown;
             echoOnStop?: unknown;
             fadeOutOnStop?: unknown;
             echoStyle?: unknown;
+            proxyServerUrl?: unknown;
           };
           setSettings({ ...DEFAULT_SETTINGS, ...cleanSavedSettings });
         }
@@ -1090,9 +1067,9 @@ export default function App() {
     (async () => {
       try {
         const [savedLiked, savedPlaylists, savedArtists, savedRecent, savedStats, savedSearches] = await Promise.all([
-          verifiedUser ? loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${storageScope}`) : Promise.resolve(null),
-          verifiedUser ? loadEncryptedState<UserPlaylist[]>(`user_playlists_${storageScope}`) : Promise.resolve(null),
-          verifiedUser ? loadEncryptedState<SubscribedArtist[]>(`subscribed_artists_${storageScope}`) : Promise.resolve(null),
+          currentUser ? loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${storageScope}`) : Promise.resolve(null),
+          currentUser ? loadEncryptedState<UserPlaylist[]>(`user_playlists_${storageScope}`) : Promise.resolve(null),
+          currentUser ? loadEncryptedState<SubscribedArtist[]>(`subscribed_artists_${storageScope}`) : Promise.resolve(null),
           loadEncryptedState<Track[]>(`recent_tracks_${storageScope}`),
           loadEncryptedState<StreamHistoryStat[]>(`stream_stats_${storageScope}`),
           loadEncryptedState<Track[]>(`recent_searches_${storageScope}`),
@@ -1100,7 +1077,7 @@ export default function App() {
         if (!active) return;
 
         const localLiked: LikedTrackEntry[] =
-          verifiedUser && Array.isArray(savedLiked)
+          currentUser && Array.isArray(savedLiked)
             ? savedLiked.map((entry) => ({
                 ...entry,
                 cacheStatus: 'none' as const,
@@ -1116,10 +1093,10 @@ export default function App() {
               }))
             : [];
         const localPlaylists =
-          verifiedUser && Array.isArray(savedPlaylists)
+          currentUser && Array.isArray(savedPlaylists)
             ? savedPlaylists.filter((pl) => !(pl.id === 'luna-late-night' && pl.tracks.length === 0))
             : [];
-        const localArtists = verifiedUser && Array.isArray(savedArtists) ? savedArtists : [];
+        const localArtists = currentUser && Array.isArray(savedArtists) ? savedArtists : [];
         const localRecent = Array.isArray(savedRecent) ? savedRecent : [];
         const localStats = Array.isArray(savedStats)
           ? savedStats
@@ -1167,22 +1144,22 @@ export default function App() {
           }
         }
 
-        if (!effectiveOffline && verifiedUser) {
-          const provider = 'google';
+        if (!effectiveOffline && currentUser) {
+          const provider = 'password';
           try {
-            let resolvedCanonicalUid = effectiveAccountUid || verifiedUser.uid;
+            let resolvedCanonicalUid = effectiveAccountUid || currentUser.uid;
             let migratedLocalUid: string | undefined;
             try {
-              const profileRes = await ensureUserProfile(verifiedUser, provider);
+              const profileRes = await ensureUserProfile(currentUser, provider);
               if (!active) return;
               resolvedCanonicalUid = profileRes.canonicalUid;
               migratedLocalUid = profileRes.migratedFromLocalUid;
-              setCachedCanonicalUid(verifiedUser.uid, resolvedCanonicalUid);
+              setCachedCanonicalUid(currentUser.uid, resolvedCanonicalUid);
               if (
                 profileRes.displayName &&
-                verifiedUser.displayName !== profileRes.displayName
+                currentUser.displayName !== profileRes.displayName
               ) {
-                await verifiedUser.reload().catch(() => {});
+                await currentUser.reload().catch(() => {});
                 if (!active) return;
                 setProfileVersion((v) => v + 1);
               }
@@ -1384,7 +1361,8 @@ export default function App() {
               if (cloudSeeds.length > 0) {
                 void getPersonalizedTopTracks(
                   cloudSeeds,
-                  settingsRef.current.instancePreset
+                  settingsRef.current.instancePreset,
+                  settingsRef.current.proxyServerUrl
                 )
                   .then((suggested) => {
                     if (!active || suggested.length === 0) return;
@@ -1397,9 +1375,7 @@ export default function App() {
                             ...suggested,
                             ...homeTracksRef.current.filter((t) => !seenIds.has(t.id)),
                           ];
-                    if (merged.length >= 15 || homeTracksRef.current.length > 0) {
-                      setHomeTracks(rotateFreshTopTracks(merged));
-                    }
+                    setHomeTracks(rotateFreshTopTracks(merged));
                   })
                   .catch(() => {});
               }
@@ -1437,17 +1413,16 @@ export default function App() {
     };
   }, [
     authReady,
+    currentUser,
     effectiveAccountUid,
     effectiveOffline,
     refreshVaultStats,
     reportCloudError,
     storageScope,
     vaultReady,
-    verifiedUser,
   ]);
 
   useEffect(() => {
-    setConfiguredProxyServer(settings.proxyServerUrl, settings.proxyMode);
     if (!vaultReady) return;
     void saveEncryptedState('app_settings_v2', settings);
   }, [settings, vaultReady]);
@@ -1466,19 +1441,19 @@ export default function App() {
   }, [downloadedEntries, vaultReady]);
 
   useEffect(() => {
-    if (!verifiedUser || loadedScope !== storageScope) return;
+    if (!currentUser || loadedScope !== storageScope) return;
     void saveEncryptedState(`liked_tracks_${storageScope}`, likedEntries);
-  }, [likedEntries, loadedScope, storageScope, verifiedUser]);
+  }, [currentUser, likedEntries, loadedScope, storageScope]);
 
   useEffect(() => {
-    if (!verifiedUser || loadedScope !== storageScope) return;
+    if (!currentUser || loadedScope !== storageScope) return;
     void saveEncryptedState(`user_playlists_${storageScope}`, userPlaylists);
-  }, [loadedScope, storageScope, userPlaylists, verifiedUser]);
+  }, [currentUser, loadedScope, storageScope, userPlaylists]);
 
   useEffect(() => {
-    if (!verifiedUser || loadedScope !== storageScope) return;
+    if (!currentUser || loadedScope !== storageScope) return;
     void saveEncryptedState(`subscribed_artists_${storageScope}`, subscribedArtists);
-  }, [loadedScope, storageScope, subscribedArtists, verifiedUser]);
+  }, [currentUser, loadedScope, storageScope, subscribedArtists]);
 
   useEffect(() => {
     if (loadedScope !== storageScope) return;
@@ -1612,7 +1587,7 @@ export default function App() {
       setHomeLoading(true);
     }
     setHomeError(null);
-    void getApiStatus()
+    void getApiStatus(settings.proxyServerUrl)
       .then((status) => setApiStatus(status))
       .catch(() => {});
 
@@ -1628,12 +1603,14 @@ export default function App() {
         getHomeFeed(
           1,
           settings.instancePreset,
+          settings.proxyServerUrl,
           forceSpinner
         ),
         historySeeds.length > 0
           ? getPersonalizedTopTracks(
               historySeeds,
-              settings.instancePreset
+              settings.instancePreset,
+              settings.proxyServerUrl
             )
           : Promise.resolve([] as Track[]),
       ]);
@@ -1689,7 +1666,7 @@ export default function App() {
     } finally {
       setHomeLoading(false);
     }
-  }, [settings.instancePreset]);
+  }, [settings.instancePreset, settings.proxyServerUrl]);
 
   const fetchMoreHomeFeed = useCallback(async () => {
     if (homeLoadingMore || !homeHasMore || effectiveOffline) return;
@@ -1698,6 +1675,7 @@ export default function App() {
       const data = await getHomeFeed(
         2,
         settings.instancePreset,
+        settings.proxyServerUrl,
         false
       );
       setHomeTracks((prev) => {
@@ -1732,7 +1710,7 @@ export default function App() {
     } finally {
       setHomeLoadingMore(false);
     }
-  }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset]);
+  }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset, settings.proxyServerUrl]);
 
   useEffect(() => {
     if (effectiveOffline) {
@@ -1900,12 +1878,12 @@ export default function App() {
 
   const likedMap = useMemo(() => {
     const map = new Map<string, LikedTrackEntry>();
-    if (!verifiedUser) return map;
+    if (!currentUser) return map;
     for (const entry of likedEntries) {
       map.set(entry.track.id, entry);
     }
     return map;
-  }, [likedEntries, verifiedUser]);
+  }, [currentUser, likedEntries]);
 
   const downloadedMap = useMemo(() => {
     const map = new Map<string, LikedTrackEntry>();
@@ -1999,6 +1977,7 @@ export default function App() {
           track.id,
           settings.instancePreset,
           settings.downloadQuality || settings.audioQuality,
+          settings.proxyServerUrl,
           {
             title: track.title,
             artist: track.artist,
@@ -2050,6 +2029,7 @@ export default function App() {
       settings.downloadLimitGb,
       settings.downloadQuality,
       settings.instancePreset,
+      settings.proxyServerUrl,
       upsertDownloadEntry,
     ]
   );
@@ -2116,7 +2096,7 @@ export default function App() {
 
       let success = false;
       try {
-        success = await cacheTrackArtistImage(track);
+        success = await cacheTrackArtistImage(track, settings.proxyServerUrl);
       } catch {
         success = false;
       } finally {
@@ -2139,7 +2119,7 @@ export default function App() {
       }
       return success;
     },
-    [refreshVaultStats]
+    [refreshVaultStats, settings.proxyServerUrl]
   );
 
   const cacheLyricsOnlyToVault = useCallback(
@@ -2159,7 +2139,7 @@ export default function App() {
         if (existing) {
           success = true;
         } else {
-          const fetched = await prefetchLyricsForTrack(track);
+          const fetched = await prefetchLyricsForTrack(track, settings.proxyServerUrl);
           if (fetched) {
             await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
             success = true;
@@ -2190,7 +2170,7 @@ export default function App() {
       }
       return success;
     },
-    [refreshVaultStats, upsertDownloadEntry]
+    [refreshVaultStats, settings.proxyServerUrl, upsertDownloadEntry]
   );
 
   const cacheTrackAudioToVault = useCallback(
@@ -2274,12 +2254,12 @@ export default function App() {
 
   const requireLogin = useCallback(
     (actionLabel: string) => {
-      if (verifiedUser) return true;
+      if (currentUser) return true;
       setNotice(`Sign in to ${actionLabel}.`);
       setAuthModalOpen(true);
       return false;
     },
-    [verifiedUser]
+    [currentUser]
   );
 
   const handleToggleLike = useCallback(
@@ -2304,7 +2284,7 @@ export default function App() {
               markPendingCloudSync(activeScope);
               reportCloudError(err);
             });
-        } else if (verifiedUser) {
+        } else if (currentUser) {
           markPendingCloudSync(activeScope);
         }
         return;
@@ -2337,17 +2317,17 @@ export default function App() {
             markPendingCloudSync(activeScope);
             reportCloudError(err);
           });
-      } else if (verifiedUser) {
+      } else if (currentUser) {
         markPendingCloudSync(activeScope);
       }
     },
     [
       cloudUid,
+      currentUser,
       likedMap,
       markPendingCloudSync,
       reportCloudError,
       requireLogin,
-      verifiedUser,
     ]
   );
 
@@ -2421,10 +2401,6 @@ export default function App() {
     (track: Track, queue?: Track[], options?: { suggestQueue?: boolean }) => {
       userInteractedPlaybackRef.current = true;
 
-      if (queueSuggestTimerRef.current) {
-        window.clearTimeout(queueSuggestTimerRef.current);
-        queueSuggestTimerRef.current = null;
-      }
       queueSuggestAbortRef.current?.abort();
       queueSuggestAbortRef.current = null;
       const suggestSeq = ++queueSuggestSeqRef.current;
@@ -2437,33 +2413,29 @@ export default function App() {
         const controller = new AbortController();
         queueSuggestAbortRef.current = controller;
         setQueueSuggestLoading(true);
-        // Defer queue radio fetch so the clicked song starts playing with zero network contention
-        queueSuggestTimerRef.current = window.setTimeout(() => {
-          queueSuggestTimerRef.current = null;
-          if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
-          void getSuggestedQueueForTrack(
-            track,
-            settings.instancePreset,
-            controller.signal
-          )
-            .then((suggestions) => {
-              if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
-              if (suggestions.length > 0) {
-                player.addToQueue(suggestions);
-              }
-            })
-            .catch(() => {})
-            .finally(() => {
-              if (queueSuggestSeqRef.current === suggestSeq) {
-                setQueueSuggestLoading(false);
-              }
-            });
-        }, 1400);
+        void getSuggestedQueueForTrack(
+          track,
+          settings.instancePreset,
+          settings.proxyServerUrl,
+          controller.signal
+        )
+          .then((suggestions) => {
+            if (controller.signal.aborted || queueSuggestSeqRef.current !== suggestSeq) return;
+            if (suggestions.length > 0) {
+              player.addToQueue(suggestions);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            if (queueSuggestSeqRef.current === suggestSeq) {
+              setQueueSuggestLoading(false);
+            }
+          });
       } else {
         setQueueSuggestLoading(false);
       }
     },
-    [effectiveOffline, player, settings.instancePreset]
+    [effectiveOffline, player, settings.instancePreset, settings.proxyServerUrl]
   );
 
   const handleAddTracksToQueue = useCallback(
@@ -2488,11 +2460,11 @@ export default function App() {
       setRecentSearches((prev) => [track, ...prev.filter((t) => t.id !== track.id)].slice(0, 20));
       if (cloudUid) {
         void recordSearchHistoryInCloud(cloudUid, track).catch(reportCloudError);
-      } else if (verifiedUser) {
+      } else if (currentUser) {
         markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, markPendingCloudSync, reportCloudError, storageScope, verifiedUser]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, storageScope]
   );
 
   const handleRemoveRecentSearch = useCallback(
@@ -2561,11 +2533,11 @@ export default function App() {
       setUserPlaylists((prev) => [newPlaylist, ...prev]);
       if (cloudUid) {
         void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
-      } else if (verifiedUser) {
+      } else if (currentUser) {
         markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length, verifiedUser]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
   );
 
   const handleImportYouTubePlaylist = useCallback(
@@ -2573,7 +2545,7 @@ export default function App() {
       urlOrId: string,
       customName?: string
     ): Promise<{ ok: boolean; message: string; playlistId?: string }> => {
-      if (!verifiedUser) {
+      if (!currentUser) {
         setNotice('Sign in to import and create playlists.');
         setAuthModalOpen(true);
         return {
@@ -2595,7 +2567,7 @@ export default function App() {
         };
       }
       try {
-        const details = await getPlaylistDetails(ytPlaylistId, true);
+        const details = await getPlaylistDetails(ytPlaylistId, settings.proxyServerUrl, true);
         const dedupedTracks: Track[] = [];
         const seenIds = new Set<string>();
         for (const t of details.tracks || []) {
@@ -2627,7 +2599,7 @@ export default function App() {
         setUserPlaylists((prev) => [newPlaylist, ...prev]);
         if (cloudUid) {
           void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
-        } else if (verifiedUser) {
+        } else if (currentUser) {
           markPendingCloudSync(storageScope);
         }
         setNotice(`Imported "${newPlaylist.name}" (${dedupedTracks.length} tracks).`);
@@ -2646,7 +2618,7 @@ export default function App() {
         };
       }
     },
-    [cloudUid, effectiveOffline, markPendingCloudSync, reportCloudError, storageScope, userPlaylists.length, verifiedUser]
+    [cloudUid, currentUser, effectiveOffline, markPendingCloudSync, reportCloudError, settings.proxyServerUrl, storageScope, userPlaylists.length]
   );
 
   const handleDeletePlaylist = useCallback(
@@ -2678,11 +2650,11 @@ export default function App() {
         void addTrackToPlaylistInCloud(cloudUid, playlistId, track, newCount).catch(
           reportCloudError
         );
-      } else if (verifiedUser) {
+      } else if (currentUser) {
         markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists, verifiedUser]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists]
   );
 
   const handleRemoveTrackFromPlaylist = useCallback(
@@ -2743,7 +2715,8 @@ export default function App() {
 
       try {
         const details = await getArtistDetails(
-          { id: artist.id, name: cleanName, preset: settings.instancePreset }
+          { id: artist.id, name: cleanName, preset: settings.instancePreset },
+          settings.proxyServerUrl
         );
         if (artistFetchSeqRef.current !== seq) return;
         setArtistPageState({
@@ -2764,7 +2737,7 @@ export default function App() {
         });
       }
     },
-    [effectiveOffline, navIndex, settings.instancePreset]
+    [effectiveOffline, navIndex, settings.instancePreset, settings.proxyServerUrl]
   );
 
   const handleOpenRemotePlaylist = useCallback(async (summary: PlaylistSummary) => {
@@ -2777,12 +2750,12 @@ export default function App() {
     });
     setRemotePlaylist({ summary, tracks: [], loading: true });
     try {
-      const data = await getPlaylistDetails(summary.id);
+      const data = await getPlaylistDetails(summary.id, settings.proxyServerUrl);
       setRemotePlaylist({ summary, tracks: data.tracks || [], loading: false });
     } catch {
       setRemotePlaylist({ summary, tracks: [], loading: false });
     }
-  }, [navIndex]);
+  }, [navIndex, settings.proxyServerUrl]);
 
   const handleSaveRemotePlaylistLocally = useCallback(
     (summary: PlaylistSummary, tracks: Track[]) => {
@@ -2800,12 +2773,12 @@ export default function App() {
       setUserPlaylists((prev) => [newPlaylist, ...prev]);
       if (cloudUid) {
         void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
-      } else if (verifiedUser) {
+      } else if (currentUser) {
         markPendingCloudSync(storageScope);
       }
       setNotice(`Saved "${summary.title}" to playlists.`);
     },
-    [cloudUid, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length, verifiedUser]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
   );
 
   const handlePurgeCache = useCallback(async () => {
@@ -2849,19 +2822,19 @@ export default function App() {
 
   const handleUpdateDisplayName = useCallback(
     async (newName: string) => {
-      if (!verifiedUser) return;
+      if (!currentUser) return;
       const trimmed = newName.trim().slice(0, 120);
       if (!trimmed) {
         throw new Error('Display name cannot be empty.');
       }
       const { updateProfile } = await import('./lib/firebase');
-      await updateProfile(verifiedUser, { displayName: trimmed });
-      await verifiedUser.reload().catch(() => {});
+      await updateProfile(currentUser, { displayName: trimmed });
+      await currentUser.reload().catch(() => {});
       setProfileVersion((v) => v + 1);
-      const provider = 'google';
-      await ensureUserProfile(verifiedUser, provider, trimmed).catch(() => {});
+      const provider = 'password';
+      await ensureUserProfile(currentUser, provider, trimmed).catch(() => {});
     },
-    [verifiedUser]
+    [currentUser]
   );
 
   const handleToggleSubscribeArtist = useCallback(
@@ -2901,7 +2874,7 @@ export default function App() {
               reportCloudError(err);
             }
           }
-        } else if (verifiedUser) {
+        } else if (currentUser) {
           markPendingCloudSync(storageScope);
         }
         setNotice(`Unsubscribed from ${cleanName}`);
@@ -2938,13 +2911,13 @@ export default function App() {
               reportCloudError(err);
             }
           }
-        } else if (verifiedUser) {
+        } else if (currentUser) {
           markPendingCloudSync(storageScope);
         }
         setNotice(`Subscribed to ${cleanName}. Saved to your Library.`);
       }
     },
-    [cloudUid, markPendingCloudSync, reportCloudError, requireLogin, storageScope, subscribedArtistMap, verifiedUser]
+    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, subscribedArtistMap]
   );
 
   const navigateToPage = useCallback(
@@ -3039,7 +3012,8 @@ export default function App() {
         onOpenRemotePlaylist={handleOpenRemotePlaylist}
         onOpenArtist={(a) => void handleOpenArtist(a)}
         monochromeArtwork={settings.monochromeArtwork}
-        isLoggedIn={Boolean(verifiedUser)}
+        proxyServerUrl={settings.proxyServerUrl}
+        isLoggedIn={Boolean(currentUser)}
         onOpenAuth={() => setAuthModalOpen(true)}
       />
 
@@ -3052,26 +3026,19 @@ export default function App() {
         searchHistoryCount={recentSearches.length}
         streamHistoryCount={recentTracks.length}
         onClose={handleCloseAuthModal}
-        onUserUpdated={() => {
-          const live = auth.currentUser;
-          if (live?.uid) {
-            setCanonicalUid(getCachedCanonicalUid(live.uid) || live.uid);
-          }
-          setCurrentUser(live);
-          setProfileVersion((v) => v + 1);
-        }}
+        onUserUpdated={() => setProfileVersion((v) => v + 1)}
       />
 
       {/* Listening Stats & User Profile Popup Modal matching reference screenshot */}
       <ProfileModal
         isOpen={profileOpen}
         onClose={() => setProfileOpen(false)}
-        user={verifiedUser}
+        user={currentUser}
         isCloudSynced={Boolean(cloudUid)}
         loadingStats={profileStatsLoading}
-        streamStats={verifiedUser ? streamStats : []}
-        recentTracks={verifiedUser ? recentTracks : []}
-        userPlaylists={verifiedUser ? userPlaylists : []}
+        streamStats={currentUser ? streamStats : []}
+        recentTracks={currentUser ? recentTracks : []}
+        userPlaylists={currentUser ? userPlaylists : []}
         currentTrack={player.currentTrack}
         isPlaying={player.isPlaying}
         currentTime={player.currentTime}
@@ -3094,7 +3061,7 @@ export default function App() {
         searchOpen={searchOpen}
         onSelectPage={navigateToPage}
         onOpenSearch={() => setSearchOpen((prev) => !prev)}
-        user={verifiedUser}
+        user={currentUser}
         onOpenAuth={() => setAuthModalOpen(true)}
         profileOpen={profileOpen}
         onToggleProfile={() => setProfileOpen((prev) => !prev)}
@@ -3221,8 +3188,8 @@ export default function App() {
                   tracks={homeTracks}
                   playlistRows={homePlaylistRows}
                   playlists={homePlaylists}
-                  isLoggedIn={Boolean(verifiedUser)}
-                  hasPersonalHistory={Boolean(verifiedUser)}
+                  isLoggedIn={Boolean(currentUser)}
+                  hasPersonalHistory={Boolean(currentUser)}
                   forYouTracks={forYouTracks}
                   loading={homeLoading}
                   loadingMore={homeLoadingMore}
@@ -3271,7 +3238,7 @@ export default function App() {
                       setSelectedPlaylistId(id);
                     }}
                     onOpenArtist={(a) => void handleOpenArtist(a)}
-                    isLoggedIn={Boolean(verifiedUser)}
+                    isLoggedIn={Boolean(currentUser)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     monochromeArtwork={settings.monochromeArtwork}
                     onRemoveFromRecent={handleRemoveFromRecent}
@@ -3285,7 +3252,7 @@ export default function App() {
                     likedMap={likedMap}
                     downloadedMap={downloadedMap}
                     isOffline={effectiveOffline}
-                    isLoggedIn={Boolean(verifiedUser)}
+                    isLoggedIn={Boolean(currentUser)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     currentTrackId={player.currentTrack?.id}
                     isPlaying={player.isPlaying}
@@ -3307,7 +3274,7 @@ export default function App() {
                     isOffline={effectiveOffline}
                     offlineModeEnabled={settings.offlineMode}
                     onToggleOfflineMode={handleToggleOfflineMode}
-                    isLoggedIn={Boolean(verifiedUser)}
+                    isLoggedIn={Boolean(currentUser)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     currentTrackId={player.currentTrack?.id}
                     isPlaying={player.isPlaying}
@@ -3411,7 +3378,7 @@ export default function App() {
                     onToggleLike={handleToggleLike}
                     onAddToPlaylist={handleAddToPlaylist}
                     monochromeArtwork={settings.monochromeArtwork}
-                    isLoggedIn={Boolean(verifiedUser)}
+                    isLoggedIn={Boolean(currentUser)}
                     isCloudSynced={Boolean(cloudUid)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                   />
@@ -3440,7 +3407,7 @@ export default function App() {
                     onAddToPlaylist={handleAddToPlaylist}
                     onOpenRemotePlaylist={handleOpenRemotePlaylist}
                     onOpenArtist={(a) => void handleOpenArtist(a)}
-                    isLoggedIn={Boolean(verifiedUser)}
+                    isLoggedIn={Boolean(currentUser)}
                     onOpenAuth={() => setAuthModalOpen(true)}
                     monochromeArtwork={settings.monochromeArtwork}
                     isSubscribed={Boolean(
@@ -3484,7 +3451,7 @@ export default function App() {
                     onVerifyVault={verifyVaultRoundtrip}
                     onPurgeCache={handlePurgeCache}
                     onRemoveDownloads={handleRemoveDownloads}
-                    user={verifiedUser}
+                    user={currentUser}
                     isCloudSynced={Boolean(cloudUid)}
                     likedCount={likedEntries.length}
                     downloadedCount={
@@ -3494,14 +3461,7 @@ export default function App() {
                     onOpenAuth={() => setAuthModalOpen(true)}
                     onSignOut={handleSignOut}
                     onUpdateDisplayName={handleUpdateDisplayName}
-                    onUserUpdated={() => {
-                      const live = auth.currentUser;
-                      if (live?.uid) {
-                        setCanonicalUid(getCachedCanonicalUid(live.uid) || live.uid);
-                      }
-                      setCurrentUser(live);
-                      setProfileVersion((v) => v + 1);
-                    }}
+                    onUserUpdated={() => setProfileVersion((v) => v + 1)}
                     appVersion={appVersion}
                     updateChecking={updateChecking}
                     availableUpdateVersion={availableUpdate?.version ?? null}

@@ -144,6 +144,7 @@ export interface AppSettings {
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;
+  proxyServerUrl?: string;
   downloadLimitGb?: 2 | 5 | 20 | null;
   maxCacheLimitGb?: 1 | 3 | 10 | null;
   showCachedInLibrary?: boolean;
@@ -151,8 +152,6 @@ export interface AppSettings {
   miniplayer?: boolean;
   fullplayer?: boolean;
   liquidGlassMiniplayer?: boolean;
-  proxyServerUrl?: string;
-  proxyMode?: 'fallback' | 'prefer' | 'off';
 }
 
 export interface ApiStatus {

@@ -22,6 +22,9 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import {
+  auth,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   type User,
 } from '../../lib/firebase';
 import { isTauriRuntime } from '../../lib/vaultBridge';
@@ -91,7 +94,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'account',
         label: 'Account',
         keywords:
-          'account profile display name google login sign out sync database library',
+          'account profile display name email password login sign out sync database library',
         icon: UserIcon,
       },
     ],
@@ -225,6 +228,8 @@ export function SettingsPage({
   const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
+  const [emailVerificationSent, setEmailVerificationSent] = useState(false);
+  const [emailVerifiedNow, setEmailVerifiedNow] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -297,6 +302,68 @@ export function SettingsPage({
     }
   };
 
+  const handlePasswordReset = async () => {
+    if (!user?.email || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await sendPasswordResetEmail(auth, user.email);
+      setAccountNotice(`Password reset link sent to ${user.email}.`);
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to send password reset email.'
+      );
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleSendVerification = async () => {
+    const liveUser = auth.currentUser || user;
+    if (!liveUser?.email || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await sendEmailVerification(liveUser);
+      setEmailVerificationSent(true);
+      setAccountNotice(
+        `Verification email sent to ${liveUser.email}. Open the link in your inbox, then click I've verified.`
+      );
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to send verification email.'
+      );
+    } finally {
+      setAccountBusy(false);
+    }
+  };
+
+  const handleCheckEmailVerification = async () => {
+    const liveUser = auth.currentUser || user;
+    if (!liveUser || accountBusy) return;
+    setAccountBusy(true);
+    setAccountNotice(null);
+    try {
+      await liveUser.reload();
+      const refreshed = auth.currentUser || liveUser;
+      if (refreshed.emailVerified) {
+        setEmailVerifiedNow(true);
+        setEmailVerificationSent(false);
+        onUserUpdated?.();
+        setAccountNotice('Your email address has been verified.');
+      } else {
+        setAccountNotice(
+          'Your email is not verified yet. Open the link in your inbox, then try again.'
+        );
+      }
+    } catch (err) {
+      setAccountNotice(
+        err instanceof Error ? err.message : 'Unable to check verification status.'
+      );
+    } finally {
+      setAccountBusy(false);
+    }
+  };
 
   const handleSignOutClick = async () => {
     if (accountBusy) return;
@@ -333,13 +400,15 @@ export function SettingsPage({
     }
   };
 
-  const accountProviderLabel = 'Google account';
+  const accountProviderLabel = 'Email account';
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
   const avatarInitial = displayName.trim().charAt(0).toUpperCase() || 'L';
 
   useEffect(() => {
     setDisplayNameInput(user?.displayName || user?.email?.split('@')[0] || '');
-  }, [user?.uid, user?.displayName, user?.email]);
+    setEmailVerificationSent(false);
+    setEmailVerifiedNow(Boolean(user?.emailVerified));
+  }, [user?.uid, user?.displayName, user?.email, user?.emailVerified]);
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
@@ -587,17 +656,41 @@ export function SettingsPage({
                             <Mail className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-white">Google Account</p>
+                            <p className="text-sm font-medium text-white">Email</p>
                             <p className="text-xs text-zinc-400 truncate mt-0.5">
-                              {user.email || 'Connected with Google'}
+                              {user.email || 'No email address'}
                             </p>
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 mr-1">
-                            <ShieldCheck className="w-3.5 h-3.5" />
-                            Google
-                          </span>
+                          {user.email && !user.emailVerified && !emailVerifiedNow && (
+                            <>
+                              {emailVerificationSent && (
+                                <button
+                                  type="button"
+                                  disabled={accountBusy}
+                                  onClick={() => void handleCheckEmailVerification()}
+                                  className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                                >
+                                  I&apos;ve verified
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={accountBusy}
+                                onClick={() => void handleSendVerification()}
+                                className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
+                              >
+                                {emailVerificationSent ? 'Resend' : 'Verify email'}
+                              </button>
+                            </>
+                          )}
+                          {user.email && (user.emailVerified || emailVerifiedNow) && (
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 mr-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Verified
+                            </span>
+                          )}
                           <button
                             type="button"
                             onClick={onOpenAuth}
@@ -611,6 +704,28 @@ export function SettingsPage({
                       <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
+                            <ShieldCheck className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium text-white">Password</p>
+                            <p className="text-xs text-zinc-400 mt-0.5">
+                              Send a password reset link to your email
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={accountBusy}
+                          onClick={() => void handlePasswordReset()}
+                          className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                        >
+                          Reset
+                        </button>
+                      </div>
+
+                      <div className="px-1 py-4 flex items-center justify-between gap-4">
+                        <div className="flex items-center gap-3.5 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                             <Database className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
@@ -619,9 +734,20 @@ export function SettingsPage({
                             </p>
                           </div>
                         </div>
-                        <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
-                          {isCloudSynced ? 'Active' : 'Paused (Offline)'}
-                        </span>
+                        {isCloudSynced ? (
+                          <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
+                            Active
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={accountBusy}
+                            onClick={() => void handleSendVerification()}
+                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
+                          >
+                            Verify email
+                          </button>
+                        )}
                       </div>
                     </div>
                   </section>

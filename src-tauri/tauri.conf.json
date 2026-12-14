@@ -30,7 +30,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": ["nsis", "msi"],
     "publisher": "dev-lunamusic-silent",
     "icon": [
       "icons/32x32.png",

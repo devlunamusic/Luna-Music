@@ -1,6 +1,5 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, RefreshCw, WifiOff } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo } from '../../lib/apiClient';
+import { useRef, useState } from 'react';
 import type {
   LikedTrackEntry,
   PlaylistRow,
@@ -189,28 +188,6 @@ export function HomePage({
 
   const visibleForYou = forYouTracks.slice(0, 10);
 
-  useEffect(() => {
-    if (isOffline) return;
-    const topTracks = [...visibleForYou, ...tracks]
-      .filter((t) => t?.id && t.id !== currentTrackId)
-      .filter((t, i, arr) => arr.findIndex((x) => x.id === t.id) === i)
-      .slice(0, 2);
-    if (topTracks.length === 0) return;
-
-    const timers = topTracks.map((t, idx) =>
-      window.setTimeout(() => {
-        prewarmStreamInfo(t.id, 'auto', 'best', {
-          title: t.title,
-          artist: t.artist,
-          isAudio: t.isAudio,
-        });
-      }, idx === 0 ? 150 : 500)
-    );
-    return () => {
-      timers.forEach((id) => window.clearTimeout(id));
-    };
-  }, [isOffline, currentTrackId, tracks, forYouTracks]);
-
   const renderCompactTrackRow = (track: Track, queue: Track[], scopePrefix: string) => {
     const isCurrent = track.id === currentTrackId;
     const likedEntry = likedMap.get(track.id);
@@ -227,12 +204,6 @@ export function HomePage({
       >
         <button
           type="button"
-          onMouseEnter={() => {
-            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-          }}
-          onPointerDown={() => {
-            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-          }}
           onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, queue))}
           className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
         >
@@ -475,12 +446,6 @@ export function HomePage({
                 >
                   <button
                     type="button"
-                    onMouseEnter={() => {
-                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }}
-                    onPointerDown={() => {
-                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }}
                     onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
                     className="group/card relative w-[170px] h-[170px] rounded-lg overflow-hidden shrink-0 cursor-pointer block text-left"
                   >

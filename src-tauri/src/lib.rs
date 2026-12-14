@@ -28,15 +28,12 @@ pub fn run() {
                 let _ = win.set_focus();
             }
             tauri::async_runtime::spawn(async {
-                let _ = crypto_vault::ensure_local_stream_server().await;
-                tokio::join!(
-                    crypto_vault::prewarm_innertube_startup(),
-                    crypto_vault::prewarm_ytdlp_if_missing()
-                );
+                crypto_vault::prewarm_ytdlp_if_missing().await;
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            crypto_vault::vault_http_request,
             crypto_vault::vault_store_audio,
             crypto_vault::vault_download_and_store_audio,
             crypto_vault::vault_download_liked_audio,
@@ -64,13 +61,7 @@ pub fn run() {
             crypto_vault::vault_fetch_search,
             crypto_vault::vault_fetch_artist_details,
             crypto_vault::vault_resolve_stream_info,
-            crypto_vault::vault_open_offline_stream,
-            crypto_vault::vault_prewarm_stream,
             crypto_vault::vault_fetch_stream_blob,
-            crypto_vault::vault_start_google_oauth,
-            crypto_vault::vault_await_google_oauth,
-            crypto_vault::vault_cancel_google_oauth,
-            crypto_vault::vault_open_external_url,
         ])
         .run(context)
         .expect("error while running Luna Music");

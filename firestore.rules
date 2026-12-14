@@ -17,17 +17,14 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedSignedIn() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
     function isOwnerOrVerifiedSameEmail(userId) {
       return isOwner(userId) || (
-        isVerifiedSignedIn()
+        isSignedIn()
+        && request.auth.token.email_verified == true
         && request.auth.token.email is string
         && request.auth.token.email.size() <= 320
         && exists(/databases/$(database)/documents/users/$(userId))
@@ -140,7 +137,7 @@ service cloud.firestore {
       return isSignedIn() && (
         (request.auth.uid in data.linkedUids) ||
         (
-          isVerifiedSignedIn()
+          request.auth.token.email_verified == true
           && request.auth.token.email is string
           && request.auth.token.email.size() <= 320
           && data.email == request.auth.token.email.lower()
@@ -235,7 +232,7 @@ service cloud.firestore {
     }
 
     match /emailAccounts/{emailHash} {
-      allow get: if isValidEmailHash(emailHash) && isSignedIn() && (resource == null || canAccessEmailAccount(existing()));
+      allow get: if isValidEmailHash(emailHash) && (resource == null || canAccessEmailAccount(existing()));
       allow list: if false;
       allow create: if isSignedIn()
         && isValidEmailHash(emailHash)
@@ -263,13 +260,10 @@ service cloud.firestore {
             incoming().primaryUid == existing().primaryUid
             && incoming().linkedUids.hasAll(existing().linkedUids)
             && (!existing().primaryVerified || incoming().primaryVerified == true)
-            && (
-              incoming().primaryVerified == existing().primaryVerified ||
-              (request.auth.uid == existing().primaryUid && request.auth.token.email_verified == true && incoming().primaryVerified == true)
-            )
+            && (incoming().primaryVerified == existing().primaryVerified || (request.auth.uid == existing().primaryUid && request.auth.token.email_verified == true && incoming().primaryVerified == true))
           ) || (
             !existing().primaryVerified
-            && isVerifiedSignedIn()
+            && request.auth.token.email_verified == true
             && request.auth.token.email is string
             && request.auth.token.email.size() <= 320
             && existing().email == request.auth.token.email.lower()

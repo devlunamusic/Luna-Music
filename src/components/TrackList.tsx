@@ -8,8 +8,7 @@ import {
   Plus,
   Upload,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo } from '../lib/apiClient';
+import { useRef, useState } from 'react';
 import type { LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
@@ -53,24 +52,6 @@ export function TrackList({
     fileInputRef.current?.click();
   };
 
-  useEffect(() => {
-    if (tracks.length === 0) return;
-    const topTwo = tracks.filter((t) => t?.id && t.id !== currentTrackId).slice(0, 2);
-    if (topTwo.length === 0) return;
-    const timers = topTwo.map((t, idx) =>
-      window.setTimeout(() => {
-        prewarmStreamInfo(t.id, 'auto', 'best', {
-          title: t.title,
-          artist: t.artist,
-          isAudio: t.isAudio,
-        });
-      }, idx === 0 ? 180 : 520)
-    );
-    return () => {
-      timers.forEach((id) => window.clearTimeout(id));
-    };
-  }, [tracks, currentTrackId]);
-
   return (
     <div className="w-full">
       <input
@@ -113,12 +94,6 @@ export function TrackList({
               <div className="flex items-center justify-center">
                 <button
                   type="button"
-                  onMouseEnter={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                  }}
-                  onPointerDown={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                  }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
                   aria-label={isCurrent && isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
                   className="w-8 h-8 rounded flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -141,12 +116,6 @@ export function TrackList({
               {/* Cover + Title + Artist */}
               <div
                 className="flex items-center gap-3 min-w-0 cursor-pointer"
-                onMouseEnter={() => {
-                  if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                }}
-                onPointerDown={() => {
-                  if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                }}
                 onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
               >
                 <ArtworkImage
