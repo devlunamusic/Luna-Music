@@ -28,10 +28,9 @@ pub fn run() {
                 let _ = win.set_focus();
             }
             tauri::async_runtime::spawn(async {
-                tokio::join!(
-                    crypto_vault::prewarm_streaming_engine(),
-                    crypto_vault::prewarm_ytdlp_if_missing(),
-                );
+                crypto_vault::prewarm_streaming_engine().await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                crypto_vault::prewarm_ytdlp_if_missing().await;
             });
             Ok(())
         })

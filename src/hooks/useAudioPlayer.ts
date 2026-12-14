@@ -2060,7 +2060,7 @@ export function useAudioPlayer(
                   lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
                 void recoveryFnRef.current('html5');
               }
-            }, 3200);
+            }, 4500);
           }
 
           if (audioCtxRef.current?.state === 'suspended') {
