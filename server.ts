@@ -963,6 +963,7 @@ interface ResolvedStreamInfo {
 const RESOLVED_STREAM_CACHE = new Map<string, { info: ResolvedStreamInfo; expiresAt: number }>();
 const RESOLVED_STREAM_IN_FLIGHT = new Map<string, Promise<ResolvedStreamInfo>>();
 const INNERTUBE_VISITOR_DATA_CACHE = new Map<string, { vd: string; expiresAt: number }>();
+let serverInnertubeBotBlockedUntil = 0;
 
 const SERVER_AUDIO_BUFFER_CACHE = new Map<
   string,
@@ -1291,7 +1292,7 @@ async function resolveNewpipeStream(
       const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
       if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
     }
-    const ttlMs = info.audioUrl ? 10 * 60 * 1000 : 3000;
+    const ttlMs = info.audioUrl ? 10 * 60 * 1000 : 25_000;
     RESOLVED_STREAM_CACHE.set(cacheKey, { info, expiresAt: Date.now() + ttlMs });
     return info;
   })();
@@ -1313,7 +1314,7 @@ async function probeUpstreamAudioCandidate(
   try {
     const headers: Record<string, string> = {
       Accept: '*/*',
-      Range: 'bytes=0-65535',
+      Range: 'bytes=0-196607',
       'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
     };
     if (attachWebOrigin) {
@@ -1569,7 +1570,11 @@ async function resolveNewpipeStreamUncached(
     'https://yewtu.be',
   ];
 
-  const innertubeTasks = innertubeClients.map(async (ic) => {
+  let innertubeBotErrs = 0;
+  const innertubeTasks =
+    !forceFallback && Date.now() < serverInnertubeBotBlockedUntil
+      ? []
+      : innertubeClients.map(async (ic) => {
         const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
         const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
         const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
@@ -1610,16 +1615,23 @@ async function resolveNewpipeStreamUncached(
             contentCheckOk: true,
             racyCheckOk: true,
           }),
-          signal: AbortSignal.timeout(forceFallback ? 2600 : 1800),
+          signal: AbortSignal.timeout(forceFallback ? 2200 : 1200),
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const pj = (await resp.json()) as {
-          playabilityStatus?: { status?: string };
+          playabilityStatus?: { status?: string; reason?: string };
           videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
           streamingData?: {
             adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
           };
         };
+        if (pj.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+          innertubeBotErrs++;
+          if (innertubeBotErrs >= innertubeClients.length) {
+            serverInnertubeBotBlockedUntil = Date.now() + 45_000;
+          }
+          throw new Error(pj.playabilityStatus.reason || 'LOGIN_REQUIRED');
+        }
         const audio = (pj.streamingData?.adaptiveFormats || [])
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
@@ -1860,7 +1872,7 @@ async function resolveNewpipeStreamUncached(
       const fastWinner = await Promise.race([
         Promise.any(allDirectTasks),
         new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), forceFallback ? 3400 : 2200)
+          setTimeout(() => resolve(null), forceFallback ? 2400 : 1250)
         ),
       ]);
       if (fastWinner?.audioUrl) {
@@ -4255,8 +4267,8 @@ async function createApp() {
         reqEnd: number | null,
         isPartialResponse: boolean
       ) => {
-        const PROBE_BYTES = 65_536;
-        const CHUNK_BYTES = 524_288;
+        const PROBE_BYTES = 196_608;
+        const CHUNK_BYTES = 196_608;
         const firstEnd = reqEnd !== null ? Math.min(reqStart + PROBE_BYTES - 1, reqEnd) : reqStart + PROBE_BYTES - 1;
 
         let activeIdx = -1;
@@ -4370,7 +4382,7 @@ async function createApp() {
               for (const cand of order) {
                 if (clientClosed || aborted) return null;
                 try {
-                  const fetched = await fetchCandidateChunk(cand, s, e, 10000);
+                  const fetched = await fetchCandidateChunk(cand, s, e, 4500);
                   if (fetched && fetched.buf.byteLength > 0) {
                     const expectedLen = e - s + 1;
                     return fetched.buf.byteLength > expectedLen

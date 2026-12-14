@@ -1388,7 +1388,7 @@ export function useAudioPlayer(
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 4500);
+          }, 3200);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -2060,7 +2060,7 @@ export function useAudioPlayer(
                   lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
                 void recoveryFnRef.current('html5');
               }
-            }, 4500);
+            }, 3200);
           }
 
           if (audioCtxRef.current?.state === 'suspended') {
@@ -2320,6 +2320,9 @@ export function useAudioPlayer(
   pickNextIndexRef.current = pickNextIndex;
 
   useEffect(() => {
+    if (!isTauriRuntime()) {
+      void ensureYouTubeIframeApi().catch(() => {});
+    }
     const createDeck = (id: DeckId): DeckNodes => {
       const audio = new Audio();
       audio.preload = 'auto';
@@ -2384,7 +2387,7 @@ export function useAudioPlayer(
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
             void recoveryFnRef.current('html5');
           }
-        }, 4500);
+        }, 3200);
       };
 
       const onTime = () => {

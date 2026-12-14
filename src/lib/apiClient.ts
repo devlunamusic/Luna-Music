@@ -1097,19 +1097,20 @@ export async function getArtistImage(
 async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   try {
     const resp = await fetch(url, {
-      headers: { Range: 'bytes=0-1023' },
-      signal: AbortSignal.timeout(1400),
+      headers: { Range: 'bytes=0-32767' },
+      signal: AbortSignal.timeout(950),
     });
     if (!resp.ok && resp.status !== 206) {
       await resp.body?.cancel().catch(() => {});
       return false;
     }
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    await resp.body?.cancel().catch(() => {});
     if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+      await resp.body?.cancel().catch(() => {});
       return false;
     }
-    return true;
+    const buf = await resp.arrayBuffer();
+    return buf.byteLength >= 512;
   } catch {
     return false;
   }
@@ -1160,7 +1161,7 @@ export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
   const query = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
 
   try {
-    const res = await searchMusic(query, 'songs', AbortSignal.timeout(1200));
+    const res = await searchMusic(query, 'songs', AbortSignal.timeout(800));
     const normTitle = normalizeAudioCmp(cleanTitle);
     const titleWords = normTitle.split(' ').filter(Boolean);
     const artistWords = normalizeAudioCmp(cleanArtist)
@@ -1268,10 +1269,16 @@ export async function getStreamInfo(
     }
 
     let serverEmbedFallback: StreamInfoResult | null = null;
+    let notifyServerEmbed!: () => void;
+    const serverEmbedDone = new Promise<null>((resolve) => {
+      notifyServerEmbed = () => {
+        window.setTimeout(() => resolve(null), 400);
+      };
+    });
 
     const serverTask = safeFetchJson<StreamInfoResult>(
       `/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`,
-      { signal: AbortSignal.timeout(forceFallback ? 5000 : 2200) }
+      { signal: AbortSignal.timeout(forceFallback ? 3200 : 1500) }
     ).then((result) => {
       if (result.ok && result.data) {
         if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
@@ -1284,6 +1291,7 @@ export async function getStreamInfo(
             durationSeconds: result.data.durationSeconds || 180,
             provider: result.data.provider,
           };
+          notifyServerEmbed();
         }
       }
       throw new Error('Server did not return direct stream');
@@ -1294,17 +1302,14 @@ export async function getStreamInfo(
       ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
       'https://api.piped.private.coffee',
       'https://pipedapi.ducks.party',
-      'https://pipedapi.kavin.rocks',
     ].filter((v, i, a) => a.indexOf(v) === i);
 
-    const invidiousNodes = [
-      'https://inv.nadeko.net',
-      'https://invidious.nerdvpn.de',
-      'https://yewtu.be',
-    ];
+    const invidiousNodes = forceFallback
+      ? ['https://invidious.nerdvpn.de', 'https://inv.nadeko.net']
+      : [];
 
-    const mirrorTimeoutMs = forceFallback ? 2600 : 1500;
-    const raceBudgetMs = forceFallback ? 3600 : 2400;
+    const mirrorTimeoutMs = forceFallback ? 1800 : 1100;
+    const raceBudgetMs = forceFallback ? 2400 : 1400;
 
     try {
       const directWinner = await Promise.race([
@@ -1364,6 +1369,7 @@ export async function getStreamInfo(
             throw new Error('Invidious local proxy unavailable');
           }),
         ]),
+        serverEmbedDone,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), raceBudgetMs)),
       ]);
       if (directWinner) return directWinner;
