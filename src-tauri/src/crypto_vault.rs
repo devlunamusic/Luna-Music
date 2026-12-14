@@ -488,6 +488,56 @@ async fn get_cached_standard_client(timeout_secs: u64) -> Result<reqwest::Client
     Ok(client)
 }
 
+fn googlevideo_url_ip_family(parsed: &reqwest::Url) -> Option<bool> {
+    for (k, v) in parsed.query_pairs() {
+        if k == "ip" {
+            if v.contains(':') {
+                return Some(false);
+            }
+            if v.contains('.') {
+                return Some(true);
+            }
+        }
+    }
+    None
+}
+
+fn should_prefer_ipv4_for_stream(parsed: &reqwest::Url) -> bool {
+    is_googlevideo_url(parsed)
+        && has_ipv4_route()
+        && googlevideo_url_ip_family(parsed) != Some(false)
+}
+
+async fn select_stream_client(
+    base_client: &reqwest::Client,
+    parsed: &reqwest::Url,
+    timeout_secs: u64,
+) -> reqwest::Client {
+    if should_prefer_ipv4_for_stream(parsed) {
+        get_cached_http1_ipv4_client(timeout_secs)
+            .await
+            .unwrap_or_else(|_| base_client.clone())
+    } else {
+        base_client.clone()
+    }
+}
+
+async fn alternate_stream_client(
+    parsed: &reqwest::Url,
+    timeout_secs: u64,
+) -> Option<reqwest::Client> {
+    if !is_googlevideo_url(parsed) {
+        return None;
+    }
+    if should_prefer_ipv4_for_stream(parsed) {
+        get_cached_standard_client(timeout_secs).await.ok()
+    } else if has_ipv4_route() {
+        get_cached_http1_ipv4_client(timeout_secs).await.ok()
+    } else {
+        None
+    }
+}
+
 fn build_http1_ipv4_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
@@ -1881,8 +1931,9 @@ async fn download_audio_url_full(
         }
     }
 
+    let primary_client = select_stream_client(client, &parsed, 65).await;
     let (bytes, mime) = match attempt_download(
-        client,
+        &primary_client,
         &parsed,
         content_length_hint,
         attach_web_origin,
@@ -1893,21 +1944,17 @@ async fn download_audio_url_full(
     {
         Ok(res) => res,
         Err(primary_err) => {
-            if is_googlevideo_url(&parsed) && has_ipv4_route() {
-                if let Ok(fallback_client) = get_cached_http1_ipv4_client(65).await {
-                    attempt_download(
-                        &fallback_client,
-                        &parsed,
-                        content_length_hint,
-                        attach_web_origin,
-                        hint_mime,
-                        ua_override,
-                    )
-                    .await
-                    .or(Err(primary_err))?
-                } else {
-                    return Err(primary_err);
-                }
+            if let Some(fallback_client) = alternate_stream_client(&parsed, 65).await {
+                attempt_download(
+                    &fallback_client,
+                    &parsed,
+                    content_length_hint,
+                    attach_web_origin,
+                    hint_mime,
+                    ua_override,
+                )
+                .await
+                .or(Err(primary_err))?
             } else {
                 return Err(primary_err);
             }
@@ -2642,11 +2689,13 @@ async fn fetch_innertube_player_candidates(
             .and_then(|v| v.as_str())
             .unwrap_or(status);
         last_err = format!("{}: {reason}", profile.id);
-        let skip_retry = status == "LOGIN_REQUIRED"
-            || status == "UNPLAYABLE"
-            || status == "ERROR"
+        let had_visitor_data = visitor_data.is_some();
+        let skip_retry = status == "ERROR"
             || status == "AGE_CHECK_REQUIRED"
-            || is_bot_check_error(reason);
+            || (had_visitor_data
+                && (status == "LOGIN_REQUIRED"
+                    || status == "UNPLAYABLE"
+                    || is_bot_check_error(reason)));
         if attempt == 0 && !skip_retry {
             if let Some(fresh_vd) = fetch_youtube_visitor_data_for_profile(client, profile, api_key).await {
                 visitor_data = Some(fresh_vd);
@@ -3015,9 +3064,9 @@ pub async fn prewarm_streaming_engine() {
     if let Ok(client) = get_cached_standard_client(8).await {
         let _ = tokio::join!(
             fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[0], DEFAULT_INNERTUBE_API_KEY),
-            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[1], DEFAULT_INNERTUBE_API_KEY),
             fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[3], DEFAULT_INNERTUBE_API_KEY),
             fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[5], DEFAULT_INNERTUBE_API_KEY),
+            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[8], DEFAULT_INNERTUBE_API_KEY),
         );
     }
 }
@@ -3294,11 +3343,13 @@ async fn try_ytdlp_stream_urls(
     probe_client: &reqwest::Client,
     track_id: &str,
     quality: &str,
+    wait_for_binary_secs: u64,
 ) -> Result<Vec<LocalStreamSource>, String> {
-    if !has_local_ytdlp_binary() {
+    if wait_for_binary_secs == 0 && !has_local_ytdlp_binary() {
         return Err("yt-dlp binary not ready yet".to_string());
     }
-    let bin_path = tokio::time::timeout(Duration::from_secs(4), ensure_ytdlp_binary(setup_client))
+    let wait_secs = wait_for_binary_secs.max(4);
+    let bin_path = tokio::time::timeout(Duration::from_secs(wait_secs), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary not ready yet".to_string())??;
     let js_runtime = find_existing_js_runtime();
@@ -3307,18 +3358,22 @@ async fn try_ytdlp_stream_urls(
 
     let mut std_cmd = new_silent_std_command(&bin_path);
     std_cmd.args([
+        "--ignore-config",
         "--no-playlist",
         "--no-warnings",
         "--socket-timeout",
-        "6",
+        "5",
     ]);
+    if has_ipv4_route() {
+        std_cmd.arg("-4");
+    }
     if let Some((kind, ref rt_path)) = js_runtime {
         std_cmd.arg("--js-runtimes");
         std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
     }
     std_cmd.args([
         "--extractor-args",
-        "youtube:player_client=android_vr,ios,tv,web_embedded,mweb",
+        "youtube:player_client=android_vr,ios,tv",
     ]);
     std_cmd
         .args(["-f", format_selector, "--dump-single-json", &watch_url])
@@ -4756,28 +4811,24 @@ async fn probe_stream_source(
         tokio::time::timeout(Duration::from_millis(2400), req.send())
     };
 
-    let prefer_ipv4 = is_googlevideo_url(&parsed) && has_ipv4_route();
-    let ipv4_probe_client = if prefer_ipv4 {
-        get_cached_http1_ipv4_client(0).await.ok()
-    } else {
-        None
-    };
+    let primary_client = select_stream_client(client, &parsed, 0).await;
+    let alt_client = alternate_stream_client(&parsed, 0).await;
 
-    let primary_client = ipv4_probe_client.as_ref().unwrap_or(client);
-    let mut resp = match send_probe(primary_client).await {
-        Ok(Ok(r)) => r,
-        _ => {
-            if ipv4_probe_client.is_some() {
-                send_probe(client).await.ok()?.ok()?
-            } else {
-                return None;
+    let mut resp_opt = match send_probe(&primary_client).await {
+        Ok(Ok(r)) if r.status().is_success() => Some(r),
+        _ => None,
+    };
+    if resp_opt.is_none() {
+        if let Some(ref fb_client) = alt_client {
+            if let Ok(Ok(r)) = send_probe(fb_client).await {
+                if r.status().is_success() {
+                    resp_opt = Some(r);
+                }
             }
         }
-    };
-    let status = resp.status();
-    if !status.is_success() {
-        return None;
     }
+    let mut resp = resp_opt?;
+    let status = resp.status();
 
     let header_mime = resp
         .headers()
@@ -5036,12 +5087,10 @@ async fn fetch_upstream_slice_with_retry(
         }
         if retry == 0 {
             if let Ok(parsed) = validate_external_url(&primary.url, primary.allow_local) {
-                if is_googlevideo_url(&parsed) && has_ipv4_route() {
-                    if let Ok(fb_client) = get_cached_http1_ipv4_client(0).await {
-                        if let Ok(res) = fetch_upstream_slice(&fb_client, primary, start, end_incl).await {
-                            if !res.slice.is_empty() {
-                                return Ok(res);
-                            }
+                if let Some(fb_client) = alternate_stream_client(&parsed, 0).await {
+                    if let Ok(res) = fetch_upstream_slice(&fb_client, primary, start, end_incl).await {
+                        if !res.slice.is_empty() {
+                            return Ok(res);
                         }
                     }
                 }
@@ -5233,26 +5282,27 @@ async fn stream_open_range_to_writer(
     };
 
     let mut resp = match build_req(client).await {
-        Ok(Ok(r)) => r,
-        other_err => {
-            if is_googlevideo_url(&parsed) && has_ipv4_route() {
-                if let Ok(fb_client) = get_cached_http1_ipv4_client(0).await {
-                    build_req(&fb_client)
-                        .await
-                        .map_err(|_| "Upstream stream timed out".to_string())?
-                        .map_err(|e| format!("Upstream stream request failed: {}", format_reqwest_error(&e)))?
-                } else {
-                    return Err("Upstream stream request failed".to_string());
-                }
+        Ok(Ok(r))
+            if r.status().is_success() || r.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE =>
+        {
+            r
+        }
+        first_outcome => {
+            if let Some(fb_client) = alternate_stream_client(&parsed, 0).await {
+                build_req(&fb_client)
+                    .await
+                    .map_err(|_| "Upstream stream timed out".to_string())?
+                    .map_err(|e| format!("Upstream stream request failed: {}", format_reqwest_error(&e)))?
             } else {
-                match other_err {
+                match first_outcome {
+                    Ok(Ok(r)) => r,
                     Ok(Err(e)) => {
                         return Err(format!(
                             "Upstream stream request failed: {}",
                             format_reqwest_error(&e)
                         ))
                     }
-                    _ => return Err("Upstream stream timed out".to_string()),
+                    Err(_) => return Err("Upstream stream timed out".to_string()),
                 }
             }
         }
@@ -5494,11 +5544,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             };
             let proxy_client = if let Some(first_src) = sources.first() {
                 if let Ok(parsed) = validate_external_url(&first_src.url, first_src.allow_local) {
-                    if is_googlevideo_url(&parsed) && has_ipv4_route() {
-                        get_cached_http1_ipv4_client(0).await.unwrap_or(base_client)
-                    } else {
-                        base_client
-                    }
+                    select_stream_client(&base_client, &parsed, 0).await
                 } else {
                     base_client
                 }
@@ -5512,7 +5558,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
             } else {
-                196_608
+                65_536
             };
             let primary_total_hint = sources[0].content_length;
 
@@ -6304,7 +6350,7 @@ pub async fn vault_resolve_stream_info(
             guard.get(id_clean).cloned()
         };
         if let Some(mut rx) = existing_rx {
-            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(6500);
             loop {
                 if is_resolve_superseded(Some(seq)) {
                     return Err("Stream request superseded by newer track".into());
@@ -6499,27 +6545,41 @@ async fn resolve_stream_info_internal(
     let api_key = fetch_innertube_api_key(&api_client, sid_owned.as_str()).await;
     let profiles = ordered_innertube_profiles().await;
     let in_it_cooldown = is_innertube_bot_cooldown_active();
-    let it_profiles: Vec<InnertubeClientProfile> = if !in_it_cooldown {
-        if force_fb {
+    let (it_profiles, wave1_len): (Vec<InnertubeClientProfile>, usize) = if !in_it_cooldown {
+        let mut selected: Vec<InnertubeClientProfile> = if force_fb {
             profiles.into_iter().take(4).collect()
         } else {
             profiles
+        };
+        let mut wave1: Vec<InnertubeClientProfile> = Vec::with_capacity(4);
+        let mut wave2: Vec<InnertubeClientProfile> = Vec::with_capacity(selected.len());
+        let mut seen_clients: HashSet<&'static str> = HashSet::with_capacity(4);
+        for p in selected.drain(..) {
+            if wave1.len() < 4 && seen_clients.insert(p.client_name) {
+                wave1.push(p);
+            } else {
+                wave2.push(p);
+            }
         }
+        let w1_len = wave1.len();
+        wave1.extend(wave2);
+        (wave1, w1_len)
     } else {
-        Vec::new()
+        (Vec::new(), 0)
     };
-    let piped_limit = if allow_download_rescue { 3 } else { 2 };
+    let explicit_piped = preset_val == "piped_kavin" || preset_val == "piped_adminforge";
+    let piped_limit = if explicit_piped || force_fb { 2 } else { 1 };
     let piped_nodes: Vec<&'static str> = piped_nodes_for_preset(&preset_val)
         .into_iter()
         .take(piped_limit)
         .collect();
-    let inv_nodes: &[&'static str] = if allow_download_rescue {
-        &["https://inv.nadeko.net", "https://invidious.nerdvpn.de"]
+    let inv_nodes: &[&'static str] = if allow_download_rescue && force_fb {
+        &["https://inv.nadeko.net"]
     } else {
         &[]
     };
 
-    // 4. Staggered concurrent race: top 4 non-PO-token Innertube clients launch at 0ms; mirrors & backup stagger by 180ms (or 0ms on fallback)
+    // 4. Staggered concurrent race: top 4 distinct Innertube clients launch at 0ms; mirrors & backup variants stagger by 350ms
     let it_count = it_profiles.len();
     let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
@@ -6529,7 +6589,7 @@ async fn resolve_stream_info_internal(
     let stagger_ms: u64 = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        100
+        350
     };
 
     for (idx, profile) in it_profiles.into_iter().enumerate() {
@@ -6539,7 +6599,7 @@ async fn resolve_stream_info_internal(
         let tid = sid_owned.clone();
         let q = quality_val.clone();
         let tx_c = race_tx.clone();
-        let delay = if idx < 5 { 0 } else { stagger_ms };
+        let delay = if idx < wave1_len { 0 } else { stagger_ms };
         race_handles.push(tokio::spawn(async move {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -6703,7 +6763,7 @@ async fn resolve_stream_info_internal(
                 if yt_delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(yt_delay_ms)).await;
                 }
-                match try_ytdlp_stream_urls(&setup_c, &pc, &tid, &q).await {
+                match try_ytdlp_stream_urls(&setup_c, &pc, &tid, &q, 0).await {
                     Ok(sources) => {
                         let mime = sources[0].mime_type.clone();
                         let entry = CachedStreamEntry::Remote {
@@ -6738,7 +6798,7 @@ async fn resolve_stream_info_internal(
     let fast_deadline = race_start + Duration::from_secs(if allow_download_rescue { 6 } else { 4 });
     let yt_total_deadline = race_start
         + Duration::from_secs(if yt_ready {
-            11
+            14
         } else if allow_download_rescue {
             6
         } else {
@@ -6797,8 +6857,14 @@ async fn resolve_stream_info_internal(
         return Err("Stream request superseded by newer track".into());
     }
 
-    // If raw video ID had is_audio != Some(true) and failed/blocked everywhere, swap to its Official Audio Song version cleanly!
-    if winner.is_none() && allow_download_rescue && sid_owned == id && is_audio != Some(true) {
+    // If raw video ID had is_audio != Some(true) and Innertube wasn't bot-blocked outright, swap to its Official Audio Song version cleanly!
+    let all_it_bot_blocked = it_count > 0 && it_bot_errs == it_count;
+    if winner.is_none()
+        && allow_download_rescue
+        && !all_it_bot_blocked
+        && sid_owned == id
+        && is_audio != Some(true)
+    {
         if let Some(alt_id) = resolve_audio_song_id_for_track(&api_client, id, title.as_deref(), artist.as_deref()).await {
             if alt_id != id {
                 let cache = AUDIO_SONG_ID_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
@@ -6939,8 +7005,36 @@ async fn resolve_stream_info_internal(
         });
     }
 
-    // 5. Final audio-only local download rescue ONLY if every fast URL extractor failed
+    // 5. Try fast yt-dlp URL extraction first if binary wasn't ready yet during the race, then fall back to local download rescue
     if let Some(ref setup_client_ref) = yt_setup_client {
+        if !yt_ready {
+            match try_ytdlp_stream_urls(setup_client_ref, &probe_client, sid, &quality_val, 10).await {
+                Ok(sources) => {
+                    let mime = sources[0].mime_type.clone();
+                    let entry = CachedStreamEntry::Remote {
+                        sources,
+                        duration_seconds: 0,
+                        provider: "yt-dlp_url".to_string(),
+                        created_ms: now_millis(),
+                    };
+                    upsert_stream_registry(id, entry.clone()).await;
+                    if sid != id {
+                        upsert_stream_registry(sid, entry).await;
+                    }
+                    return Ok(NativeStreamInfoResult {
+                        playback_mode: "direct".to_string(),
+                        stream_url: Some(local_url),
+                        mime_type: mime,
+                        duration_seconds: 0,
+                        provider: "yt-dlp_url".to_string(),
+                    });
+                }
+                Err(e) => errs.push(e),
+            }
+        }
+        if is_resolve_superseded(active_seq) {
+            return Err("Stream request superseded by newer track".into());
+        }
         match try_ytdlp_download(setup_client_ref, sid, &quality_val).await {
             Ok((bytes, mime, provider)) => {
                 let cleanup_id = sid.to_string();

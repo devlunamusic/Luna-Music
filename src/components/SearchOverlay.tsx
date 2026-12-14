@@ -1,6 +1,6 @@
 import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo, searchMusic } from '../lib/apiClient';
+import { prewarmStreamInfo, scheduleHoverPrewarmStreamInfo, searchMusic } from '../lib/apiClient';
 import type { ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
@@ -239,7 +239,7 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onMouseEnter={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
+                  onMouseEnter={() => scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onPointerDown={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onClick={() => {
                     onAddRecentSearch(track);

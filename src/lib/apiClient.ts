@@ -1200,6 +1200,24 @@ export interface StreamInfoResult {
 const STREAM_INFO_CACHE = new Map<string, { data: StreamInfoResult; expiresAt: number }>();
 const STREAM_INFO_IN_FLIGHT = new Map<string, Promise<StreamInfoResult>>();
 const PREWARM_SEEN = new Map<string, number>();
+let hoverPrewarmTimer: number | null = null;
+
+export function scheduleHoverPrewarmStreamInfo(
+  videoId: string,
+  preset: AppSettings['instancePreset'] = 'auto',
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
+): void {
+  const cleanId = videoId?.trim();
+  if (!cleanId || typeof window === 'undefined') return;
+  if (hoverPrewarmTimer !== null) {
+    window.clearTimeout(hoverPrewarmTimer);
+  }
+  hoverPrewarmTimer = window.setTimeout(() => {
+    hoverPrewarmTimer = null;
+    prewarmStreamInfo(cleanId, preset, audioQuality, trackMeta);
+  }, 240);
+}
 
 export function prewarmStreamInfo(
   videoId: string,
@@ -1209,6 +1227,10 @@ export function prewarmStreamInfo(
 ): void {
   const cleanId = videoId?.trim();
   if (!cleanId) return;
+  if (hoverPrewarmTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(hoverPrewarmTimer);
+    hoverPrewarmTimer = null;
+  }
   const now = Date.now();
   const prev = PREWARM_SEEN.get(cleanId) || 0;
   if (now - prev < 60_000) return;

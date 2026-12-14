@@ -1,6 +1,6 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, RefreshCw, WifiOff } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { prewarmStreamInfo } from '../../lib/apiClient';
+import { prewarmStreamInfo, scheduleHoverPrewarmStreamInfo } from '../../lib/apiClient';
 import type {
   LikedTrackEntry,
   PlaylistRow,
@@ -206,7 +206,7 @@ export function HomePage({
         <button
           type="button"
           onMouseEnter={() => {
-            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+            if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
           }}
           onPointerDown={() => {
             if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
@@ -454,7 +454,7 @@ export function HomePage({
                   <button
                     type="button"
                     onMouseEnter={() => {
-                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                      if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                     }}
                     onPointerDown={() => {
                       if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });

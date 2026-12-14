@@ -1388,7 +1388,7 @@ export function useAudioPlayer(
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 3200);
+          }, 6500);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -1551,7 +1551,7 @@ export function useAudioPlayer(
         const tryResolveDirectForId = async (
           targetVideoId: string,
           forceFb: boolean
-        ): Promise<boolean> => {
+        ): Promise<{ played: boolean; hadDirectUrl: boolean }> => {
           if (isTauriRuntime()) {
             const nativeFallback = await resolveNativeStreamInfo(
               targetVideoId,
@@ -1564,20 +1564,22 @@ export function useAudioPlayer(
                 isAudio: track.isAudio,
               }
             );
-            if (seq !== playSeqRef.current) return true;
+            if (seq !== playSeqRef.current) return { played: true, hadDirectUrl: true };
             if (nativeFallback?.playbackMode === 'direct' && nativeFallback.streamProxyUrl) {
               try {
                 const played = await tryPlayDirectUrl(nativeFallback.streamProxyUrl, false);
-                if (played) return true;
+                if (played) return { played: true, hadDirectUrl: true };
               } catch (err) {
                 lastPlaybackErrorDetailRef.current =
                   err instanceof Error ? err.message : String(err);
               }
+              return { played: false, hadDirectUrl: true };
             } else {
               const nativeErr = getLastNativeStreamError();
               if (nativeErr) {
                 lastPlaybackErrorDetailRef.current = nativeErr;
               }
+              return { played: false, hadDirectUrl: false };
             }
           } else {
             const streamFallback = await getStreamInfo(
@@ -1591,18 +1593,19 @@ export function useAudioPlayer(
                 isAudio: track.isAudio,
               }
             );
-            if (seq !== playSeqRef.current) return true;
+            if (seq !== playSeqRef.current) return { played: true, hadDirectUrl: true };
             if (streamFallback.playbackMode === 'direct' && streamFallback.streamProxyUrl) {
               try {
                 const played = await tryPlayDirectUrl(streamFallback.streamProxyUrl, false);
-                if (played) return true;
+                if (played) return { played: true, hadDirectUrl: true };
               } catch (err) {
                 lastPlaybackErrorDetailRef.current =
                   err instanceof Error ? err.message : String(err);
               }
+              return { played: false, hadDirectUrl: true };
             }
           }
-          return false;
+          return { played: false, hadDirectUrl: false };
         };
 
         try {
@@ -1611,18 +1614,20 @@ export function useAudioPlayer(
 
           if (isTauriRuntime()) {
             // In Tauri desktop: only fall back to force-fallback URL + RAM blob when an initial
-            // direct stream actually started and failed/stalled; if initial resolution already
-            // exhausted extractors and failed, avoid re-running multi-minute downloads.
+            // direct stream actually started and failed/stalled; skip redundant RAM blob download
+            // if fallback direct resolution returned no URL (extractors + download rescue already failed).
             if (sourceFailureReason === 'html5' && ytState.directTried) {
+              let fallbackHadDirectUrl = true;
               if (!ytState.fallbackDirectTried) {
                 ytState.fallbackDirectTried = true;
-                const fallbackDirectOk = await tryResolveDirectForId(track.id, true);
-                if (fallbackDirectOk || seq !== playSeqRef.current) {
+                const fallbackDirectRes = await tryResolveDirectForId(track.id, true);
+                if (fallbackDirectRes.played || seq !== playSeqRef.current) {
                   return true;
                 }
+                fallbackHadDirectUrl = fallbackDirectRes.hadDirectUrl;
               }
 
-              if (!ytState.blobTried) {
+              if (!ytState.blobTried && fallbackHadDirectUrl) {
                 ytState.blobTried = true;
                 const blobOk = await tryPlayBlobForId(track.id, false);
                 if (blobOk || seq !== playSeqRef.current) {
@@ -1636,8 +1641,8 @@ export function useAudioPlayer(
           ) {
             ytState.fallbackDirectTried = true;
             ytState.directTried = true;
-            const directOk = await tryResolveDirectForId(track.id, true);
-            if (directOk || seq !== playSeqRef.current) {
+            const directRes = await tryResolveDirectForId(track.id, true);
+            if (directRes.played || seq !== playSeqRef.current) {
               return true;
             }
           }
@@ -2060,7 +2065,7 @@ export function useAudioPlayer(
                   lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
                 void recoveryFnRef.current('html5');
               }
-            }, 4500);
+            }, 8500);
           }
 
           if (audioCtxRef.current?.state === 'suspended') {
@@ -2387,7 +2392,7 @@ export function useAudioPlayer(
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
             void recoveryFnRef.current('html5');
           }
-        }, 3200);
+        }, 6500);
       };
 
       const onTime = () => {
