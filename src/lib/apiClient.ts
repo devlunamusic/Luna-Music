@@ -1216,7 +1216,7 @@ export function scheduleHoverPrewarmStreamInfo(
   hoverPrewarmTimer = window.setTimeout(() => {
     hoverPrewarmTimer = null;
     prewarmStreamInfo(cleanId, preset, audioQuality, trackMeta);
-  }, 240);
+  }, 40);
 }
 
 export function prewarmStreamInfo(

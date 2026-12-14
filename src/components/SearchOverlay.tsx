@@ -89,9 +89,19 @@ export function SearchOverlay({
        setError(null);
        try {
          const data = await searchMusic(trimmed, 'all', controller.signal);
-         setTracks(data.tracks || []);
+         const foundTracks = data.tracks || [];
+         setTracks(foundTracks);
          setPlaylists(data.playlists || []);
          setArtists(data.artists || []);
+         if (!isOffline && foundTracks.length > 0) {
+           for (const t of foundTracks.slice(0, 2)) {
+             prewarmStreamInfo(t.id, 'auto', 'best', {
+               title: t.title,
+               artist: t.artist,
+               isAudio: t.isAudio,
+             });
+           }
+         }
        } catch (err) {
          if ((err as Error).name !== 'AbortError') {
            setError('Unable to reach music search');

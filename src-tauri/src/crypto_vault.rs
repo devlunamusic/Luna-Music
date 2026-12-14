@@ -4031,12 +4031,8 @@ fn has_video_title_marker(raw: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn should_resolve_official_audio(title: Option<&str>, is_audio: Option<bool>) -> bool {
-    match is_audio {
-        Some(true) => false,
-        Some(false) => true,
-        None => title.map(has_video_title_marker).unwrap_or(false),
-    }
+fn should_resolve_official_audio(_title: Option<&str>, _is_audio: Option<bool>) -> bool {
+    false
 }
 
 async fn resolve_audio_song_id_for_track(
@@ -4114,31 +4110,13 @@ async fn resolve_audio_song_id_for_track(
 }
 
 async fn resolve_official_audio_id_cached(
-    client: &reqwest::Client,
+    _client: &reqwest::Client,
     track_id: &str,
-    title: Option<&str>,
-    artist: Option<&str>,
-    is_audio: Option<bool>,
+    _title: Option<&str>,
+    _artist: Option<&str>,
+    _is_audio: Option<bool>,
 ) -> String {
-    if !should_resolve_official_audio(title, is_audio) {
-        return track_id.to_string();
-    }
-    let cache = AUDIO_SONG_ID_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-    {
-        let guard = cache.read().await;
-        if let Some(cached) = guard.get(track_id) {
-            return cached.clone();
-        }
-    }
-    let resolved = resolve_audio_song_id_for_track(client, track_id, title, artist)
-        .await
-        .unwrap_or_else(|| track_id.to_string());
-    let mut guard = cache.write().await;
-    if guard.len() >= 512 && !guard.contains_key(track_id) {
-        guard.clear();
-    }
-    guard.insert(track_id.to_string(), resolved.clone());
-    resolved
+    track_id.to_string()
 }
 
 async fn download_audio_bytes_for_yt_id(
@@ -4799,7 +4777,7 @@ async fn probe_stream_source(
         let mut req = req_client
             .get(parsed.clone())
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-32767");
+            .header("Range", "bytes=0-16383");
         if let Some(ref ua) = src.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -4808,7 +4786,7 @@ async fn probe_stream_source(
                 .header("Origin", "https://www.youtube.com")
                 .header("Referer", "https://www.youtube.com/");
         }
-        tokio::time::timeout(Duration::from_millis(2400), req.send())
+        tokio::time::timeout(Duration::from_millis(2000), req.send())
     };
 
     let primary_client = select_stream_client(client, &parsed, 0).await;
@@ -4854,20 +4832,20 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     let resp_cl = resp.content_length();
 
-    // Read up to 32 KB fast so container header + initial frames are buffered in RAM before <audio> connects
-    let mut chunk: Vec<u8> = Vec::with_capacity(32_768);
-    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(1400);
-    while chunk.len() < 32_768 {
+    // Read fast so container header + initial frames are buffered in RAM before <audio> connects
+    let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
+    let read_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+    while chunk.len() < 16_384 {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
-                let need = 32_768 - chunk.len();
+                let need = 16_384 - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
-                if chunk.len() >= 16_384 && is_likely_audio_header(&chunk) {
+                if chunk.len() >= 512 && is_likely_audio_header(&chunk) {
                     break;
                 }
             }
@@ -4905,37 +4883,17 @@ async fn probe_first_valid_group(
     if group.is_empty() {
         return None;
     }
-    if group.len() == 1 {
-        let verified = probe_stream_source(client, &group[0]).await?;
-        return Some(vec![verified]);
-    }
-
-    let (res0, res1) = tokio::join!(
-        probe_stream_source(client, &group[0]),
-        probe_stream_source(client, &group[1]),
-    );
-
-    let winner_idx = if res0.is_some() {
-        Some(0usize)
-    } else if res1.is_some() {
-        Some(1usize)
-    } else {
-        None
-    };
-
-    if let Some(idx) = winner_idx {
-        let verified = if idx == 0 { res0 } else { res1 }?;
-        let mut ordered = vec![verified];
-        for (j, extra) in group.into_iter().enumerate() {
-            if j != idx {
-                ordered.push(extra);
-            }
+    // Fast path: probe primary candidate first with zero delay.
+    if let Some(v0) = probe_stream_source(client, &group[0]).await {
+        let mut ordered = vec![v0];
+        for extra in group.into_iter().skip(1) {
+            ordered.push(extra);
         }
         return Some(ordered);
     }
-
-    for idx in 2..group.len() {
-        if let Some(verified) = probe_stream_source(client, &group[idx]).await {
+    // Fallback: only if primary failed, test subsequent candidates
+    for (idx, candidate) in group.iter().enumerate().skip(1) {
+        if let Some(verified) = probe_stream_source(client, candidate).await {
             let mut ordered = vec![verified];
             for (j, extra) in group.into_iter().enumerate() {
                 if j != idx {

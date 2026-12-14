@@ -2092,7 +2092,7 @@ export function useAudioPlayer(
             if (seq === playSeqRef.current) {
               prewarmQueueAhead(playVideoId);
             }
-          }, 1800);
+          }, 250);
           return;
         }
 
@@ -2711,7 +2711,7 @@ export function useAudioPlayer(
               isAudio: targetTrack.isAudio,
             });
           }
-        }, 2800);
+        }, 200);
       }
       return [...prev, ...fresh];
     });

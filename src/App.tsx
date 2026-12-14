@@ -103,6 +103,7 @@ import {
   getSuggestedQueueForTrack,
   parseYouTubePlaylistId,
   prefetchLyricsForTrack,
+  prewarmStreamInfo,
 } from './lib/apiClient';
 import { cleanArtistLookupName, stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
 import {
@@ -1639,10 +1640,26 @@ export default function App() {
                   ...personalizedTracks,
                   ...nextChartTracks.filter((t) => !seenIds.has(t.id)),
                 ];
-          setHomeTracks(rotateFreshTopTracks(mergedTracks));
+          const finalTracks = rotateFreshTopTracks(mergedTracks);
+          setHomeTracks(finalTracks);
+          if (!effectiveOffline && finalTracks[0]?.id) {
+            prewarmStreamInfo(finalTracks[0].id, settings.instancePreset, settings.audioQuality || 'best', {
+              title: finalTracks[0].title,
+              artist: finalTracks[0].artist,
+              isAudio: finalTracks[0].isAudio,
+            });
+          }
         } else if (nextChartTracks.length > 0) {
           personalizedSignatureRef.current = null;
-          setHomeTracks(rotateFreshTopTracks(nextChartTracks));
+          const finalTracks = rotateFreshTopTracks(nextChartTracks);
+          setHomeTracks(finalTracks);
+          if (!effectiveOffline && finalTracks[0]?.id) {
+            prewarmStreamInfo(finalTracks[0].id, settings.instancePreset, settings.audioQuality || 'best', {
+              title: finalTracks[0].title,
+              artist: finalTracks[0].artist,
+              isAudio: finalTracks[0].isAudio,
+            });
+          }
         }
         if (hasCollections) {
           setHomePlaylistRows(nextRows);
