@@ -1,20 +1,16 @@
 import { initializeApp, type FirebaseError } from 'firebase/app';
 import {
   getAuth,
-  EmailAuthProvider,
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  fetchSignInMethodsForEmail,
-  linkWithCredential,
-  unlink,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithCredential,
   signOut,
-  sendEmailVerification,
-  sendPasswordResetEmail,
   updateProfile,
   deleteUser,
   onAuthStateChanged,
   type AuthCredential,
   type User,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   disableNetwork,
@@ -53,6 +49,15 @@ function createFirestoreDb(): Firestore {
 export let db: Firestore = createFirestoreDb();
 setLogLevel('silent');
 export const auth = getAuth(app);
+
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('email');
+googleProvider.addScope('profile');
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export async function signInWithGoogle(): Promise<UserCredential> {
+  return signInWithPopup(auth, googleProvider);
+}
 
 export function isFirestoreInternalAssertionError(error: unknown): boolean {
   const msg = (
@@ -192,19 +197,14 @@ export async function testConnection(): Promise<void> {
 }
 
 export {
-  EmailAuthProvider,
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  fetchSignInMethodsForEmail,
-  linkWithCredential,
-  unlink,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signInWithCredential,
   signOut,
-  sendEmailVerification,
-  sendPasswordResetEmail,
   updateProfile,
   deleteUser,
   onAuthStateChanged,
   enableNetwork,
   disableNetwork,
 };
-export type { AuthCredential, FirebaseError, User };
+export type { AuthCredential, FirebaseError, User, UserCredential };

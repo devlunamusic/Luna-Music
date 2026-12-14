@@ -1,5 +1,6 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, RefreshCw, WifiOff } from 'lucide-react';
 import { useRef, useState } from 'react';
+import { prewarmStreamInfo } from '../../lib/apiClient';
 import type {
   LikedTrackEntry,
   PlaylistRow,
@@ -204,6 +205,12 @@ export function HomePage({
       >
         <button
           type="button"
+          onMouseEnter={() => {
+            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+          }}
+          onPointerDown={() => {
+            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+          }}
           onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, queue))}
           className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
         >
@@ -446,6 +453,12 @@ export function HomePage({
                 >
                   <button
                     type="button"
+                    onMouseEnter={() => {
+                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    }}
+                    onPointerDown={() => {
+                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    }}
                     onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
                     className="group/card relative w-[170px] h-[170px] rounded-lg overflow-hidden shrink-0 cursor-pointer block text-left"
                   >

@@ -8,7 +8,6 @@ import {
   HardDrive,
   Info,
   Loader2,
-  Mail,
   Palette,
   Play,
   RefreshCw,
@@ -21,12 +20,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
-import {
-  auth,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  type User,
-} from '../../lib/firebase';
+import type { User } from '../../lib/firebase';
 import { isTauriRuntime } from '../../lib/vaultBridge';
 import type {
   ApiStatus,
@@ -94,7 +88,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'account',
         label: 'Account',
         keywords:
-          'account profile display name email password login sign out sync database library',
+          'account profile display name google gmail login sign out sync database library',
         icon: UserIcon,
       },
     ],
@@ -205,7 +199,7 @@ export function SettingsPage({
   onOpenAuth,
   onSignOut,
   onUpdateDisplayName,
-  onUserUpdated,
+  onUserUpdated: _onUserUpdated,
   appVersion = '1.0.0',
   updateChecking = false,
   availableUpdateVersion = null,
@@ -228,8 +222,7 @@ export function SettingsPage({
   const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
-  const [emailVerificationSent, setEmailVerificationSent] = useState(false);
-  const [emailVerifiedNow, setEmailVerifiedNow] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -302,69 +295,6 @@ export function SettingsPage({
     }
   };
 
-  const handlePasswordReset = async () => {
-    if (!user?.email || accountBusy) return;
-    setAccountBusy(true);
-    setAccountNotice(null);
-    try {
-      await sendPasswordResetEmail(auth, user.email);
-      setAccountNotice(`Password reset link sent to ${user.email}.`);
-    } catch (err) {
-      setAccountNotice(
-        err instanceof Error ? err.message : 'Unable to send password reset email.'
-      );
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleSendVerification = async () => {
-    const liveUser = auth.currentUser || user;
-    if (!liveUser?.email || accountBusy) return;
-    setAccountBusy(true);
-    setAccountNotice(null);
-    try {
-      await sendEmailVerification(liveUser);
-      setEmailVerificationSent(true);
-      setAccountNotice(
-        `Verification email sent to ${liveUser.email}. Open the link in your inbox, then click I've verified.`
-      );
-    } catch (err) {
-      setAccountNotice(
-        err instanceof Error ? err.message : 'Unable to send verification email.'
-      );
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
-  const handleCheckEmailVerification = async () => {
-    const liveUser = auth.currentUser || user;
-    if (!liveUser || accountBusy) return;
-    setAccountBusy(true);
-    setAccountNotice(null);
-    try {
-      await liveUser.reload();
-      const refreshed = auth.currentUser || liveUser;
-      if (refreshed.emailVerified) {
-        setEmailVerifiedNow(true);
-        setEmailVerificationSent(false);
-        onUserUpdated?.();
-        setAccountNotice('Your email address has been verified.');
-      } else {
-        setAccountNotice(
-          'Your email is not verified yet. Open the link in your inbox, then try again.'
-        );
-      }
-    } catch (err) {
-      setAccountNotice(
-        err instanceof Error ? err.message : 'Unable to check verification status.'
-      );
-    } finally {
-      setAccountBusy(false);
-    }
-  };
-
   const handleSignOutClick = async () => {
     if (accountBusy) return;
     setAccountBusy(true);
@@ -400,15 +330,14 @@ export function SettingsPage({
     }
   };
 
-  const accountProviderLabel = 'Email account';
+  const accountProviderLabel = 'Google account';
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
   const avatarInitial = displayName.trim().charAt(0).toUpperCase() || 'L';
 
   useEffect(() => {
     setDisplayNameInput(user?.displayName || user?.email?.split('@')[0] || '');
-    setEmailVerificationSent(false);
-    setEmailVerifiedNow(Boolean(user?.emailVerified));
-  }, [user?.uid, user?.displayName, user?.email, user?.emailVerified]);
+    setAvatarFailed(false);
+  }, [user?.uid, user?.displayName, user?.email, user?.photoURL]);
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
@@ -574,8 +503,18 @@ export function SettingsPage({
                 <>
                   {/* Profile Header */}
                   <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-xl bg-[#242424] border border-white/15 flex items-center justify-center text-xl font-semibold text-white shrink-0">
-                      {avatarInitial}
+                    <div className="w-14 h-14 rounded-xl bg-[#242424] border border-white/15 flex items-center justify-center text-xl font-semibold text-white overflow-hidden shrink-0">
+                      {user.photoURL && !avatarFailed ? (
+                        <img
+                          src={user.photoURL}
+                          alt={displayName}
+                          referrerPolicy="no-referrer"
+                          onError={() => setAvatarFailed(true)}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        avatarInitial
+                      )}
                     </div>
                     <div className="min-w-0 flex-1">
                       <h2
@@ -653,44 +592,20 @@ export function SettingsPage({
                       <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
-                            <Mail className="w-4 h-4" />
+                            <ShieldCheck className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
-                            <p className="text-sm font-medium text-white">Email</p>
+                            <p className="text-sm font-medium text-white">Google Account</p>
                             <p className="text-xs text-zinc-400 truncate mt-0.5">
-                              {user.email || 'No email address'}
+                              {user.email || 'Connected with Google Sign-In'}
                             </p>
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {user.email && !user.emailVerified && !emailVerifiedNow && (
-                            <>
-                              {emailVerificationSent && (
-                                <button
-                                  type="button"
-                                  disabled={accountBusy}
-                                  onClick={() => void handleCheckEmailVerification()}
-                                  className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
-                                >
-                                  I&apos;ve verified
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={accountBusy}
-                                onClick={() => void handleSendVerification()}
-                                className="h-8 px-3.5 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold whitespace-nowrap cursor-pointer transition-colors disabled:opacity-50"
-                              >
-                                {emailVerificationSent ? 'Resend' : 'Verify email'}
-                              </button>
-                            </>
-                          )}
-                          {user.email && (user.emailVerified || emailVerifiedNow) && (
-                            <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 mr-1">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              Verified
-                            </span>
-                          )}
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 whitespace-nowrap">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Verified
+                          </span>
                           <button
                             type="button"
                             onClick={onOpenAuth}
@@ -704,28 +619,6 @@ export function SettingsPage({
                       <div className="px-1 py-4 flex items-center justify-between gap-4">
                         <div className="flex items-center gap-3.5 min-w-0">
                           <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
-                            <ShieldCheck className="w-4 h-4" />
-                          </div>
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-white">Password</p>
-                            <p className="text-xs text-zinc-400 mt-0.5">
-                              Send a password reset link to your email
-                            </p>
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={accountBusy}
-                          onClick={() => void handlePasswordReset()}
-                          className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
-                        >
-                          Reset
-                        </button>
-                      </div>
-
-                      <div className="px-1 py-4 flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-3.5 min-w-0">
-                          <div className="w-9 h-9 rounded-lg bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
                             <Database className="w-4 h-4" />
                           </div>
                           <div className="min-w-0">
@@ -734,20 +627,9 @@ export function SettingsPage({
                             </p>
                           </div>
                         </div>
-                        {isCloudSynced ? (
-                          <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
-                            Active
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={accountBusy}
-                            onClick={() => void handleSendVerification()}
-                            className="h-8 px-3.5 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white whitespace-nowrap shrink-0 cursor-pointer transition-colors disabled:opacity-50"
-                          >
-                            Verify email
-                          </button>
-                        )}
+                        <span className="text-xs text-zinc-300 whitespace-nowrap shrink-0">
+                          {isCloudSynced ? 'Active' : 'Offline — reconnect to sync'}
+                        </span>
                       </div>
                     </div>
                   </section>
@@ -757,7 +639,7 @@ export function SettingsPage({
                       type="button"
                       disabled={accountBusy}
                       onClick={() => void handleSignOutClick()}
-                      className="h-9 px-5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50"
+                      className="h-9 px-5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                     >
                       Sign out
                     </button>
@@ -771,16 +653,16 @@ export function SettingsPage({
                   <div>
                     <p className="text-base font-medium text-white">Sign in to Luna Music</p>
                     <p className="text-xs text-zinc-400 mt-1 max-w-md">
-                      Sign in to like songs, create or import playlists, and sync your library
-                      across sessions.
+                      Continue with Google to sign in or create an account, like songs, manage
+                      playlists, and sync your library across devices.
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={onOpenAuth}
-                    className="h-9 px-5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer"
+                    className="h-9 px-5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer whitespace-nowrap"
                   >
-                    Sign in
+                    Continue with Google
                   </button>
                 </div>
               )}

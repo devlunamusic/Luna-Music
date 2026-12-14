@@ -64,6 +64,12 @@ export function ProfileModal({
   onNavigatePlaylists,
   monochromeArtwork = false,
 }: ProfileModalProps) {
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [user?.uid, user?.photoURL]);
+
   // Close modal on Escape
   useEffect(() => {
     if (!isOpen) return;
@@ -184,15 +190,25 @@ export function ProfileModal({
         {/* Top Profile Header */}
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            {/* Profile Initial Avatar */}
+            {/* Profile Avatar */}
             <div className="relative shrink-0">
               <div className="w-12 h-12 rounded-2xl bg-[#242424] border border-white/15 flex items-center justify-center overflow-hidden shadow-lg">
-                <span
-                  className="text-2xl font-bold text-white select-none"
-                  style={{ fontFamily: 'var(--font-display)' }}
-                >
-                  {initial}
-                </span>
+                {user?.photoURL && !avatarFailed ? (
+                  <img
+                    src={user.photoURL}
+                    alt={displayName}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarFailed(true)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <span
+                    className="text-2xl font-bold text-white select-none"
+                    style={{ fontFamily: 'var(--font-display)' }}
+                  >
+                    {initial}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -242,10 +258,10 @@ export function ProfileModal({
                 onClose();
                 onOpenAuth();
               }}
-              className="h-9 px-5 rounded-full bg-white text-black hover:bg-zinc-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer mt-1"
+              className="h-9 px-5 rounded-full bg-white text-black hover:bg-zinc-200 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer mt-1 whitespace-nowrap"
             >
               <LogIn className="w-3.5 h-3.5" />
-              <span>Sign in</span>
+              <span>Continue with Google</span>
             </button>
           </div>
         ) : (

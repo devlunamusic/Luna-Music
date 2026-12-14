@@ -246,7 +246,7 @@ export async function markPasswordProviderState(
 
 export async function ensureUserProfile(
   user: User,
-  provider: 'password' | 'google' = 'password',
+  provider: 'password' | 'google' = 'google',
   overrideDisplayName?: string
 ): Promise<EnsureProfileResult> {
   const authUid = sanitizeId(user.uid);
@@ -256,8 +256,9 @@ export async function ensureUserProfile(
   ).toLowerCase();
   const fallbackName = normalizedEmail.split('@')[0] || 'Luna Listener';
   const authPhotoURL = sanitizeImageUrl(user.photoURL);
-  const authHasGoogle = false;
-  const authHasPassword = true;
+  const authHasGoogle =
+    provider === 'google' || user.providerData.some((p) => p.providerId === 'google.com');
+  const authHasPassword = user.providerData.some((p) => p.providerId === 'password');
 
   let canonicalUid = authUid;
   let emailHash: string | null = null;
@@ -374,10 +375,6 @@ export async function ensureUserProfile(
       );
       finalPhotoURL = existingPhoto || authPhotoURL;
 
-      const hadPasswordBefore = Boolean(
-        existing.hasPassword || existing.authProvider === 'password'
-      );
-
       finalHasGoogle = Boolean(existing.hasGoogle || authHasGoogle);
       finalHasPassword =
         canonicalUid === authUid
@@ -385,9 +382,11 @@ export async function ensureUserProfile(
           : Boolean(existing.hasPassword || authHasPassword);
 
       const nextAuthProvider =
-        existing.authProvider === 'password' || existing.authProvider === 'google'
-          ? existing.authProvider
-          : provider;
+        provider === 'google' || authHasGoogle
+          ? 'google'
+          : existing.authProvider === 'password'
+            ? 'password'
+            : provider;
 
       const changed =
         existing.displayName !== finalDisplayName ||

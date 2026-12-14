@@ -7,7 +7,7 @@ import type {
   Track,
   VaultStats,
 } from '../types/music';
-import { getArtistImage, getStreamAudioBlob, searchMusic } from './apiClient';
+import { getArtistImage, getStreamAudioBlob, resolveBrowserAudioSongId } from './apiClient';
 
 import {
   cleanArtistLookupName,
@@ -326,7 +326,6 @@ export async function downloadAndCacheTrackAudio(
   trackId: string,
   preset: AppSettings['instancePreset'],
   audioQuality: AppSettings['audioQuality'],
-  customProxyUrl?: string,
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: boolean; encryptedBytes?: number; mimeType?: string; provider?: string; error?: string }> {
   const cleanId = assertValidId(trackId);
@@ -341,7 +340,6 @@ export async function downloadAndCacheTrackAudio(
         trackId: cleanId,
         preset,
         audioQuality,
-        customProxyUrl: customProxyUrl || null,
         skipMirrors: false,
         title: trackMeta?.title || null,
         artist: trackMeta?.artist || null,
@@ -361,42 +359,36 @@ export async function downloadAndCacheTrackAudio(
     }
   }
 
-  // Web preview fallback via stream proxy — prefer official audio-only version if track is a video
-  let candidateIds = [cleanId];
-  if (trackMeta?.isAudio === false && trackMeta.title) {
-    try {
-      const q = `${trackMeta.title} ${trackMeta.artist || ''}`.trim();
-      const res = await searchMusic(q, 'songs', customProxyUrl);
-      const audioCand = res.tracks.find((t) => t.id && t.id !== cleanId && t.isAudio !== false);
-      if (audioCand?.id) {
-        candidateIds = [audioCand.id, cleanId];
-      }
-    } catch {
-      // ignore
-    }
+  // Web preview fallback via stream proxy — resolve official audio song ID if video-tagged
+  const sourceId = trackMeta
+    ? await resolveBrowserAudioSongId({
+        id: cleanId,
+        title: trackMeta.title || '',
+        artist: trackMeta.artist || '',
+        durationSeconds: 0,
+        durationLabel: '0:00',
+        thumbnail: '',
+        source: 'newpipe',
+        isAudio: trackMeta.isAudio,
+      })
+    : cleanId;
+  const blobRes = await getStreamAudioBlob(sourceId || cleanId, preset);
+  if (!blobRes.ok || !blobRes.buffer) {
+    return {
+      ok: false,
+      error: blobRes.error || 'Audio stream unavailable for offline download',
+    };
   }
-
-  let lastErr = 'Audio stream unavailable for offline download';
-  for (const targetId of candidateIds) {
-    const blobRes = await getStreamAudioBlob(targetId, preset, customProxyUrl);
-    if (!blobRes.ok || !blobRes.buffer) {
-      lastErr = blobRes.error || lastErr;
-      continue;
-    }
-    const bytes = new Uint8Array(blobRes.buffer);
-    if (!isValidAudioPayload(bytes)) {
-      lastErr = 'Audio stream response was not a valid audio container';
-      continue;
-    }
-    const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
-    const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
-    return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
+  const bytes = new Uint8Array(blobRes.buffer);
+  if (!isValidAudioPayload(bytes)) {
+    return {
+      ok: false,
+      error: 'Audio stream response was not a valid audio container',
+    };
   }
-
-  return {
-    ok: false,
-    error: lastErr,
-  };
+  const resolvedMime = sniffAudioMime(bytes, blobRes.mimeType || 'audio/mp4');
+  const encryptedBytes = await storeEncryptedAudio(cleanId, bytes, resolvedMime);
+  return { ok: true, encryptedBytes, mimeType: resolvedMime, provider: 'stream_proxy' };
 }
 
 export async function readEncryptedAudio(
@@ -1646,8 +1638,7 @@ export async function cacheTrackArtwork(track: Track): Promise<boolean> {
 }
 
 export async function cacheTrackArtistImage(
-  track: Track,
-  customProxyUrl?: string
+  track: Track
 ): Promise<boolean> {
   const cleanArtist = cleanArtistLookupName(track.artist);
   if (!cleanArtist || /^(unknown artist|various artists|artist)$/i.test(cleanArtist)) {
@@ -1660,7 +1651,7 @@ export async function cacheTrackArtistImage(
     return true;
   }
 
-  const res = await getArtistImage(cleanArtist, customProxyUrl);
+  const res = await getArtistImage(cleanArtist);
   if (!res.url || res.authoritative === false) {
     return false;
   }
@@ -1782,12 +1773,70 @@ export function getLastNativeStreamError(): string | null {
   return lastNativeStreamError;
 }
 
+export async function openNativeOfflineStream(
+  trackId: string
+): Promise<{
+  playbackMode: 'direct';
+  streamProxyUrl: string;
+  mimeType: string;
+  durationSeconds: number;
+  provider: string;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  const cleanId = assertValidId(trackId);
+  try {
+    const res = await invoke<{
+      playback_mode: string;
+      stream_url: string | null;
+      mime_type: string;
+      duration_seconds: number;
+      provider: string;
+    } | null>('vault_open_offline_stream', {
+      trackId: cleanId,
+    });
+    if (res?.playback_mode === 'direct' && res.stream_url) {
+      return {
+        playbackMode: 'direct',
+        streamProxyUrl: res.stream_url,
+        mimeType: res.mime_type || 'audio/mp4',
+        durationSeconds: Number(res.duration_seconds || 0),
+        provider: res.provider || 'offline_vault',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function prewarmNativeStream(
+  trackId: string,
+  preset: AppSettings['instancePreset'] = 'auto',
+  audioQuality: AppSettings['audioQuality'] = 'best',
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const cleanId = assertValidId(trackId);
+    await invoke('vault_prewarm_stream', {
+      trackId: cleanId,
+      preset,
+      audioQuality,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
+    });
+  } catch {
+    // ignore background prewarm failure
+  }
+}
+
 export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  customProxyUrl?: string,
-  forceFallback = false
+  forceFallback = false,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{
   playbackMode: 'direct' | 'embed';
   streamProxyUrl: string | null;
@@ -1808,8 +1857,11 @@ export async function resolveNativeStreamInfo(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: customProxyUrl || null,
+      customProxyUrl: null,
       forceFallback,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
     });
     if (res?.playback_mode === 'direct' && res.stream_url) {
       lastNativeStreamError = null;
@@ -1833,8 +1885,8 @@ export async function fetchNativeStreamBlob(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
   audioQuality: AppSettings['audioQuality'] = 'best',
-  customProxyUrl?: string,
-  forceFallback = true
+  forceFallback = true,
+  trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {
   if (!isTauriRuntime()) {
     return { ok: false, error: 'Native stream blob requires desktop runtime' };
@@ -1845,8 +1897,10 @@ export async function fetchNativeStreamBlob(
       trackId: cleanId,
       preset,
       audioQuality,
-      customProxyUrl: customProxyUrl || null,
       forceFallback,
+      title: trackMeta?.title || null,
+      artist: trackMeta?.artist || null,
+      isAudio: typeof trackMeta?.isAudio === 'boolean' ? trackMeta.isAudio : null,
     });
     const bytes = base64ToBytes(res.base64);
     if (!isValidAudioPayload(bytes)) {
@@ -1858,3 +1912,55 @@ export async function fetchNativeStreamBlob(
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
+
+export async function startDesktopGoogleOAuth(
+  firebaseConfigObj: Record<string, unknown>
+): Promise<{ sessionId: string; authUrl: string }> {
+  if (!isTauriRuntime()) {
+    throw new Error('Desktop Google OAuth requires Tauri runtime');
+  }
+  const res = await invoke<{ session_id: string; auth_url: string }>(
+    'vault_start_google_oauth',
+    { firebaseConfigJson: JSON.stringify(firebaseConfigObj) }
+  );
+  return { sessionId: res.session_id, authUrl: res.auth_url };
+}
+
+export async function awaitDesktopGoogleOAuth(
+  sessionId: string
+): Promise<{ idToken: string | null; accessToken: string | null }> {
+  if (!isTauriRuntime()) {
+    throw new Error('Desktop Google OAuth requires Tauri runtime');
+  }
+  const res = await invoke<{ id_token?: string | null; access_token?: string | null }>(
+    'vault_await_google_oauth',
+    { sessionId }
+  );
+  return {
+    idToken: res.id_token || null,
+    accessToken: res.access_token || null,
+  };
+}
+
+export async function cancelDesktopGoogleOAuth(sessionId: string): Promise<void> {
+  if (!isTauriRuntime() || !sessionId) return;
+  try {
+    await invoke('vault_cancel_google_oauth', { sessionId });
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+export async function openDesktopOAuthUrl(
+  url: string,
+  sessionId?: string,
+  preferInApp = false
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('vault_open_external_url', {
+    url,
+    sessionId: sessionId || null,
+    preferInApp,
+  });
+}
+
