@@ -14,7 +14,7 @@ import {
   resolveNativeStreamInfo,
   sniffAudioMime,
 } from '../lib/vaultBridge';
-import type { AppSettings, Track } from '../types/music';
+import type { AppSettings, CrossfadeCurve, Track } from '../types/music';
 
 function cleanTrackTitleForFallback(raw: string): string {
   return raw
@@ -199,8 +199,43 @@ interface PreloadedTrackState {
   loading: boolean;
 }
 
-const AUTO_CROSSFADE_MS = 2000;
-const MANUAL_CROSSFADE_MS = 1100;
+function getCrossfadeSeconds(settings: AppSettings): number {
+  const raw = Number(settings.crossfadeSeconds);
+  if (!Number.isFinite(raw)) return 4;
+  return Math.max(1, Math.min(12, Math.round(raw * 2) / 2));
+}
+
+function getAutoCrossfadeMs(settings: AppSettings): number {
+  return Math.round(getCrossfadeSeconds(settings) * 1000);
+}
+
+function getManualCrossfadeMs(settings: AppSettings): number {
+  return Math.min(getAutoCrossfadeMs(settings), 2500);
+}
+
+function getCrossfadeCurve(settings: AppSettings): CrossfadeCurve {
+  const curve = settings.crossfadeCurve;
+  if (curve === 'smooth' || curve === 'linear' || curve === 'equal_power') {
+    return curve;
+  }
+  return 'equal_power';
+}
+
+function evalCrossfadeCurve(
+  progress: number,
+  curve: CrossfadeCurve,
+  direction: 'in' | 'out'
+): number {
+  const p = Math.max(0, Math.min(1, progress));
+  if (curve === 'linear') {
+    return direction === 'in' ? p : 1 - p;
+  }
+  if (curve === 'smooth') {
+    const eased = 0.5 - 0.5 * Math.cos(p * Math.PI);
+    return direction === 'in' ? eased : 1 - eased;
+  }
+  return direction === 'in' ? Math.sin(p * Math.PI * 0.5) : Math.cos(p * Math.PI * 0.5);
+}
 
 let ytApiPromise: Promise<void> | null = null;
 function ensureYouTubeIframeApi(): Promise<void> {
@@ -689,6 +724,12 @@ export function useAudioPlayer(
     }
   }, [settings.audioNormalization]);
 
+  useEffect(() => {
+    if (settings.autoMix) {
+      ensureAudioGraph(eqGainsRef.current, true);
+    }
+  }, [settings.autoMix, ensureAudioGraph]);
+
 
 
   const clearPreloadState = useCallback(() => {
@@ -731,7 +772,7 @@ export function useAudioPlayer(
     if (q.length === 0) return null;
     if (rep === 'one') return null;
 
-    if ((shuf || settingsRef.current.autoMix) && q.length > 1) {
+    if (shuf && q.length > 1) {
       let nextIdx = idx;
       let tries = 0;
       do {
@@ -755,7 +796,8 @@ export function useAudioPlayer(
       toFactor: number,
       durationMs: number,
       timerSlot: 'incoming' | 'outgoing',
-      onComplete?: () => void
+      onComplete?: () => void,
+      curveOverride?: CrossfadeCurve
     ) => {
       const slotRef = timerSlot === 'incoming' ? incomingFadeTimerRef : outgoingFadeTimerRef;
       if (slotRef.current) {
@@ -767,12 +809,16 @@ export function useAudioPlayer(
         onComplete?.();
         return;
       }
+      const activeCurve = curveOverride ?? getCrossfadeCurve(settingsRef.current);
       const startTime = performance.now();
       setDeckLevel(deckId, fromFactor);
       slotRef.current = window.setInterval(() => {
         const elapsed = performance.now() - startTime;
         const p = Math.max(0, Math.min(1, elapsed / durationMs));
-        const val = fromFactor + (toFactor - fromFactor) * p;
+        const val =
+          toFactor >= fromFactor
+            ? fromFactor + (toFactor - fromFactor) * evalCrossfadeCurve(p, activeCurve, 'in')
+            : toFactor + (fromFactor - toFactor) * evalCrossfadeCurve(p, activeCurve, 'out');
         setDeckLevel(deckId, val);
         if (p >= 1) {
           if (slotRef.current) {
@@ -2138,7 +2184,7 @@ export function useAudioPlayer(
   );
 
   const executeAutoTransition = useCallback(
-    (nextIdx: number) => {
+    (nextIdx: number, fadeOverrideMs?: number) => {
       if (crossfadeInProgressRef.current) return;
       const q = queueRef.current;
       const nextTrackObj = q[nextIdx];
@@ -2148,8 +2194,11 @@ export function useAudioPlayer(
       const outgoingId = activeDeckRef.current;
       const outgoingDeck = getDeck(outgoingId);
       const isHtml5Now = activeEngineRef.current === 'html5' && Boolean(outgoingDeck);
-      const useCrossfade = settingsRef.current.autoMix === true;
-      const fadeDurationMs = AUTO_CROSSFADE_MS;
+      const configuredFadeMs =
+        fadeOverrideMs !== undefined ? fadeOverrideMs : getAutoCrossfadeMs(settingsRef.current);
+      const useCrossfade = settingsRef.current.autoMix === true && configuredFadeMs > 0;
+      const fadeDurationMs = configuredFadeMs;
+      const activeCurve = getCrossfadeCurve(settingsRef.current);
 
       // Case 1: Preloaded HTML5 standby deck ready
       if (
@@ -2224,8 +2273,8 @@ export function useAudioPlayer(
               return;
             }
             const p = Math.max(0, Math.min(1, (performance.now() - startTime) / fadeDurationMs));
-            const outFactor = outStartLevel * Math.cos(p * Math.PI * 0.5);
-            const inFactor = Math.sin(p * Math.PI * 0.5);
+            const outFactor = outStartLevel * evalCrossfadeCurve(p, activeCurve, 'out');
+            const inFactor = evalCrossfadeCurve(p, activeCurve, 'in');
             setDeckLevel(outgoingId, outFactor);
             setDeckLevel(incomingId, inFactor);
 
@@ -2243,7 +2292,7 @@ export function useAudioPlayer(
         }
       }
 
-      // Case 2: No crossfade (Auto Mix OFF) -> switch to next track
+      // Case 2: No crossfade (Auto Mix OFF or manual cut) -> switch to next track
       if (!useCrossfade) {
         clearTransitionTimers();
         setCurrentIndex(nextIdx);
@@ -2260,10 +2309,18 @@ export function useAudioPlayer(
         const incomingId = getStandbyDeckId(outgoingId);
         activeDeckRef.current = incomingId;
         setCurrentIndex(nextIdx);
-        rampDeckGain(outgoingId, outgoingDeck?.level ?? 1, 0, fadeDurationMs, 'outgoing', () => {
-          clearDeckAudio(outgoingId);
-          crossfadeInProgressRef.current = false;
-        });
+        rampDeckGain(
+          outgoingId,
+          outgoingDeck?.level ?? 1,
+          0,
+          fadeDurationMs,
+          'outgoing',
+          () => {
+            clearDeckAudio(outgoingId);
+            crossfadeInProgressRef.current = false;
+          },
+          activeCurve
+        );
         void startTrack(nextTrackObj, 0, false, {
           crossfadeInMs: fadeDurationMs,
           preserveOutgoingDeckId: outgoingId,
@@ -2277,11 +2334,13 @@ export function useAudioPlayer(
         crossfadeInProgressRef.current = true;
         const startTime = performance.now();
         const ytStartVol = Math.round(volumeRef.current * 100);
-        const fadeOutMs = 1100;
+        const fadeOutMs = Math.min(fadeDurationMs, 2500);
         ytFadeTimerRef.current = window.setInterval(() => {
           const p = Math.max(0, Math.min(1, (performance.now() - startTime) / fadeOutMs));
           try {
-            ytPlayerRef.current?.setVolume(Math.round(ytStartVol * Math.cos(p * Math.PI * 0.5)));
+            ytPlayerRef.current?.setVolume(
+              Math.round(ytStartVol * evalCrossfadeCurve(p, activeCurve, 'out'))
+            );
           } catch {
             // ignore
           }
@@ -2293,7 +2352,7 @@ export function useAudioPlayer(
             crossfadeInProgressRef.current = false;
             setCurrentIndex(nextIdx);
             void startTrack(nextTrackObj, 0, false, {
-              crossfadeInMs: 1100,
+              crossfadeInMs: fadeOutMs,
             });
           }
         }, 30);
@@ -2415,20 +2474,22 @@ export function useAudioPlayer(
         }
 
         const autoMixOn = settingsRef.current.autoMix === true;
-        if (!autoMixOn || dur <= 12) return;
+        const fadeSec = getCrossfadeSeconds(settingsRef.current);
+        if (!autoMixOn || dur <= fadeSec + 4) return;
 
         const nextIdx = pickNextIndexRef.current();
         if (nextIdx === null) return;
 
-        // Preload upcoming track when within last 12 seconds for smooth Auto Mix crossfade
-        if (dur - cur <= 12) {
+        const preloadLeadSec = Math.max(12, fadeSec + 8);
+        // Preload upcoming track ahead of the configured crossfade window
+        if (dur - cur <= preloadLeadSec) {
           void preloadNextTrackRef.current(nextIdx, currentIndexRef.current, playSeqRef.current);
         }
 
         if (crossfadeTriggeredRef.current || crossfadeInProgressRef.current) return;
 
-        // With Auto Mix ON: trigger crossfade ~2.35s before end
-        if (dur - cur <= 2.35) {
+        // With Auto Mix ON: trigger crossfade slightly before the configured overlap window
+        if (dur - cur <= fadeSec + 0.35) {
           crossfadeTriggeredRef.current = true;
           executeAutoTransitionRef.current(nextIdx);
         }
@@ -2603,24 +2664,26 @@ export function useAudioPlayer(
           }
 
           const autoMixOn = settingsRef.current.autoMix === true;
+          const fadeSec = getCrossfadeSeconds(settingsRef.current);
+          const preloadLeadSec = Math.max(12, fadeSec + 8);
           if (
             autoMixOn &&
             Number.isFinite(t) &&
             Number.isFinite(d) &&
-            d > 14 &&
+            d > fadeSec + 5 &&
             !crossfadeTriggeredRef.current &&
             !crossfadeInProgressRef.current
           ) {
             const nextIdx = pickNextIndexRef.current();
             if (nextIdx !== null) {
-              if (d - t <= 12) {
+              if (d - t <= preloadLeadSec) {
                 void preloadNextTrackRef.current(
                   nextIdx,
                   currentIndexRef.current,
                   playSeqRef.current
                 );
               }
-              if (d - t <= 2.4 && d - t > 0.2) {
+              if (d - t <= fadeSec + 0.4 && d - t > 0.2) {
                 crossfadeTriggeredRef.current = true;
                 executeAutoTransitionRef.current(nextIdx);
               }
@@ -2726,7 +2789,7 @@ export function useAudioPlayer(
     }
 
     let nextIdx = idx + 1;
-    if ((shuf || settingsRef.current.autoMix) && q.length > 1) {
+    if (shuf && q.length > 1) {
       let tries = 0;
       do {
         nextIdx = Math.floor(Math.random() * q.length);
@@ -2746,7 +2809,12 @@ export function useAudioPlayer(
     if (!nextObj) return;
 
     const pre = preloadedRef.current;
-    const useCrossfade = isPlayingRef.current && settingsRef.current.autoMix === true;
+    const manualFadeMs = getManualCrossfadeMs(settingsRef.current);
+    const activeCurve = getCrossfadeCurve(settingsRef.current);
+    const useCrossfade =
+      isPlayingRef.current &&
+      settingsRef.current.autoMix === true &&
+      manualFadeMs > 0;
 
     if (useCrossfade) {
       // If next track happens to be preloaded & ready, use zero-gap dual-deck crossfade
@@ -2758,7 +2826,7 @@ export function useAudioPlayer(
         pre.track.id === nextObj.id &&
         pre.mode === 'html5'
       ) {
-        executeAutoTransition(nextIdx);
+        executeAutoTransition(nextIdx, manualFadeMs);
         return;
       }
 
@@ -2775,19 +2843,20 @@ export function useAudioPlayer(
             outgoingId,
             outgoingDeck.level || 1,
             0,
-            MANUAL_CROSSFADE_MS,
+            manualFadeMs,
             'outgoing',
             () => {
               clearDeckAudio(outgoingId);
-            }
+            },
+            activeCurve
           );
           void startTrack(nextObj, 0, false, {
-            crossfadeInMs: MANUAL_CROSSFADE_MS,
+            crossfadeInMs: manualFadeMs,
             preserveOutgoingDeckId: outgoingId,
           });
         } else {
           void startTrack(nextObj, 0, false, {
-            crossfadeInMs: 850,
+            crossfadeInMs: Math.min(manualFadeMs, 850),
           });
         }
         return;
@@ -2797,11 +2866,13 @@ export function useAudioPlayer(
         clearTransitionTimers();
         const ytStartVol = Math.round(volumeRef.current * 100);
         const startTime = performance.now();
-        const fadeOutMs = 550;
+        const fadeOutMs = Math.min(manualFadeMs, 900);
         ytFadeTimerRef.current = window.setInterval(() => {
           const p = Math.max(0, Math.min(1, (performance.now() - startTime) / fadeOutMs));
           try {
-            ytPlayerRef.current?.setVolume(Math.round(ytStartVol * (1 - p)));
+            ytPlayerRef.current?.setVolume(
+              Math.round(ytStartVol * evalCrossfadeCurve(p, activeCurve, 'out'))
+            );
           } catch {
             // ignore
           }
@@ -2812,7 +2883,7 @@ export function useAudioPlayer(
             }
             setCurrentIndex(nextIdx);
             void startTrack(nextObj, 0, false, {
-              crossfadeInMs: 900,
+              crossfadeInMs: fadeOutMs,
             });
           }
         }, 25);
@@ -2820,7 +2891,7 @@ export function useAudioPlayer(
       }
     }
 
-    // No crossfade (Auto Mix OFF): instant switch
+    // No crossfade (Auto Mix OFF or Crossfade on Skip OFF): instant switch
     if (
       activeEngineRef.current === 'html5' &&
       pre &&
@@ -2829,7 +2900,7 @@ export function useAudioPlayer(
       pre.track.id === nextObj.id &&
       pre.mode === 'html5'
     ) {
-      executeAutoTransition(nextIdx);
+      executeAutoTransition(nextIdx, 0);
       return;
     }
 
@@ -2880,11 +2951,61 @@ export function useAudioPlayer(
       return;
     }
 
-    clearTransitionTimers();
     const prevIdx = idx - 1 < 0 ? q.length - 1 : idx - 1;
+    const prevObj = q[prevIdx];
+    if (!prevObj) return;
+
+    const manualFadeMs = getManualCrossfadeMs(settingsRef.current);
+    const activeCurve = getCrossfadeCurve(settingsRef.current);
+    const useCrossfade =
+      isPlayingRef.current &&
+      settingsRef.current.autoMix === true &&
+      manualFadeMs > 0;
+
+    if (useCrossfade && activeEngineRef.current === 'html5') {
+      const outgoingId = activeDeckRef.current;
+      const outgoingDeck = getDeck(outgoingId);
+      const incomingId = getStandbyDeckId(outgoingId);
+      clearTransitionTimers();
+      activeDeckRef.current = incomingId;
+      setCurrentIndex(prevIdx);
+      if (outgoingDeck && !outgoingDeck.audio.paused) {
+        rampDeckGain(
+          outgoingId,
+          outgoingDeck.level || 1,
+          0,
+          manualFadeMs,
+          'outgoing',
+          () => {
+            clearDeckAudio(outgoingId);
+          },
+          activeCurve
+        );
+        void startTrack(prevObj, 0, false, {
+          crossfadeInMs: manualFadeMs,
+          preserveOutgoingDeckId: outgoingId,
+        });
+      } else {
+        void startTrack(prevObj, 0, false, {
+          crossfadeInMs: Math.min(manualFadeMs, 850),
+        });
+      }
+      return;
+    }
+
+    clearTransitionTimers();
     setCurrentIndex(prevIdx);
-    void startTrack(q[prevIdx]);
-  }, [clearTransitionTimers, currentTime, getDeck, startTrack, unlockAudioContext]);
+    void startTrack(prevObj, 0, false, { crossfadeInMs: 0 });
+  }, [
+    clearDeckAudio,
+    clearTransitionTimers,
+    currentTime,
+    getDeck,
+    getStandbyDeckId,
+    rampDeckGain,
+    startTrack,
+    unlockAudioContext,
+  ]);
 
   const togglePlay = useCallback(() => {
     unlockAudioContext();

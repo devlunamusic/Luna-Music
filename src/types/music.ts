@@ -136,11 +136,15 @@ export interface VaultStats {
   total_encrypted_bytes: number;
 }
 
+export type CrossfadeCurve = 'equal_power' | 'smooth' | 'linear';
+
 export interface AppSettings {
   offlineMode: boolean;
   audioQuality: 'best' | 'balanced' | 'saver';
   downloadQuality?: 'best' | 'balanced' | 'saver';
   autoMix?: boolean;
+  crossfadeSeconds?: number;
+  crossfadeCurve?: CrossfadeCurve;
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;

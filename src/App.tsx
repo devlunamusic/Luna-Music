@@ -128,6 +128,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   audioQuality: 'best',
   downloadQuality: 'best',
   autoMix: false,
+  crossfadeSeconds: 4,
+  crossfadeCurve: 'equal_power',
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
