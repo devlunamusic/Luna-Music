@@ -3,7 +3,9 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   deriveArtworkCacheKey,
   getArtworkFromMemory,
+  isEffectiveOfflineState,
   readCachedArtworkUrl,
+  subscribeEffectiveOfflineState,
 } from '../lib/vaultBridge';
 import {
   extractYouTubeIdFromThumbnail,
@@ -94,14 +96,21 @@ export function ArtworkImage({
     () => buildThumbnailCandidates(src, trackId, variant),
     [src, trackId, variant]
   );
+  const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => isEffectiveOfflineState());
+
+  useEffect(() => {
+    setIsOfflineMode(isEffectiveOfflineState());
+    return subscribeEffectiveOfflineState(setIsOfflineMode);
+  }, []);
+
   const [candidateIndex, setCandidateIndex] = useState(0);
   const [cachedSrc, setCachedSrc] = useState<string | null>(() =>
-    resolvedKey ? getArtworkFromMemory(resolvedKey) : null
+    isOfflineMode && resolvedKey ? getArtworkFromMemory(resolvedKey) : null
   );
 
   useEffect(() => {
     setCandidateIndex(0);
-    if (!resolvedKey) {
+    if (!isOfflineMode || !resolvedKey) {
       setCachedSrc(null);
       return;
     }
@@ -118,10 +127,10 @@ export function ArtworkImage({
     return () => {
       active = false;
     };
-  }, [resolvedKey, src, trackId]);
+  }, [isOfflineMode, resolvedKey, src, trackId]);
 
   const activeRemoteSrc = candidates[candidateIndex] || '';
-  const displaySrc = cachedSrc || activeRemoteSrc;
+  const displaySrc = (isOfflineMode ? cachedSrc : null) || activeRemoteSrc;
   const [letterboxZoom, setLetterboxZoom] = useState(false);
 
   useEffect(() => {
@@ -167,7 +176,7 @@ export function ArtworkImage({
             naturalHeight > 0 &&
             (naturalWidth < 300 || naturalHeight < 300) &&
             candidates.length > 0 &&
-            (typeof navigator === 'undefined' || navigator.onLine !== false)
+            !isOfflineMode
           ) {
             setCachedSrc(null);
             return;

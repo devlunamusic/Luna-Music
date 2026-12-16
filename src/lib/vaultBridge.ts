@@ -192,6 +192,35 @@ async function webDecryptBytes(aadLabel: string, record: EncryptedRecord): Promi
   return new Uint8Array(plainBuf);
 }
 
+let effectiveOfflineState =
+  typeof navigator !== 'undefined' ? navigator.onLine === false : false;
+const offlineStateListeners = new Set<(offline: boolean) => void>();
+
+export function setEffectiveOfflineState(offline: boolean): void {
+  if (effectiveOfflineState === offline) return;
+  effectiveOfflineState = offline;
+  offlineStateListeners.forEach((listener) => {
+    try {
+      listener(offline);
+    } catch {
+      // ignore listener errors
+    }
+  });
+}
+
+export function isEffectiveOfflineState(): boolean {
+  return effectiveOfflineState || (typeof navigator !== 'undefined' && navigator.onLine === false);
+}
+
+export function subscribeEffectiveOfflineState(
+  listener: (offline: boolean) => void
+): () => void {
+  offlineStateListeners.add(listener);
+  return () => {
+    offlineStateListeners.delete(listener);
+  };
+}
+
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
   const chunkSize = 0x8000;
@@ -238,6 +267,13 @@ export function sniffAudioMime(bytes: Uint8Array, fallback = 'audio/mp4'): strin
     bytes[3] === 0x53
   ) {
     return 'audio/ogg';
+  }
+  if (
+    bytes.byteLength >= 2 &&
+    bytes[0] === 0xff &&
+    (bytes[1] & 0xf6) === 0xf0
+  ) {
+    return 'audio/aac';
   }
   if (
     (bytes.byteLength >= 3 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) ||

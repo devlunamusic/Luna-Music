@@ -434,6 +434,13 @@ function extractNamedPlaylistRows(pages: Record<string, unknown>[]): PlaylistRow
         ?.musicCarouselShelfBasicHeaderRenderer as Record<string, unknown> | undefined;
       const shelfTitle = extractText(header?.title).trim();
       if (!shelfTitle) continue;
+      const normalizedShelfTitle = shelfTitle.toLowerCase().replace(/\s+/g, ' ');
+      if (
+        normalizedShelfTitle.includes('curated playlist') ||
+        normalizedShelfTitle.includes('community playlist')
+      ) {
+        continue;
+      }
 
       const contents = (shelf.contents as Array<Record<string, unknown>> | undefined) || [];
       // Skip "Moods & genres" navigation button shelves (not playlist collections)
@@ -963,7 +970,50 @@ interface ResolvedStreamInfo {
 const RESOLVED_STREAM_CACHE = new Map<string, { info: ResolvedStreamInfo; expiresAt: number }>();
 const RESOLVED_STREAM_IN_FLIGHT = new Map<string, Promise<ResolvedStreamInfo>>();
 const INNERTUBE_VISITOR_DATA_CACHE = new Map<string, { vd: string; expiresAt: number }>();
+let serverInnertubeApiKeyCache: { key: string; expiresAt: number } | null = null;
 let serverInnertubeBotBlockedUntil = 0;
+
+async function resolveInnertubeApiKey(videoId?: string): Promise<string> {
+  const fromEnv = process.env.INNERTUBE_API_KEY?.trim();
+  if (fromEnv) return fromEnv;
+
+  const now = Date.now();
+  if (serverInnertubeApiKeyCache && serverInnertubeApiKeyCache.expiresAt > now) {
+    return serverInnertubeApiKeyCache.key;
+  }
+
+  const probeUrls = [
+    ...(videoId && VIDEO_ID_RE.test(videoId)
+      ? [`https://www.youtube.com/embed/${videoId}`]
+      : []),
+    'https://music.youtube.com/',
+    'https://www.youtube.com/',
+  ];
+
+  for (const url of probeUrls) {
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+        },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!resp.ok) continue;
+      const html = await resp.text();
+      const m = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([^"]+)"/);
+      const key = m?.[1]?.trim() || '';
+      if (key) {
+        serverInnertubeApiKeyCache = { key, expiresAt: now + 6 * 60 * 60 * 1000 };
+        return key;
+      }
+    } catch {
+      // try next probe URL
+    }
+  }
+  return '';
+}
 
 const SERVER_AUDIO_BUFFER_CACHE = new Map<
   string,
@@ -1464,7 +1514,7 @@ async function resolveNewpipeStreamUncached(
     throw new Error('Candidate streams unplayable');
   });
 
-  const innertubeApiKey = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+  const innertubeApiKey = await resolveInnertubeApiKey(videoId);
 
   const innertubeClients = [
     {
@@ -1576,6 +1626,9 @@ async function resolveNewpipeStreamUncached(
       ? []
       : innertubeClients.map(async (ic) => {
         const useMusicHost = Boolean((ic as { useMusicHost?: boolean }).useMusicHost);
+        if (!useMusicHost && !innertubeApiKey) {
+          throw new Error('Innertube API key unavailable');
+        }
         const apiOrigin = useMusicHost ? 'https://music.youtube.com' : 'https://youtubei.googleapis.com';
         const keyQuery = useMusicHost ? 'prettyPrint=false' : `key=${encodeURIComponent(innertubeApiKey)}&prettyPrint=false`;
 
@@ -1946,6 +1999,109 @@ async function createApp() {
     return arr;
   };
 
+  const loadServerFirebaseConfig = (): Record<string, string> | null => {
+    const allowedKeys = [
+      'projectId',
+      'appId',
+      'apiKey',
+      'authDomain',
+      'firestoreDatabaseId',
+      'storageBucket',
+      'messagingSenderId',
+      'measurementId',
+      'oAuthClientId',
+      'recaptchaSiteKey',
+    ] as const;
+
+    const pickFields = (raw: Record<string, unknown>): Record<string, string> => {
+      const out: Record<string, string> = {};
+      for (const k of allowedKeys) {
+        const v = raw[k];
+        if (typeof v === 'string' && v.trim()) {
+          out[k] = v.trim();
+        }
+      }
+      return out;
+    };
+
+    let merged: Record<string, string> = {};
+    const jsonEnv = process.env.FIREBASE_CONFIG_JSON?.trim();
+    if (jsonEnv) {
+      try {
+        const parsed = JSON.parse(jsonEnv) as Record<string, unknown>;
+        merged = { ...merged, ...pickFields(parsed) };
+      } catch {
+        // ignore invalid FIREBASE_CONFIG_JSON
+      }
+    }
+
+    const envFieldMap: Record<(typeof allowedKeys)[number], string | undefined> = {
+      apiKey: process.env.FIREBASE_API_KEY?.trim() || process.env.VITE_FIREBASE_API_KEY?.trim(),
+      authDomain: process.env.FIREBASE_AUTH_DOMAIN?.trim() || process.env.VITE_FIREBASE_AUTH_DOMAIN?.trim(),
+      projectId: process.env.FIREBASE_PROJECT_ID?.trim() || process.env.VITE_FIREBASE_PROJECT_ID?.trim(),
+      storageBucket: process.env.FIREBASE_STORAGE_BUCKET?.trim() || process.env.VITE_FIREBASE_STORAGE_BUCKET?.trim(),
+      messagingSenderId:
+        process.env.FIREBASE_MESSAGING_SENDER_ID?.trim() || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID?.trim(),
+      appId: process.env.FIREBASE_APP_ID?.trim() || process.env.VITE_FIREBASE_APP_ID?.trim(),
+      firestoreDatabaseId:
+        process.env.FIREBASE_FIRESTORE_DATABASE_ID?.trim() ||
+        process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID?.trim(),
+      oAuthClientId:
+        process.env.FIREBASE_OAUTH_CLIENT_ID?.trim() || process.env.VITE_FIREBASE_OAUTH_CLIENT_ID?.trim(),
+      measurementId:
+        process.env.FIREBASE_MEASUREMENT_ID?.trim() || process.env.VITE_FIREBASE_MEASUREMENT_ID?.trim(),
+      recaptchaSiteKey:
+        process.env.FIREBASE_RECAPTCHA_SITE_KEY?.trim() ||
+        process.env.VITE_FIREBASE_RECAPTCHA_SITE_KEY?.trim(),
+    };
+    for (const k of allowedKeys) {
+      if (envFieldMap[k]) {
+        merged[k] = envFieldMap[k]!;
+      }
+    }
+
+    if (!merged.apiKey || !merged.projectId || !merged.appId) {
+      const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      if (fs.existsSync(configPath)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+          merged = { ...pickFields(parsed), ...merged };
+        } catch {
+          // ignore invalid local config file
+        }
+      }
+    }
+
+    if (!merged.apiKey || !merged.projectId || !merged.appId) {
+      return null;
+    }
+    return merged;
+  };
+
+  app.get('/api/firebase-config', (req, res) => {
+    res.removeHeader('Access-Control-Allow-Origin');
+    res.setHeader('Cache-Control', 'no-store, max-age=0');
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const hostHeader =
+      (typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : req.headers.host) ||
+      '';
+    if (originHeader && hostHeader) {
+      try {
+        const parsedOrigin = new URL(originHeader);
+        if (parsedOrigin.host !== hostHeader.split(',')[0].trim()) {
+          return res.status(403).json({ error: 'Cross-origin access denied' });
+        }
+      } catch {
+        return res.status(403).json({ error: 'Invalid origin' });
+      }
+    }
+    const cfg = loadServerFirebaseConfig();
+    if (!cfg) {
+      return res.status(404).json({ error: 'Firebase configuration not found' });
+    }
+    res.json(cfg);
+  });
+
   app.get('/api/newpipe/status', (_req, res) => {
     const configuredBase = getConfiguredNewpipeBase();
     res.json({
@@ -2309,7 +2465,7 @@ async function createApp() {
             if (mirrorPlaylists.length > 0) {
               playlistRows.push({
                 id: 'row-pop-hits',
-                title: 'Curated Playlists',
+                title: 'Pop Hits',
                 items: mirrorPlaylists.slice(0, 20),
               });
             }

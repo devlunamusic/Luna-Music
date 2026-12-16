@@ -221,19 +221,16 @@ export function FullPlayer({
       setLyricsLoading(true);
       setLyricsError(null);
 
-      try {
-        const cached = await loadCachedTrackLyrics(track.id, 'lrclib');
-        if (cached && (cached.candidate.syncedLyrics || cached.candidate.plainLyrics)) {
-          setCandidates([cached.candidate]);
-          setSelectedCandidateId(cached.candidate.id);
-          setLyricsLoading(false);
-          if (isOffline) return;
-        }
-      } catch {
-        // ignore cache read miss
-      }
-
       if (isOffline) {
+        try {
+          const cached = await loadCachedTrackLyrics(track.id, 'lrclib');
+          if (cached && (cached.candidate.syncedLyrics || cached.candidate.plainLyrics)) {
+            setCandidates([cached.candidate]);
+            setSelectedCandidateId(cached.candidate.id);
+          }
+        } catch {
+          // ignore cache read miss
+        }
         setLyricsLoading(false);
         return;
       }
@@ -311,6 +308,10 @@ export function FullPlayer({
 
   useEffect(() => {
     setAmbientCandidateIdx(0);
+    if (!isOffline) {
+      setAmbientCachedSrc('');
+      return;
+    }
     const thumb = currentTrack?.thumbnail || '';
     const trackId = currentTrack?.id;
     const key =
@@ -335,14 +336,14 @@ export function FullPlayer({
     return () => {
       active = false;
     };
-  }, [currentTrack?.id, currentTrack?.thumbnail]);
+  }, [currentTrack?.id, currentTrack?.thumbnail, isOffline]);
 
   useEffect(() => {
     if (!isOpen || !currentTrack) return;
     setCandidates([]);
     setSelectedCandidateId(null);
     void fetchLyricsForTrack(currentTrack);
-  }, [currentTrack?.id, isOpen]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentTrack?.id, isOpen, isOffline]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const scrollToLine = useCallback((lineId: string, smooth = true) => {
     const container = lyricsScrollRef.current;

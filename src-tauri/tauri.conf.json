@@ -25,13 +25,13 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' https: data: blob:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: http: ws: wss:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://dev-lunamusic.firebaseapp.com https://lunamusicdesktop.firebaseapp.com https://accounts.google.com 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.youtube.com https://s.ytimg.com https://apis.google.com https://www.gstatic.com"
+      "csp": "default-src 'self' https: data: blob:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: http: ws: wss:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://*.firebaseapp.com https://accounts.google.com 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.youtube.com https://s.ytimg.com https://apis.google.com https://www.gstatic.com"
     }
   },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "publisher": "dev-lunamusic-silent",
+    "publisher": "Luna Music",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

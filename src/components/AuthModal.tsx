@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CheckCircle2,
+  ExternalLink,
   Loader2,
   ShieldCheck,
   X,
@@ -8,13 +9,23 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import {
   auth,
+  firebaseAppConfig,
+  isFirebaseConfigured,
   signInWithGoogle,
+  signInWithGoogleTokens,
   type User,
 } from '../lib/firebase';
 import {
   ensureUserProfile,
   setCachedCanonicalUid,
 } from '../lib/userDataService';
+import {
+  awaitDesktopGoogleOAuth,
+  cancelDesktopGoogleOAuth,
+  isTauriRuntime,
+  openDesktopOAuthUrl,
+  startDesktopGoogleOAuth,
+} from '../lib/vaultBridge';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -70,7 +81,7 @@ function formatGoogleAuthError(err: unknown): string {
     case 'auth/cancelled-popup-request':
       return 'Another sign-in window was already open. Click Continue with Google to try again.';
     case 'auth/popup-blocked':
-      return 'Your browser blocked the Google sign-in popup. Allow popups for Luna Music and try again.';
+      return 'Your browser blocked the sign-in popup inside the embedded view. Open Luna Music in your browser to sign in cleanly.';
     case 'auth/unauthorized-domain':
       return 'This app origin is not authorized for Google Sign-In in Firebase Console → Authentication → Settings.';
     case 'auth/operation-not-allowed':
@@ -94,6 +105,11 @@ export function AuthModal({
 }: AuthModalProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [popupBlockedInFrame, setPopupBlockedInFrame] = useState(false);
+  const [desktopOAuthSession, setDesktopOAuthSession] = useState<{
+    sessionId: string;
+    authUrl: string;
+  } | null>(null);
   const [avatarFailed, setAvatarFailed] = useState(false);
 
   const onCloseRef = useRef(onClose);
@@ -104,18 +120,27 @@ export function AuthModal({
   const wasOpenRef = useRef(false);
   const openedWhileSignedInRef = useRef(false);
   const signInInProgressRef = useRef(false);
+  const activeOAuthSessionIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isOpen && !wasOpenRef.current) {
       openedWhileSignedInRef.current = Boolean(user);
       signInInProgressRef.current = false;
       setError(null);
+      setPopupBlockedInFrame(false);
+      setDesktopOAuthSession(null);
       setBusy(false);
       setAvatarFailed(false);
     }
     if (!isOpen) {
       openedWhileSignedInRef.current = false;
       signInInProgressRef.current = false;
+      const pendingSessionId = activeOAuthSessionIdRef.current;
+      activeOAuthSessionIdRef.current = null;
+      setDesktopOAuthSession(null);
+      if (pendingSessionId) {
+        void cancelDesktopGoogleOAuth(pendingSessionId);
+      }
     }
     wasOpenRef.current = isOpen;
   }, [isOpen, user]);
@@ -150,7 +175,7 @@ export function AuthModal({
 
   // Signed-in Google Account summary dialog
   if (user && openedWhileSignedInRef.current) {
-    const liveUser = auth.currentUser || user;
+    const liveUser = auth?.currentUser || user;
     const displayName =
       liveUser.displayName || liveUser.email?.split('@')[0] || 'Luna Listener';
     const initial = displayName.trim().charAt(0).toUpperCase() || 'L';
@@ -241,28 +266,81 @@ export function AuthModal({
 
   if (user) return null;
 
+  const finalizeSignedInUser = async (signedInUser: User) => {
+    const profileRes = await ensureUserProfile(signedInUser, 'google').catch(() => null);
+    if (profileRes) {
+      setCachedCanonicalUid(signedInUser.uid, profileRes.canonicalUid);
+    }
+    await signedInUser.reload().catch(() => {});
+    onUserUpdatedRef.current?.();
+    signInInProgressRef.current = false;
+    setBusy(false);
+    onCloseRef.current();
+  };
+
+  const handleCancelDesktopOAuth = () => {
+    const sid = activeOAuthSessionIdRef.current;
+    activeOAuthSessionIdRef.current = null;
+    setDesktopOAuthSession(null);
+    signInInProgressRef.current = false;
+    setBusy(false);
+    if (sid) {
+      void cancelDesktopGoogleOAuth(sid);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     if (busy) return;
     setBusy(true);
     setError(null);
+    setPopupBlockedInFrame(false);
     signInInProgressRef.current = true;
     try {
-      const cred = await signInWithGoogle();
-      const profileRes = await ensureUserProfile(cred.user, 'google').catch(() => null);
-      if (profileRes) {
-        setCachedCanonicalUid(cred.user.uid, profileRes.canonicalUid);
+      if (!isFirebaseConfigured()) {
+        throw new Error('Firebase authentication is not configured in this build.');
       }
-      await cred.user.reload().catch(() => {});
-      onUserUpdatedRef.current?.();
-      signInInProgressRef.current = false;
-      setBusy(false);
-      onCloseRef.current();
+      if (isTauriRuntime()) {
+        const session = await startDesktopGoogleOAuth(
+          (firebaseAppConfig || {}) as Record<string, unknown>
+        );
+        activeOAuthSessionIdRef.current = session.sessionId;
+        setDesktopOAuthSession(session);
+        const tokens = await awaitDesktopGoogleOAuth(session.sessionId);
+        if (activeOAuthSessionIdRef.current !== session.sessionId) {
+          return;
+        }
+        activeOAuthSessionIdRef.current = null;
+        setDesktopOAuthSession(null);
+        const cred = await signInWithGoogleTokens(tokens.idToken, tokens.accessToken);
+        await finalizeSignedInUser(cred.user);
+        return;
+      }
+
+      const cred = await signInWithGoogle();
+      if (!cred) {
+        // Browser is redirecting via signInWithRedirect
+        return;
+      }
+      await finalizeSignedInUser(cred.user);
     } catch (err) {
+      activeOAuthSessionIdRef.current = null;
+      setDesktopOAuthSession(null);
       signInInProgressRef.current = false;
+      const code = getAuthErrorCode(err);
+      if (
+        code === 'auth/popup-blocked' &&
+        typeof window !== 'undefined' &&
+        window.self !== window.top
+      ) {
+        setPopupBlockedInFrame(true);
+      }
       setError(formatGoogleAuthError(err));
       setBusy(false);
     }
   };
+
+  const browserLaunchUrl =
+    typeof window !== 'undefined' ? window.location.href : '';
 
   return (
     <div
@@ -307,25 +385,96 @@ export function AuthModal({
           </div>
 
           {error && (
-            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200 flex items-start gap-2.5">
-              <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
-              <span className="leading-relaxed">{error}</span>
+            <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-200 flex flex-col gap-2.5">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{error}</span>
+              </div>
+              {popupBlockedInFrame && browserLaunchUrl && (
+                <a
+                  href={browserLaunchUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center justify-center gap-1.5 h-9 px-3 rounded-lg bg-white text-black hover:bg-zinc-200 text-xs font-semibold transition-colors"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Open in Browser Tab</span>
+                </a>
+              )}
             </div>
           )}
 
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void handleGoogleSignIn()}
-            className="h-11 px-4 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-          >
-            {busy ? (
-              <Loader2 className="w-4 h-4 animate-spin text-black" />
-            ) : (
-              <GoogleMark />
-            )}
-            <span>{busy ? 'Connecting to Google...' : 'Continue with Google'}</span>
-          </button>
+          {desktopOAuthSession ? (
+            <div className="p-3.5 rounded-xl bg-[#1A1A1A] border border-white/10 flex flex-col gap-3">
+              <div className="flex items-center gap-2.5">
+                <Loader2 className="w-4 h-4 animate-spin text-white shrink-0" />
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-white">
+                    Complete Google Sign-In in your browser
+                  </p>
+                  <p className="text-[11px] text-zinc-400 mt-0.5">
+                    Finish signing in inside the browser tab to return to Luna Music automatically.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openDesktopOAuthUrl(
+                      desktopOAuthSession.authUrl,
+                      desktopOAuthSession.sessionId,
+                      false
+                    )
+                  }
+                  className="h-8 px-3 rounded-lg bg-white text-black hover:bg-zinc-200 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Open in Browser</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void openDesktopOAuthUrl(
+                      desktopOAuthSession.authUrl,
+                      desktopOAuthSession.sessionId,
+                      true
+                    )
+                  }
+                  className="h-8 px-3 rounded-lg bg-[#242424] text-zinc-200 hover:bg-[#303030] text-[11px] font-medium cursor-pointer"
+                >
+                  Open App Window
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelDesktopOAuth}
+                  className="h-8 px-3 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 text-[11px] font-medium cursor-pointer ml-auto"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleGoogleSignIn()}
+              className="h-11 px-4 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              {busy ? (
+                <Loader2 className="w-4 h-4 animate-spin text-black" />
+              ) : (
+                <GoogleMark />
+              )}
+              <span>
+                {busy
+                  ? isTauriRuntime()
+                    ? 'Opening browser sign-in...'
+                    : 'Connecting to Google...'
+                  : 'Continue with Google'}
+              </span>
+            </button>
+          )}
 
           <p className="text-[11px] text-zinc-500 leading-relaxed text-center">
             New listeners get an account created automatically on first sign-in. Your library stays synced across devices.

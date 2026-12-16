@@ -820,6 +820,7 @@ export function subscribeLikedTracksFromCloud(
   onData: (entries: LikedTrackEntry[]) => void,
   onError?: (error: unknown) => void
 ): Unsubscribe {
+  if (!db) return () => {};
   const uid = sanitizeId(uidRaw);
   const likedPath = `users/${uid}/likedTracks`;
   try {

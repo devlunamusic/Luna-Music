@@ -179,10 +179,24 @@ export function HomePage({
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
 
+  const isDisallowedHomePlaylistRow = (row: PlaylistRow): boolean => {
+    const id = (row.id || '').trim().toLowerCase();
+    const title = (row.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return (
+      id === 'row-curated-playlists' ||
+      id === 'row-curated-playlist' ||
+      id === 'row-community-playlists' ||
+      id === 'row-community-playlist' ||
+      title.includes('curated playlist') ||
+      title.includes('community playlist')
+    );
+  };
+
+  const filteredPlaylistRows = playlistRows.filter((row) => !isDisallowedHomePlaylistRow(row));
   const effectiveRows: PlaylistRow[] = (
-    playlistRows.length > 0
-      ? playlistRows
-      : playlists.length > 0
+    filteredPlaylistRows.length > 0
+      ? filteredPlaylistRows
+      : playlistRows.length === 0 && playlists.length > 0
         ? [{ id: 'row-pop-hits', title: 'Pop Hits', items: playlists }]
         : []
   ).slice(0, 4);

@@ -18,15 +18,13 @@ import { SettingsPage, type SettingsSectionId } from './components/pages/Setting
 import { UpdateBanner } from './components/UpdateBanner';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import {
-  auth,
-  db,
-  disableNetwork,
-  enableNetwork,
+  completeGoogleRedirectSignIn,
   isFirestoreInternalAssertionError,
   isFirestoreOfflineError,
-  onAuthStateChanged,
+  onAuthChange,
   recoverFirestoreClient,
-  signOut,
+  setFirestoreNetworkEnabled,
+  signOutFirebase,
   testConnection,
   type User,
 } from './lib/firebase';
@@ -77,6 +75,7 @@ import {
   saveCachedTrackLyrics,
   saveEncryptedState,
   saveTrackMetadataToCache,
+  setEffectiveOfflineState,
   verifyVaultRoundtrip,
   type CachedAudioEntryInfo,
   type TrackAssetCacheFlags,
@@ -130,6 +129,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoMix: false,
   crossfadeSeconds: 4,
   crossfadeCurve: 'equal_power',
+  skipSilence: false,
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
@@ -929,7 +929,7 @@ export default function App() {
       ) {
         permissionNoticeShownRef.current = true;
         setNotice(
-          'Cloud database sync blocked by Firestore permissions in dev-lunamusic. Publish updated Firestore Rules to sync liked songs, playlists & listening stats.'
+          'Cloud database sync blocked by Firestore permissions. Publish updated Firestore Rules to sync liked songs, playlists & listening stats.'
         );
       }
     },
@@ -956,7 +956,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (user) => {
+    void completeGoogleRedirectSignIn().then((cred) => {
+      if (cred?.user) {
+        void ensureUserProfile(cred.user, 'google')
+          .then((res) => {
+            setCachedCanonicalUid(cred.user.uid, res.canonicalUid);
+          })
+          .catch(() => {});
+      }
+    });
+    const unsub = onAuthChange((user) => {
       const cachedCanonical = user?.uid ? getCachedCanonicalUid(user.uid) : null;
       const resolvedUid = cachedCanonical || user?.uid || null;
       const nextScope = getVaultScope(resolvedUid || undefined);
@@ -977,13 +986,13 @@ export default function App() {
     if (effectiveOffline) {
       if (!networkDisabledRef.current) {
         networkDisabledRef.current = true;
-        void disableNetwork(db).catch(() => {});
+        void setFirestoreNetworkEnabled(false).catch(() => {});
       }
       return;
     }
     if (networkDisabledRef.current) {
       networkDisabledRef.current = false;
-      void enableNetwork(db)
+      void setFirestoreNetworkEnabled(true)
         .then(() => testConnection())
         .catch(() => {});
     } else {
@@ -2401,9 +2410,41 @@ export default function App() {
   }, [cacheTrackAudioToVault, downloadedEntries, effectiveOffline, isOfflineDownloadActive]);
 
   useEffect(() => {
+    setEffectiveOfflineState(effectiveOffline);
     if (effectiveOffline) {
       bulkDownloadRunIdRef.current += 1;
       setBulkDownloading(false);
+      setDownloadedEntries((prev) => {
+        let changed = false;
+        const next = prev.map((entry) => {
+          if (
+            entry.cachingAudio ||
+            entry.cachingArtwork ||
+            entry.cachingArtistImage ||
+            entry.cachingLyrics ||
+            entry.cacheStatus === 'encrypting'
+          ) {
+            changed = true;
+            return {
+              ...entry,
+              cachingAudio: false,
+              cachingArtwork: false,
+              cachingArtistImage: false,
+              cachingLyrics: false,
+              cacheStatus:
+                entry.cacheStatus === 'encrypting'
+                  ? entry.hasAudio
+                    ? ('audio_encrypted' as const)
+                    : entry.hasArtwork
+                      ? ('metadata_encrypted' as const)
+                      : ('none' as const)
+                  : entry.cacheStatus,
+            };
+          }
+          return entry;
+        });
+        return changed ? next : prev;
+      });
     }
   }, [effectiveOffline]);
 
@@ -2830,7 +2871,7 @@ export default function App() {
 
   const handleSignOut = useCallback(async () => {
     setCanonicalUid(null);
-    await signOut(auth);
+    await signOutFirebase();
     await refreshVaultStats();
   }, [refreshVaultStats]);
 

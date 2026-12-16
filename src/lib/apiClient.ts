@@ -105,6 +105,21 @@ async function handleGenericFallback<T>(url: string): Promise<T> {
   throw new Error(`Fallback handler not found for ${url}`);
 }
 
+function filterHomePlaylistRows(rows: PlaylistRow[]): PlaylistRow[] {
+  return rows.filter((row) => {
+    const id = (row.id || '').trim().toLowerCase();
+    const title = (row.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return (
+      id !== 'row-curated-playlists' &&
+      id !== 'row-curated-playlist' &&
+      id !== 'row-community-playlists' &&
+      id !== 'row-community-playlist' &&
+      !title.includes('curated playlist') &&
+      !title.includes('community playlist')
+    );
+  });
+}
+
 /**
  * Fetches Home Feed from live NewPipe/YouTube Music backend or proxy
  */
@@ -126,7 +141,17 @@ export async function getHomeFeed(
       nativeFeed &&
       (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
     ) {
-      return nativeFeed;
+      const filteredRows = filterHomePlaylistRows(nativeFeed.playlistRows || []);
+      return {
+        ...nativeFeed,
+        playlistRows: filteredRows,
+        playlists:
+          filteredRows.length > 0
+            ? filteredRows.flatMap((r) => r.items)
+            : nativeFeed.playlistRows?.length
+              ? []
+              : nativeFeed.playlists,
+      };
     }
   }
 
@@ -145,12 +170,17 @@ export async function getHomeFeed(
     });
 
     if (result.ok && result.data) {
-      const rows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
+      const rawRows = Array.isArray(result.data.playlistRows) ? result.data.playlistRows : [];
+      const rows = filterHomePlaylistRows(rawRows);
       const tracks = Array.isArray(result.data.tracks) ? result.data.tracks : [];
       const playlists =
-        Array.isArray(result.data.playlists) && result.data.playlists.length > 0
-          ? result.data.playlists
-          : rows.flatMap((r) => r.items);
+        rows.length > 0
+          ? rows.flatMap((r) => r.items)
+          : rawRows.length > 0
+            ? []
+            : Array.isArray(result.data.playlists)
+              ? result.data.playlists
+              : [];
 
       if (tracks.length > 0 || rows.length > 0 || playlists.length > 0) {
         return {
@@ -274,7 +304,7 @@ export async function getHomeFeed(
         }
         const playlistRows: PlaylistRow[] =
           playlists.length > 0
-            ? [{ id: 'row-curated-playlists', title: 'Curated Playlists', items: playlists.slice(0, 20) }]
+            ? [{ id: 'row-pop-hits', title: 'Pop Hits', items: playlists.slice(0, 20) }]
             : [];
         return {
           tracks: tracks.slice(0, 48),

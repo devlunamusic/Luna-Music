@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+firebase-applet-config.json
+firebase-applet-config.*.json
+src-tauri/firebase-applet-config.json

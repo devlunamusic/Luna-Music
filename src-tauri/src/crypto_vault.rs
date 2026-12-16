@@ -39,7 +39,8 @@ static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>
 static INNERTUBE_BOT_COOLDOWN_UNTIL: OnceLock<AtomicU64> = OnceLock::new();
 static ACTIVE_RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static HAS_IPV4_ROUTE: OnceLock<bool> = OnceLock::new();
-const DEFAULT_INNERTUBE_API_KEY: &str = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
+static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
+    OnceLock::new();
 
 fn is_resolve_superseded(expected_seq: Option<u64>) -> bool {
     match expected_seq {
@@ -732,6 +733,15 @@ fn sniff_audio_mime(bytes: &[u8], header_mime: Option<&str>) -> String {
     if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
         return "audio/ogg".to_string();
     }
+    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        return "audio/flac".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return "audio/wav".to_string();
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xF6) == 0xF0 {
+        return "audio/aac".to_string();
+    }
     if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
         || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
     {
@@ -850,7 +860,7 @@ fn is_complete_audio_container(bytes: &[u8]) -> bool {
             }
         }
 
-        if pos != bytes.len() {
+        if bytes.len().saturating_sub(pos) > 64 {
             return false;
         }
         return seen_moov && seen_mdat;
@@ -1059,6 +1069,62 @@ fn cleanup_other_audio_files(audio_dir: &Path, id: &str) {
             let _ = fs::remove_file(meta_path);
         }
     }
+}
+
+fn load_offline_vault_audio(id: &str) -> Option<(Vec<u8>, String)> {
+    let audio_dir = cache_sub_dir("audio").ok()?;
+    consolidate_audio_cache(&audio_dir);
+
+    if let Ok(master_key) = load_or_create_master_key() {
+        for candidate in [
+            audio_dir.join(format!("track_{id}.enc")),
+            audio_dir.join(format!("{id}.enc")),
+        ] {
+            if candidate.is_file() {
+                if let Ok(blob) = fs::read(&candidate) {
+                    if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
+                        if is_valid_audio_payload(&plaintext) {
+                            let mime = sniff_audio_mime(&plaintext, None);
+                            return Some((plaintext, mime));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(legacy_dir) = legacy_vault_dir() {
+            for candidate in [
+                legacy_dir.join(format!("track_{id}.enc")),
+                legacy_dir.join(format!("{id}.enc")),
+            ] {
+                if candidate.is_file() {
+                    if let Ok(blob) = fs::read(&candidate) {
+                        if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
+                            if is_valid_audio_payload(&plaintext) {
+                                let mime = sniff_audio_mime(&plaintext, None);
+                                return Some((plaintext, mime));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ext in AUDIO_EXTS {
+        for prefix in ["track_", ""] {
+            let raw_path = audio_dir.join(format!("{prefix}{id}.{ext}"));
+            if raw_path.is_file() {
+                if let Ok(raw_audio) = fs::read(&raw_path) {
+                    if is_valid_audio_payload(&raw_audio) {
+                        let mime = sniff_audio_mime(&raw_audio, None);
+                        return Some((raw_audio, mime));
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn save_encrypted_audio_files(
@@ -2324,8 +2390,81 @@ fn pick_innertube_audio_candidates(
     out
 }
 
-async fn fetch_innertube_api_key(_client: &reqwest::Client, _track_id: &str) -> String {
-    DEFAULT_INNERTUBE_API_KEY.to_string()
+fn extract_innertube_key_from_html(html: &str) -> Option<String> {
+    let marker = "\"INNERTUBE_API_KEY\"";
+    let idx = html.find(marker)?;
+    let rest = &html[idx + marker.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let end_quote = after_quote.find('"')?;
+    let candidate = after_quote[..end_quote].trim();
+    if candidate.len() >= 20 && candidate.len() <= 128 && candidate.is_ascii() {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> String {
+    if let Some(build_key) = option_env!("INNERTUBE_API_KEY") {
+        let trimmed = build_key.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(env_key) = std::env::var("INNERTUBE_API_KEY") {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let cache = INNERTUBE_API_KEY_CACHE.get_or_init(|| tokio::sync::RwLock::new(None));
+    let now = now_millis();
+    {
+        let guard = cache.read().await;
+        if let Some((ref key, expires_at)) = *guard {
+            if expires_at > now && !key.is_empty() {
+                return key.clone();
+            }
+        }
+    }
+
+    let mut urls: Vec<String> = Vec::new();
+    if !track_id.is_empty() && validate_id(track_id).is_ok() {
+        urls.push(format!("https://www.youtube.com/embed/{track_id}"));
+    }
+    urls.push("https://music.youtube.com/".to_string());
+    urls.push("https://www.youtube.com/".to_string());
+
+    for url in urls {
+        let Ok(resp) = client
+            .get(&url)
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(html) = resp.text().await else {
+            continue;
+        };
+        if let Some(key) = extract_innertube_key_from_html(&html) {
+            let mut guard = cache.write().await;
+            *guard = Some((key.clone(), now + 6 * 60 * 60 * 1000));
+            return key;
+        }
+    }
+
+    String::new()
 }
 
 #[derive(Clone, Copy)]
@@ -3104,12 +3243,15 @@ pub async fn prewarm_streaming_engine() {
         }
     );
     if let Ok(client) = get_cached_standard_client(8).await {
-        let _ = tokio::join!(
-            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[0], DEFAULT_INNERTUBE_API_KEY),
-            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[3], DEFAULT_INNERTUBE_API_KEY),
-            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[5], DEFAULT_INNERTUBE_API_KEY),
-            fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[8], DEFAULT_INNERTUBE_API_KEY),
-        );
+        let api_key = fetch_innertube_api_key(&client, "").await;
+        if !api_key.is_empty() {
+            let _ = tokio::join!(
+                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[0], &api_key),
+                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[3], &api_key),
+                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[5], &api_key),
+                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[8], &api_key),
+            );
+        }
     }
 }
 
@@ -4148,7 +4290,7 @@ async fn download_audio_bytes_for_yt_id(
         tokio::sync::mpsc::channel::<Result<RaceCandidate, (bool, String)>>(12);
     let mut resolver_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
-    if !in_it_cooldown {
+    if !in_it_cooldown && !api_key.is_empty() {
         for &profile in wave1 {
             let ac = api_client.clone();
             let key = api_key.clone();
@@ -4662,7 +4804,7 @@ pub async fn vault_download_liked_audio(
 async fn upsert_stream_registry(track_id: &str, entry: CachedStreamEntry) {
     let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
     let mut guard = reg.write().await;
-    if guard.len() >= 8 && !guard.contains_key(track_id) {
+    if guard.len() >= 24 && !guard.contains_key(track_id) {
         let oldest_key = guard
             .iter()
             .min_by_key(|(_, v)| match v {
@@ -4697,6 +4839,22 @@ fn parse_http_range_header(raw: Option<&str>) -> Option<(u64, Option<u64>)> {
         }
     }
     Some((start, end))
+}
+
+fn parse_suffix_http_range_header(raw: Option<&str>) -> Option<u64> {
+    let hdr = raw?.trim();
+    let spec = hdr.strip_prefix("bytes=").or_else(|| hdr.strip_prefix("BYTES="))?;
+    let first_part = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first_part.split_once('-')?;
+    if !start_s.trim().is_empty() || end_s.trim().is_empty() {
+        return None;
+    }
+    let len = end_s.trim().parse::<u64>().ok()?;
+    if len == 0 {
+        None
+    } else {
+        Some(len)
+    }
 }
 
 async fn write_http_status_response(
@@ -5371,18 +5529,40 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
         return;
     }
 
-    let entry_opt = {
+    let mut entry_opt = {
         let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
         let guard = reg.read().await;
         guard.get(track_id).cloned()
     };
+
+    if entry_opt.is_none() {
+        let track_id_owned = track_id.to_string();
+        if let Ok(Some((plaintext, mime))) =
+            tokio::task::spawn_blocking(move || load_offline_vault_audio(&track_id_owned)).await
+        {
+            let recovered_entry = CachedStreamEntry::Bytes {
+                data: Arc::new(plaintext),
+                mime_type: mime,
+                provider: "offline_vault".to_string(),
+                created_ms: now_millis(),
+            };
+            upsert_stream_registry(track_id, recovered_entry.clone()).await;
+            entry_opt = Some(recovered_entry);
+        }
+    }
 
     let Some(entry) = entry_opt else {
         write_http_status_response(&mut writer, "404 Not Found", cors_origin, "Content-Length: 0\r\n").await;
         return;
     };
 
-    let req_range = parse_http_range_header(headers_map.get("range").map(|s| s.as_str()));
+    let raw_range_hdr = headers_map.get("range").map(|s| s.as_str());
+    let req_range = parse_http_range_header(raw_range_hdr);
+    let suffix_range = if req_range.is_none() {
+        parse_suffix_http_range_header(raw_range_hdr)
+    } else {
+        None
+    };
 
     match entry {
         CachedStreamEntry::Bytes { data, mime_type, .. } => {
@@ -5391,7 +5571,13 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 write_http_status_response(&mut writer, "404 Not Found", cors_origin, "Content-Length: 0\r\n").await;
                 return;
             }
-            if let Some((start, end_opt)) = req_range {
+            let effective_range = req_range.or_else(|| {
+                suffix_range.map(|suffix_len| {
+                    let take = suffix_len.min(total);
+                    (total - take, Some(total - 1))
+                })
+            });
+            if let Some((start, end_opt)) = effective_range {
                 if start >= total {
                     write_http_status_response(
                         &mut writer,
@@ -6111,8 +6297,8 @@ pub async fn vault_open_offline_stream(
         let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
         let guard = reg.read().await;
         match guard.get(id) {
-            Some(CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. })
-                if now_millis().saturating_sub(*created_ms) < 60 * 60 * 1000 =>
+            Some(CachedStreamEntry::Bytes { data, mime_type, provider, created_ms })
+                if !data.is_empty() && now_millis().saturating_sub(*created_ms) < 60 * 60 * 1000 =>
             {
                 Some((mime_type.clone(), provider.clone()))
             }
@@ -6131,41 +6317,32 @@ pub async fn vault_open_offline_stream(
         }));
     }
 
-    // 2. Check encrypted offline vault file without base64 IPC overhead
-    if let Ok(audio_dir) = cache_sub_dir("audio") {
-        let enc_path = audio_dir.join(format!("track_{id}.enc"));
-        if enc_path.is_file() {
-            if let Ok(blob) = fs::read(&enc_path) {
-                if let Ok(master_key) = load_or_create_master_key() {
-                    if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
-                        if is_valid_audio_payload(&plaintext) {
-                            let mime = sniff_audio_mime(&plaintext, None);
-                            let (port, token) = ensure_local_stream_server().await?;
-                            let local_url = format!(
-                                "http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}"
-                            );
-                            upsert_stream_registry(
-                                id,
-                                CachedStreamEntry::Bytes {
-                                    data: Arc::new(plaintext),
-                                    mime_type: mime.clone(),
-                                    provider: "offline_vault".to_string(),
-                                    created_ms: now_millis(),
-                                },
-                            )
-                            .await;
-                            return Ok(Some(NativeStreamInfoResult {
-                                playback_mode: "direct".to_string(),
-                                stream_url: Some(local_url),
-                                mime_type: mime,
-                                duration_seconds: 0,
-                                provider: "offline_vault".to_string(),
-                            }));
-                        }
-                    }
-                }
-            }
-        }
+    // 2. Check encrypted offline vault files (canonical, legacy, or raw unconsolidated) without base64 IPC overhead
+    let id_owned = id.to_string();
+    if let Ok(Some((plaintext, mime))) =
+        tokio::task::spawn_blocking(move || load_offline_vault_audio(&id_owned)).await
+    {
+        let (port, token) = ensure_local_stream_server().await?;
+        let local_url = format!(
+            "http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}"
+        );
+        upsert_stream_registry(
+            id,
+            CachedStreamEntry::Bytes {
+                data: Arc::new(plaintext),
+                mime_type: mime.clone(),
+                provider: "offline_vault".to_string(),
+                created_ms: now_millis(),
+            },
+        )
+        .await;
+        return Ok(Some(NativeStreamInfoResult {
+            playback_mode: "direct".to_string(),
+            stream_url: Some(local_url),
+            mime_type: mime,
+            duration_seconds: 0,
+            provider: "offline_vault".to_string(),
+        }));
     }
 
     Ok(None)
@@ -6333,36 +6510,27 @@ async fn resolve_stream_info_internal(
     let local_url = format!("http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}");
 
     // 1. Check encrypted offline cache first (instant, zero network, VPN-proof)
-    if let Ok(audio_dir) = cache_sub_dir("audio") {
-        let enc_path = audio_dir.join(format!("track_{id}.enc"));
-        if enc_path.is_file() {
-            if let Ok(blob) = fs::read(&enc_path) {
-                if let Ok(master_key) = load_or_create_master_key() {
-                    if let Ok(plaintext) = decrypt_bytes(&master_key, id.as_bytes(), &blob) {
-                        if is_valid_audio_payload(&plaintext) {
-                            let mime = sniff_audio_mime(&plaintext, None);
-                            upsert_stream_registry(
-                                id,
-                                CachedStreamEntry::Bytes {
-                                    data: Arc::new(plaintext),
-                                    mime_type: mime.clone(),
-                                    provider: "offline_vault".to_string(),
-                                    created_ms: now_millis(),
-                                },
-                            )
-                            .await;
-                            return Ok(NativeStreamInfoResult {
-                                playback_mode: "direct".to_string(),
-                                stream_url: Some(local_url),
-                                mime_type: mime,
-                                duration_seconds: 0,
-                                provider: "offline_vault".to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
+    let id_owned = id.to_string();
+    if let Ok(Some((plaintext, mime))) =
+        tokio::task::spawn_blocking(move || load_offline_vault_audio(&id_owned)).await
+    {
+        upsert_stream_registry(
+            id,
+            CachedStreamEntry::Bytes {
+                data: Arc::new(plaintext),
+                mime_type: mime.clone(),
+                provider: "offline_vault".to_string(),
+                created_ms: now_millis(),
+            },
+        )
+        .await;
+        return Ok(NativeStreamInfoResult {
+            playback_mode: "direct".to_string(),
+            stream_url: Some(local_url),
+            mime_type: mime,
+            duration_seconds: 0,
+            provider: "offline_vault".to_string(),
+        });
     }
 
     // 2. Reuse fresh cached stream entry if not forcing fallback
@@ -6467,7 +6635,7 @@ async fn resolve_stream_info_internal(
     let api_key = fetch_innertube_api_key(&api_client, sid_owned.as_str()).await;
     let profiles = ordered_innertube_profiles().await;
     let in_it_cooldown = is_innertube_bot_cooldown_active();
-    let (it_profiles, wave1_len): (Vec<InnertubeClientProfile>, usize) = if !in_it_cooldown {
+    let (it_profiles, wave1_len): (Vec<InnertubeClientProfile>, usize) = if !in_it_cooldown && !api_key.is_empty() {
         let mut selected: Vec<InnertubeClientProfile> = if force_fb {
             profiles.into_iter().take(4).collect()
         } else {
@@ -9366,6 +9534,16 @@ fn extract_named_playlist_rows(pages: &[&serde_json::Value]) -> Vec<HomePlaylist
             if shelf_title.is_empty() {
                 continue;
             }
+            let normalized_shelf_title = shelf_title
+                .to_ascii_lowercase()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if normalized_shelf_title.contains("curated playlist")
+                || normalized_shelf_title.contains("community playlist")
+            {
+                continue;
+            }
             let Some(contents) = shelf.get("contents").and_then(|c| c.as_array()) else {
                 continue;
             };
@@ -9884,8 +10062,8 @@ pub async fn vault_fetch_home_feed(
             }
             if !row_items.is_empty() {
                 playlist_rows.push(HomePlaylistRow {
-                    id: "row-curated-playlists".to_string(),
-                    title: "Curated Playlists".to_string(),
+                    id: "row-pop-hits".to_string(),
+                    title: "Pop Hits".to_string(),
                     items: row_items,
                 });
                 break;

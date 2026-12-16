@@ -195,6 +195,7 @@ interface PreloadedTrackState {
   origin: PlaybackOrigin;
   durationSeconds: number;
   streamUrl?: string;
+  introOffsetSec?: number;
   ready: boolean;
   loading: boolean;
 }
@@ -207,10 +208,6 @@ function getCrossfadeSeconds(settings: AppSettings): number {
 
 function getAutoCrossfadeMs(settings: AppSettings): number {
   return Math.round(getCrossfadeSeconds(settings) * 1000);
-}
-
-function getManualCrossfadeMs(settings: AppSettings): number {
-  return Math.min(getAutoCrossfadeMs(settings), 2500);
 }
 
 function getCrossfadeCurve(settings: AppSettings): CrossfadeCurve {
@@ -235,6 +232,85 @@ function evalCrossfadeCurve(
     return direction === 'in' ? eased : 1 - eased;
   }
   return direction === 'in' ? Math.sin(p * Math.PI * 0.5) : Math.cos(p * Math.PI * 0.5);
+}
+
+function computeAnalyserRms(analyser: AnalyserNode, buf: Uint8Array<ArrayBuffer>): number {
+  analyser.getByteTimeDomainData(buf);
+  let sumSq = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const centered = (buf[i] - 128) / 128;
+    sumSq += centered * centered;
+  }
+  return Math.sqrt(sumSq / buf.length);
+}
+
+function findLeadingSoundOffsetSeconds(
+  audioBuffer: AudioBuffer,
+  maxTrackDuration?: number
+): number {
+  const sampleRate = audioBuffer.sampleRate;
+  if (!sampleRate || audioBuffer.length === 0) return 0;
+
+  const winSamples = Math.max(256, Math.floor(sampleRate * 0.04));
+  const maxSamples = Math.min(audioBuffer.length, Math.floor(sampleRate * 15));
+  const channels = Math.min(2, audioBuffer.numberOfChannels);
+  const threshold = 0.024;
+
+  for (let offset = 0; offset + winSamples <= maxSamples; offset += winSamples) {
+    let peakRms = 0;
+    for (let ch = 0; ch < channels; ch++) {
+      const data = audioBuffer.getChannelData(ch);
+      let sumSq = 0;
+      for (let i = offset; i < offset + winSamples; i++) {
+        const s = data[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / winSamples);
+      if (rms > peakRms) peakRms = rms;
+    }
+    if (peakRms >= threshold) {
+      const hitSec = offset / sampleRate;
+      const trimmed = Math.max(0, hitSec - 0.12);
+      const maxCap = Math.min(12, Math.max(0, (maxTrackDuration || audioBuffer.duration || 30) * 0.25));
+      return Math.min(trimmed, maxCap);
+    }
+  }
+  return 0;
+}
+
+async function detectLeadingSilenceSeconds(
+  source: Uint8Array | string,
+  ctx: AudioContext | null,
+  maxTrackDuration?: number
+): Promise<number> {
+  if (!ctx) return 0;
+  try {
+    let rawBuffer: ArrayBuffer | null = null;
+    if (source instanceof Uint8Array) {
+      const limit = source.byteLength <= 4 * 1024 * 1024 ? source.byteLength : 1024 * 1024;
+      rawBuffer = source.slice(0, limit).buffer;
+    } else if (typeof source === 'string' && source) {
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 1800);
+      try {
+        const resp = await fetch(source, {
+          headers: { Range: 'bytes=0-655359' },
+          signal: controller.signal,
+        });
+        if (resp.ok || resp.status === 206) {
+          const buf = await resp.arrayBuffer();
+          rawBuffer = buf.byteLength > 1024 * 1024 ? buf.slice(0, 1024 * 1024) : buf;
+        }
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    }
+    if (!rawBuffer || rawBuffer.byteLength < 1024) return 0;
+    const decoded = await ctx.decodeAudioData(rawBuffer);
+    return findLeadingSoundOffsetSeconds(decoded, maxTrackDuration);
+  } catch {
+    return 0;
+  }
 }
 
 let ytApiPromise: Promise<void> | null = null;
@@ -315,6 +391,64 @@ function assignAudioSource(audio: HTMLAudioElement, url: string) {
   audio.src = url;
 }
 
+function playHtml5WithTimeout(audio: HTMLAudioElement, timeoutMs = 7000): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      audio.removeEventListener('error', onError);
+      audio.removeEventListener('playing', onPlaying);
+      audio.removeEventListener('canplay', onCanPlay);
+      window.clearTimeout(timer);
+    };
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const finishReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const onError = () => {
+      finishReject(new Error(audio.error?.message || 'HTML5 audio load failed'));
+    };
+    const onPlaying = () => finishResolve();
+    const onCanPlay = () => {
+      if (!audio.paused) finishResolve();
+    };
+    const timer = window.setTimeout(() => {
+      if (audio.readyState >= 2 && !audio.paused) {
+        finishResolve();
+      } else {
+        finishReject(new Error('HTML5 audio load timed out'));
+      }
+    }, timeoutMs);
+
+    audio.addEventListener('error', onError, { once: true });
+    audio.addEventListener('playing', onPlaying, { once: true });
+    audio.addEventListener('canplay', onCanPlay, { once: true });
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.then === 'function') {
+      playPromise.then(
+        () => {
+          if (audio.readyState >= 2) {
+            finishResolve();
+          }
+        },
+        (err) => {
+          finishReject(err instanceof Error ? err : new Error(String(err)));
+        }
+      );
+    } else if (audio.readyState >= 2) {
+      finishResolve();
+    }
+  });
+}
+
 export function useAudioPlayer(
   settings: AppSettings,
   isOffline: boolean,
@@ -380,6 +514,9 @@ export function useAudioPlayer(
   const ytLastProgressRef = useRef<{ t: number; at: number }>({ t: 0, at: 0 });
   const html5StallBaseTimeRef = useRef<number | null>(null);
   const lastPlaybackPosRef = useRef<{ seq: number; sec: number }>({ seq: 0, sec: 0 });
+  const analyserBufRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+  const analyserHeardAudioRef = useRef(false);
+  const outroSilenceStartAtRef = useRef<number | null>(null);
 
   const needsInitialLoadRef = useRef(false);
   const pendingSeekRef = useRef(0);
@@ -387,6 +524,8 @@ export function useAudioPlayer(
   const pendingYtVideoIdRef = useRef<string | null>(null);
   const pendingYtSeqRef = useRef(0);
   const activeOnlineTrackRef = useRef<{ track: Track; seq: number; crossfadeInMs: number } | null>(null);
+  const activeVaultTrackRef = useRef<{ track: Track; seq: number } | null>(null);
+  const offlineRecoveryFnRef = useRef<(stallAtSec: number) => Promise<void>>(async () => {});
   const lastPlaybackErrorDetailRef = useRef<string | null>(null);
   const html5RecoveryPromiseRef = useRef<{ seq: number; promise: Promise<boolean> } | null>(null);
   const ytRecoveryStateRef = useRef<{
@@ -877,23 +1016,30 @@ export function useAudioPlayer(
           standby.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(standbyId, 0);
 
-          await new Promise<void>((resolve) => {
+          const loopbackLoaded = await new Promise<boolean>((resolve) => {
             let settled = false;
-            const done = () => {
+            const done = (ok: boolean) => {
               if (settled) return;
               settled = true;
-              resolve();
+              resolve(ok);
             };
-            const timer = window.setTimeout(done, 2500);
+            const timer = window.setTimeout(() => {
+              done(!standby.audio.error && standby.audio.readyState >= 1);
+            }, 3000);
             const onReady = () => {
               window.clearTimeout(timer);
-              done();
+              done(true);
             };
-            if (standby.audio.readyState >= 1) {
+            const onErr = () => {
+              window.clearTimeout(timer);
+              done(false);
+            };
+            if (standby.audio.readyState >= 1 && !standby.audio.error) {
               onReady();
             } else {
               standby.audio.addEventListener('loadedmetadata', onReady, { once: true });
-              standby.audio.addEventListener('error', onReady, { once: true });
+              standby.audio.addEventListener('canplay', onReady, { once: true });
+              standby.audio.addEventListener('error', onErr, { once: true });
             }
           });
 
@@ -902,17 +1048,32 @@ export function useAudioPlayer(
             return;
           }
 
-          if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
-            state.durationSeconds = standby.audio.duration;
+          if (loopbackLoaded) {
+            if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
+              state.durationSeconds = standby.audio.duration;
+            }
+            if (settingsRef.current.autoMix === true && settingsRef.current.skipSilence === true) {
+              state.introOffsetSec = await detectLeadingSilenceSeconds(
+                nativeOffline.streamProxyUrl,
+                audioCtxRef.current,
+                state.durationSeconds
+              );
+              if (!isStillValid()) {
+                clearDeckAudio(standbyId);
+                return;
+              }
+            }
+            state.origin = 'offline_vault';
+            state.mode = 'html5';
+            state.ready = true;
+            state.loading = false;
+            return;
           }
-          state.origin = 'offline_vault';
-          state.mode = 'html5';
-          state.ready = true;
-          state.loading = false;
+
+          clearDeckAudio(standbyId);
         } catch {
-          state.loading = false;
+          clearDeckAudio(standbyId);
         }
-        return;
       }
 
       const cachedPreload = await readEncryptedAudio(nextTrackObj.id).catch(() => null);
@@ -940,23 +1101,30 @@ export function useAudioPlayer(
           standby.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(standbyId, 0);
 
-          await new Promise<void>((resolve) => {
+          const blobLoaded = await new Promise<boolean>((resolve) => {
             let settled = false;
-            const done = () => {
+            const done = (ok: boolean) => {
               if (settled) return;
               settled = true;
-              resolve();
+              resolve(ok);
             };
-            const timer = window.setTimeout(done, 2500);
+            const timer = window.setTimeout(() => {
+              done(!standby.audio.error && standby.audio.readyState >= 1);
+            }, 3000);
             const onReady = () => {
               window.clearTimeout(timer);
-              done();
+              done(true);
             };
-            if (standby.audio.readyState >= 1) {
+            const onErr = () => {
+              window.clearTimeout(timer);
+              done(false);
+            };
+            if (standby.audio.readyState >= 1 && !standby.audio.error) {
               onReady();
             } else {
               standby.audio.addEventListener('loadedmetadata', onReady, { once: true });
-              standby.audio.addEventListener('error', onReady, { once: true });
+              standby.audio.addEventListener('canplay', onReady, { once: true });
+              standby.audio.addEventListener('error', onErr, { once: true });
             }
           });
 
@@ -964,9 +1132,25 @@ export function useAudioPlayer(
             clearDeckAudio(standbyId);
             return;
           }
+          if (!blobLoaded) {
+            clearDeckAudio(standbyId);
+            state.loading = false;
+            return;
+          }
 
           if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
             state.durationSeconds = standby.audio.duration;
+          }
+          if (settingsRef.current.autoMix === true && settingsRef.current.skipSilence === true) {
+            state.introOffsetSec = await detectLeadingSilenceSeconds(
+              cached.bytes,
+              audioCtxRef.current,
+              state.durationSeconds
+            );
+            if (!isStillValid()) {
+              clearDeckAudio(standbyId);
+              return;
+            }
           }
           state.origin = 'offline_vault';
           state.mode = 'html5';
@@ -1044,6 +1228,17 @@ export function useAudioPlayer(
 
         if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
           state.durationSeconds = standby.audio.duration;
+        }
+        if (settingsRef.current.autoMix === true && settingsRef.current.skipSilence === true) {
+          state.introOffsetSec = await detectLeadingSilenceSeconds(
+            info.streamProxyUrl,
+            audioCtxRef.current,
+            state.durationSeconds
+          );
+          if (!isStillValid()) {
+            clearDeckAudio(standbyId);
+            return;
+          }
         }
         state.ready = true;
         state.loading = false;
@@ -1656,6 +1851,27 @@ export function useAudioPlayer(
           setIsBuffering(true);
           setPlaybackError(null);
 
+          // Check local offline vault before hitting network/embed recovery (also covers online playback stalls)
+          if (!ytState.blobTried) {
+            const cachedVault = await readEncryptedAudio(track.id).catch(() => null);
+            if (seq !== playSeqRef.current) return true;
+            if (cachedVault && isValidAudioPayload(cachedVault.bytes)) {
+              const mime = sniffAudioMime(cachedVault.bytes, cachedVault.mimeType || 'audio/mp4');
+              const blobUrl = URL.createObjectURL(
+                new Blob([new Uint8Array(cachedVault.bytes)], { type: mime })
+              );
+              try {
+                const played = await tryPlayDirectUrl(blobUrl, true);
+                if (played) {
+                  setPlaybackOrigin('offline_vault');
+                  return true;
+                }
+              } catch {
+                URL.revokeObjectURL(blobUrl);
+              }
+            }
+          }
+
           if (isTauriRuntime()) {
             // In Tauri desktop: only fall back to force-fallback URL + RAM blob when an initial
             // direct stream actually started and failed/stalled; skip redundant RAM blob download
@@ -1769,6 +1985,76 @@ export function useAudioPlayer(
 
   recoveryFnRef.current = recoverOnlinePlayback;
 
+  offlineRecoveryFnRef.current = async (stallAtSec: number) => {
+    const activeVault = activeVaultTrackRef.current;
+    if (!activeVault || activeVault.seq !== playSeqRef.current) return;
+    const seq = activeVault.seq;
+    const deckId = activeDeckRef.current;
+    const deck = decksRef.current?.[deckId];
+    if (!deck) return;
+
+    const src = deck.audio.getAttribute('src') || '';
+    if (!src.startsWith('blob:')) {
+      try {
+        const cached = await readEncryptedAudio(activeVault.track.id);
+        if (seq !== playSeqRef.current) return;
+        if (cached && isValidAudioPayload(cached.bytes)) {
+          const standbyId = deckId === 'A' ? 'B' : 'A';
+          const targetDeck = decksRef.current?.[standbyId] || deck;
+          const targetId = decksRef.current?.[standbyId] ? standbyId : deckId;
+
+          clearDeckAudio(targetId);
+          ensureAudioGraph(eqGainsRef.current, false);
+          activeEngineRef.current = 'html5';
+          const mime = sniffAudioMime(cached.bytes, cached.mimeType || 'audio/mp4');
+          const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(cached.bytes)], { type: mime }));
+          targetDeck.objectUrl = blobUrl;
+          assignAudioSource(targetDeck.audio, blobUrl);
+          targetDeck.audio.playbackRate = playbackRateRef.current;
+          setDeckLevel(targetId, 1);
+          setPlaybackOrigin('offline_vault');
+
+          if (stallAtSec > 0.3) {
+            const applySeek = () => {
+              if (seq !== playSeqRef.current) return;
+              try {
+                targetDeck.audio.currentTime = stallAtSec;
+              } catch {
+                // ignore
+              }
+            };
+            if (targetDeck.audio.readyState >= 1) applySeek();
+            else targetDeck.audio.addEventListener('loadedmetadata', applySeek, { once: true });
+          }
+
+          if (audioCtxRef.current?.state === 'suspended') {
+            void audioCtxRef.current.resume().catch(() => {});
+          }
+          await playHtml5WithTimeout(targetDeck.audio, 6000);
+          if (seq !== playSeqRef.current) return;
+
+          if (targetId !== deckId) {
+            activeDeckRef.current = targetId;
+            clearDeckAudio(deckId);
+          }
+          setIsPlaying(true);
+          setIsBuffering(false);
+          setPlaybackError(null);
+          return;
+        }
+      } catch {
+        if (seq !== playSeqRef.current) return;
+      }
+    }
+
+    if (seq !== playSeqRef.current) return;
+    setIsBuffering(false);
+    setIsPlaying(false);
+    setPlaybackError(
+      'Offline audio could not be decoded. The download may be incomplete or damaged; please delete and redownload it in online mode.'
+    );
+  };
+
   const resolveAudioTrackId = useCallback(async (track: Track): Promise<string> => {
     return track.id;
   }, []);
@@ -1804,6 +2090,7 @@ export function useAudioPlayer(
       const crossfadeInMs = options?.crossfadeInMs ?? 0;
       const preserveOutgoing = options?.preserveOutgoingDeckId;
       activeOnlineTrackRef.current = null;
+      activeVaultTrackRef.current = { track, seq };
 
       if (!isResume) {
         onTrackStartRef.current?.(track);
@@ -1812,6 +2099,8 @@ export function useAudioPlayer(
       needsInitialLoadRef.current = false;
       pendingSeekRef.current = 0;
       crossfadeTriggeredRef.current = false;
+      analyserHeardAudioRef.current = false;
+      outroSilenceStartAtRef.current = null;
 
       cancelStopEcho(true);
       if (ytFadeTimerRef.current) {
@@ -1876,57 +2165,60 @@ export function useAudioPlayer(
       };
 
       const tryPlayVaultId = async (vaultTrackId: string): Promise<boolean> => {
-        try {
-          const deck = getDeck(targetDeckId);
-          if (!deck) return false;
+        const deck = getDeck(targetDeckId);
+        if (!deck) return false;
+        const effectiveStartSec = resumeAt;
 
-          // Zero-copy native loopback stream for offline files on PC desktop (avoids base64 IPC / atob / Blob delay)
-          if (isTauriRuntime()) {
+        // Zero-copy native loopback stream for offline files on PC desktop (falls back cleanly to Blob if needed)
+        if (isTauriRuntime()) {
+          try {
             const nativeOffline = await openNativeOfflineStream(vaultTrackId);
             if (seq !== playSeqRef.current) return true;
-            if (!nativeOffline?.streamProxyUrl) {
-              return false;
-            }
-            ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
-            const effectiveStartSec = resumeAt;
-            activeEngineRef.current = 'html5';
-            assignAudioSource(deck.audio, nativeOffline.streamProxyUrl);
-            deck.audio.playbackRate = playbackRateRef.current;
-            setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
-            setPlaybackOrigin('offline_vault');
-            applyHtml5ResumeSeek(deck.audio, effectiveStartSec);
-            if (audioCtxRef.current?.state === 'suspended') {
-              void audioCtxRef.current.resume().catch(() => {});
-            }
-            await deck.audio.play();
-            if (seq !== playSeqRef.current) return true;
-
-            if (
-              effectiveStartSec > 0 &&
-              Math.abs((deck.audio.currentTime || 0) - effectiveStartSec) > 0.35
-            ) {
-              try {
-                deck.audio.currentTime = effectiveStartSec;
-              } catch {
-                // ignore
+            if (nativeOffline?.streamProxyUrl) {
+              ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
+              activeEngineRef.current = 'html5';
+              assignAudioSource(deck.audio, nativeOffline.streamProxyUrl);
+              deck.audio.playbackRate = playbackRateRef.current;
+              setDeckLevel(targetDeckId, crossfadeInMs > 0 ? 0 : 1);
+              setPlaybackOrigin('offline_vault');
+              applyHtml5ResumeSeek(deck.audio, effectiveStartSec);
+              if (audioCtxRef.current?.state === 'suspended') {
+                void audioCtxRef.current.resume().catch(() => {});
               }
-            }
-            setCurrentTime(effectiveStartSec);
-            if (crossfadeInMs > 0) {
-              rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
-            }
-            setIsPlaying(true);
-            setIsBuffering(false);
-            prewarmQueueAhead(vaultTrackId);
-            return true;
-          }
+              await playHtml5WithTimeout(deck.audio, 5000);
+              if (seq !== playSeqRef.current) return true;
 
+              if (
+                effectiveStartSec > 0 &&
+                Math.abs((deck.audio.currentTime || 0) - effectiveStartSec) > 0.35
+              ) {
+                try {
+                  deck.audio.currentTime = effectiveStartSec;
+                } catch {
+                  // ignore
+                }
+              }
+              setCurrentTime(effectiveStartSec);
+              if (crossfadeInMs > 0) {
+                rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
+              }
+              setIsPlaying(true);
+              setIsBuffering(false);
+              prewarmQueueAhead(vaultTrackId);
+              return true;
+            }
+          } catch {
+            if (seq !== playSeqRef.current) return true;
+            clearDeckAudio(targetDeckId);
+          }
+        }
+
+        // Blob fallback (both Web and Tauri desktop when loopback stream is unavailable or stalled)
+        try {
           const cached = await readEncryptedAudio(vaultTrackId);
           if (seq !== playSeqRef.current) return true;
           if (cached && isValidAudioPayload(cached.bytes)) {
             ensureAudioGraph(eqGainsRef.current, crossfadeInMs > 0);
-            const effectiveStartSec = resumeAt;
-
             activeEngineRef.current = 'html5';
             const detectedMime = sniffAudioMime(cached.bytes, cached.mimeType || 'audio/mp4');
             const blob = new Blob([new Uint8Array(cached.bytes)], { type: detectedMime });
@@ -1940,7 +2232,7 @@ export function useAudioPlayer(
             if (audioCtxRef.current?.state === 'suspended') {
               void audioCtxRef.current.resume().catch(() => {});
             }
-            await deck.audio.play();
+            await playHtml5WithTimeout(deck.audio, 6000);
             if (seq !== playSeqRef.current) return true;
 
             if (
@@ -1966,31 +2258,34 @@ export function useAudioPlayer(
           }
         } catch {
           if (seq !== playSeqRef.current) return true;
+          clearDeckAudio(targetDeckId);
         }
         return false;
       };
 
-      if (isTauriRuntime()) {
-        if (isOfflineRef.current) {
-          if (await tryPlayVaultId(track.id)) {
-            return;
-          }
-          if (seq !== playSeqRef.current) return;
-          setIsBuffering(false);
-          setIsPlaying(false);
-          setPlaybackOrigin('idle');
-          setPlaybackError(
-            `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
-          );
-          return;
-        }
-      } else {
+      // Always play from offline encrypted cache first whenever cached — in both offline & online mode (saves data)
+      if (await tryPlayVaultId(track.id)) {
+        return;
+      }
+      if (seq !== playSeqRef.current) return;
+
+      if (isOfflineRef.current) {
+        setIsBuffering(false);
+        setIsPlaying(false);
+        setPlaybackOrigin('idle');
+        setPlaybackError(
+          `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
+        );
+        return;
+      }
+
+      if (!isTauriRuntime()) {
         void ensureYouTubeIframeApi().catch(() => {});
       }
 
-      // On Web when online, kick off audio ID & stream resolution concurrently with IndexedDB vault check
+      // On Web when online and track is NOT cached, resolve official audio ID & stream concurrently
       const earlyWebOnlinePromise =
-        !isTauriRuntime() && !isOfflineRef.current
+        !isTauriRuntime()
           ? (async () => {
               const resolvedId = await resolveAudioTrackId(track);
               const resolvedTrackObj: Track =
@@ -2011,23 +2306,6 @@ export function useAudioPlayer(
           : null;
       if (earlyWebOnlinePromise) {
         void earlyWebOnlinePromise.catch(() => {});
-      }
-
-      if (!isTauriRuntime()) {
-        if (await tryPlayVaultId(track.id)) {
-          return;
-        }
-        if (seq !== playSeqRef.current) return;
-
-        if (isOfflineRef.current) {
-          setIsBuffering(false);
-          setIsPlaying(false);
-          setPlaybackOrigin('idle');
-          setPlaybackError(
-            `"${track.title}" is not downloaded or incomplete in your offline cache. Please connect online to download it.`
-          );
-          return;
-        }
       }
 
       try {
@@ -2218,13 +2496,38 @@ export function useAudioPlayer(
           preloadedRef.current = null;
           preloadStartedForRef.current = null;
 
+          const startOffsetSec =
+            useCrossfade &&
+            settingsRef.current.skipSilence === true &&
+            pre.introOffsetSec &&
+            pre.introOffsetSec > 0.25
+              ? Math.min(
+                  pre.introOffsetSec,
+                  Math.max(0, (pre.durationSeconds || nextTrackObj.durationSeconds || 30) - 5)
+                )
+              : 0;
+
           activeDeckRef.current = incomingId;
           activeEngineRef.current = 'html5';
           activeOnlineTrackRef.current =
             pre.origin === 'newpipe_stream'
               ? { track: nextTrackObj, seq, crossfadeInMs: useCrossfade ? fadeDurationMs : 0 }
               : null;
+          lastPlaybackPosRef.current = { seq, sec: startOffsetSec };
+          ytRecoveryStateRef.current = {
+            seq,
+            directTried: pre.origin === 'newpipe_stream',
+            fallbackDirectTried: false,
+            blobTried: false,
+            ytTried: false,
+            altHostTried: false,
+            altTracks: null,
+            altIndex: 0,
+            inFlight: false,
+          };
           crossfadeTriggeredRef.current = false;
+          analyserHeardAudioRef.current = false;
+          outroSilenceStartAtRef.current = null;
           needsInitialLoadRef.current = false;
           pendingSeekRef.current = 0;
 
@@ -2233,9 +2536,16 @@ export function useAudioPlayer(
           setPlaybackOrigin(pre.origin);
           setPlaybackError(null);
           setDuration(pre.durationSeconds || nextTrackObj.durationSeconds || 0);
-          setCurrentTime(0);
+          setCurrentTime(startOffsetSec);
 
           try {
+            if (startOffsetSec > 0) {
+              try {
+                incomingDeck.audio.currentTime = startOffsetSec;
+              } catch {
+                // ignore
+              }
+            }
             incomingDeck.audio.playbackRate = playbackRateRef.current;
 
             if (!useCrossfade) {
@@ -2254,7 +2564,7 @@ export function useAudioPlayer(
             setIsBuffering(false);
           } catch {
             crossfadeInProgressRef.current = false;
-            void startTrack(nextTrackObj, 0, false, {
+            void startTrack(nextTrackObj, startOffsetSec, false, {
               crossfadeInMs: useCrossfade ? fadeDurationMs : 0,
             });
             return;
@@ -2421,8 +2731,7 @@ export function useAudioPlayer(
           activeEngineRef.current !== 'html5' ||
           activeDeckRef.current !== deckId ||
           audio.paused ||
-          !audio.getAttribute('src') ||
-          audio.getAttribute('src')?.startsWith('blob:')
+          !audio.getAttribute('src')
         ) {
           return;
         }
@@ -2443,9 +2752,13 @@ export function useAudioPlayer(
           if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.15) {
             lastPlaybackErrorDetailRef.current =
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
-            void recoveryFnRef.current('html5');
+            if (isOfflineRef.current) {
+              void offlineRecoveryFnRef.current(stallAt);
+            } else {
+              void recoveryFnRef.current('html5');
+            }
           }
-        }, 6500);
+        }, 6000);
       };
 
       const onTime = () => {
@@ -2457,9 +2770,9 @@ export function useAudioPlayer(
           lastPlaybackPosRef.current = { seq: playSeqRef.current, sec: cur };
         }
         if (
-          (html5StallBaseTimeRef.current !== null || html5WatchdogTimerRef.current !== null) &&
-          cur > 0.2 &&
-          Math.abs(cur - (html5StallBaseTimeRef.current ?? 0)) >= 0.15
+          (!audio.paused && audio.readyState >= 3) ||
+          ((html5StallBaseTimeRef.current !== null || html5WatchdogTimerRef.current !== null) &&
+            Math.abs(cur - (html5StallBaseTimeRef.current ?? 0)) >= 0.15)
         ) {
           clearDeckStallWatchdog();
           setIsBuffering(false);
@@ -2474,19 +2787,65 @@ export function useAudioPlayer(
         }
 
         const autoMixOn = settingsRef.current.autoMix === true;
+        const skipSilenceOn = autoMixOn && settingsRef.current.skipSilence === true;
         const fadeSec = getCrossfadeSeconds(settingsRef.current);
+
+        if (deck.webAudioConnected && deck.analyser && dur > 16 && cur > 2) {
+          if (!analyserBufRef.current || analyserBufRef.current.length !== deck.analyser.fftSize) {
+            analyserBufRef.current = new Uint8Array(deck.analyser.fftSize);
+          }
+          const rms = computeAnalyserRms(deck.analyser, analyserBufRef.current);
+          if (rms > 0.025 && cur < dur - Math.max(fadeSec + 6, 10)) {
+            analyserHeardAudioRef.current = true;
+          }
+          if (
+            skipSilenceOn &&
+            analyserHeardAudioRef.current &&
+            !crossfadeTriggeredRef.current &&
+            !crossfadeInProgressRef.current
+          ) {
+            const outroScanWindow = Math.max(fadeSec + 10, 15);
+            if (dur - cur <= outroScanWindow && dur - cur > fadeSec + 0.35) {
+              if (rms < 0.02) {
+                if (outroSilenceStartAtRef.current === null) {
+                  outroSilenceStartAtRef.current = performance.now();
+                }
+              } else {
+                outroSilenceStartAtRef.current = null;
+              }
+            } else {
+              outroSilenceStartAtRef.current = null;
+            }
+          }
+        }
+
         if (!autoMixOn || dur <= fadeSec + 4) return;
 
         const nextIdx = pickNextIndexRef.current();
         if (nextIdx === null) return;
 
-        const preloadLeadSec = Math.max(12, fadeSec + 8);
+        const preloadLeadSec = skipSilenceOn
+          ? Math.max(18, fadeSec + 14)
+          : Math.max(12, fadeSec + 8);
         // Preload upcoming track ahead of the configured crossfade window
         if (dur - cur <= preloadLeadSec) {
           void preloadNextTrackRef.current(nextIdx, currentIndexRef.current, playSeqRef.current);
         }
 
         if (crossfadeTriggeredRef.current || crossfadeInProgressRef.current) return;
+
+        // With Skip Silence ON: transition early when outro drops into sustained low energy/silence
+        if (
+          skipSilenceOn &&
+          outroSilenceStartAtRef.current !== null &&
+          performance.now() - outroSilenceStartAtRef.current >= 650 &&
+          dur - cur <= Math.max(fadeSec + 10, 15)
+        ) {
+          outroSilenceStartAtRef.current = null;
+          crossfadeTriggeredRef.current = true;
+          executeAutoTransitionRef.current(nextIdx);
+          return;
+        }
 
         // With Auto Mix ON: trigger crossfade slightly before the configured overlap window
         if (dur - cur <= fadeSec + 0.35) {
@@ -2511,6 +2870,7 @@ export function useAudioPlayer(
       const onPause = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
           clearDeckStallWatchdog();
+          outroSilenceStartAtRef.current = null;
           setIsPlaying(false);
         }
       };
@@ -2588,6 +2948,7 @@ export function useAudioPlayer(
       audio.addEventListener('pause', onPause);
       audio.addEventListener('waiting', onWaiting);
       audio.addEventListener('stalled', onStalled);
+      audio.addEventListener('loadeddata', onCanPlay);
       audio.addEventListener('canplay', onCanPlay);
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
@@ -2598,6 +2959,7 @@ export function useAudioPlayer(
         audio.removeEventListener('pause', onPause);
         audio.removeEventListener('waiting', onWaiting);
         audio.removeEventListener('stalled', onStalled);
+        audio.removeEventListener('loadeddata', onCanPlay);
         audio.removeEventListener('canplay', onCanPlay);
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
@@ -2809,89 +3171,8 @@ export function useAudioPlayer(
     if (!nextObj) return;
 
     const pre = preloadedRef.current;
-    const manualFadeMs = getManualCrossfadeMs(settingsRef.current);
-    const activeCurve = getCrossfadeCurve(settingsRef.current);
-    const useCrossfade =
-      isPlayingRef.current &&
-      settingsRef.current.autoMix === true &&
-      manualFadeMs > 0;
 
-    if (useCrossfade) {
-      // If next track happens to be preloaded & ready, use zero-gap dual-deck crossfade
-      if (
-        activeEngineRef.current === 'html5' &&
-        pre &&
-        pre.ready &&
-        pre.nextIndex === nextIdx &&
-        pre.track.id === nextObj.id &&
-        pre.mode === 'html5'
-      ) {
-        executeAutoTransition(nextIdx, manualFadeMs);
-        return;
-      }
-
-      if (activeEngineRef.current === 'html5') {
-        const outgoingId = activeDeckRef.current;
-        const outgoingDeck = getDeck(outgoingId);
-        const incomingId = getStandbyDeckId(outgoingId);
-        clearTransitionTimers();
-        activeDeckRef.current = incomingId;
-        setCurrentIndex(nextIdx);
-
-        if (outgoingDeck && !outgoingDeck.audio.paused) {
-          rampDeckGain(
-            outgoingId,
-            outgoingDeck.level || 1,
-            0,
-            manualFadeMs,
-            'outgoing',
-            () => {
-              clearDeckAudio(outgoingId);
-            },
-            activeCurve
-          );
-          void startTrack(nextObj, 0, false, {
-            crossfadeInMs: manualFadeMs,
-            preserveOutgoingDeckId: outgoingId,
-          });
-        } else {
-          void startTrack(nextObj, 0, false, {
-            crossfadeInMs: Math.min(manualFadeMs, 850),
-          });
-        }
-        return;
-      }
-
-      if (activeEngineRef.current === 'yt' && ytPlayerRef.current) {
-        clearTransitionTimers();
-        const ytStartVol = Math.round(volumeRef.current * 100);
-        const startTime = performance.now();
-        const fadeOutMs = Math.min(manualFadeMs, 900);
-        ytFadeTimerRef.current = window.setInterval(() => {
-          const p = Math.max(0, Math.min(1, (performance.now() - startTime) / fadeOutMs));
-          try {
-            ytPlayerRef.current?.setVolume(
-              Math.round(ytStartVol * evalCrossfadeCurve(p, activeCurve, 'out'))
-            );
-          } catch {
-            // ignore
-          }
-          if (p >= 1) {
-            if (ytFadeTimerRef.current) {
-              window.clearInterval(ytFadeTimerRef.current);
-              ytFadeTimerRef.current = null;
-            }
-            setCurrentIndex(nextIdx);
-            void startTrack(nextObj, 0, false, {
-              crossfadeInMs: fadeOutMs,
-            });
-          }
-        }, 25);
-        return;
-      }
-    }
-
-    // No crossfade (Auto Mix OFF or Crossfade on Skip OFF): instant switch
+    // Manual skip: always switch immediately without Auto Mix crossfade
     if (
       activeEngineRef.current === 'html5' &&
       pre &&
@@ -2910,12 +3191,8 @@ export function useAudioPlayer(
       crossfadeInMs: 0,
     });
   }, [
-    clearDeckAudio,
     clearTransitionTimers,
     executeAutoTransition,
-    getDeck,
-    getStandbyDeckId,
-    rampDeckGain,
     startTrack,
     unlockAudioContext,
   ]);
@@ -2955,54 +3232,13 @@ export function useAudioPlayer(
     const prevObj = q[prevIdx];
     if (!prevObj) return;
 
-    const manualFadeMs = getManualCrossfadeMs(settingsRef.current);
-    const activeCurve = getCrossfadeCurve(settingsRef.current);
-    const useCrossfade =
-      isPlayingRef.current &&
-      settingsRef.current.autoMix === true &&
-      manualFadeMs > 0;
-
-    if (useCrossfade && activeEngineRef.current === 'html5') {
-      const outgoingId = activeDeckRef.current;
-      const outgoingDeck = getDeck(outgoingId);
-      const incomingId = getStandbyDeckId(outgoingId);
-      clearTransitionTimers();
-      activeDeckRef.current = incomingId;
-      setCurrentIndex(prevIdx);
-      if (outgoingDeck && !outgoingDeck.audio.paused) {
-        rampDeckGain(
-          outgoingId,
-          outgoingDeck.level || 1,
-          0,
-          manualFadeMs,
-          'outgoing',
-          () => {
-            clearDeckAudio(outgoingId);
-          },
-          activeCurve
-        );
-        void startTrack(prevObj, 0, false, {
-          crossfadeInMs: manualFadeMs,
-          preserveOutgoingDeckId: outgoingId,
-        });
-      } else {
-        void startTrack(prevObj, 0, false, {
-          crossfadeInMs: Math.min(manualFadeMs, 850),
-        });
-      }
-      return;
-    }
-
     clearTransitionTimers();
     setCurrentIndex(prevIdx);
     void startTrack(prevObj, 0, false, { crossfadeInMs: 0 });
   }, [
-    clearDeckAudio,
     clearTransitionTimers,
     currentTime,
     getDeck,
-    getStandbyDeckId,
-    rampDeckGain,
     startTrack,
     unlockAudioContext,
   ]);
@@ -3126,6 +3362,7 @@ export function useAudioPlayer(
       unlockAudioContext();
       setCurrentTime(seconds);
       crossfadeTriggeredRef.current = false;
+      outroSilenceStartAtRef.current = null;
       if (isEchoingOutRef.current) {
         cancelStopEcho(true);
       }

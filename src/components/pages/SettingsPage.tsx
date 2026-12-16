@@ -97,7 +97,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'playback',
         label: 'Playback',
         keywords:
-          'playback streaming audio quality bitrate download quality auto mix crossfade duration seconds curve transition equalizer eq speed normalization sound level',
+          'playback streaming audio quality bitrate download quality auto mix crossfade duration seconds curve transition skip silence outro intro equalizer eq speed normalization sound level',
         icon: Play,
       },
     ],
@@ -645,233 +645,294 @@ export function SettingsPage({
 
           {/* PLAYBACK SECTION */}
           {effectiveSection === 'playback' && (
-            <section className="divide-y divide-white/[0.06]">
-              {/* Preferred Audio Quality */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                <div>
-                  <p className="text-sm font-medium text-white">Preferred Audio Quality</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Bitrate target for online streaming
-                  </p>
-                </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                  {(['best', 'balanced', 'saver'] as const).map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => onUpdateSettings({ audioQuality: q })}
-                      className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
-                        settings.audioQuality === q
-                          ? 'bg-[#2A2A2A] text-white font-medium'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Preferred Download Quality */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                <div>
-                  <p className="text-sm font-medium text-white">Preferred Download Quality</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Bitrate target when saving and downloading songs for offline playback
-                  </p>
-                </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                  {(['best', 'balanced', 'saver'] as const).map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => onUpdateSettings({ downloadQuality: q })}
-                      className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
-                        (settings.downloadQuality || settings.audioQuality) === q
-                          ? 'bg-[#2A2A2A] text-white font-medium'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {q}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Equalizer Preset */}
-              {onApplyEqPreset && (
-                <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                  <div>
-                    <p className="text-sm font-medium text-white">Equalizer Preset</p>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      5-band EQ profile synced with the miniplayer controls
-                    </p>
+            <div className="flex flex-col gap-6">
+              {/* Playback Quality Sub-Settings */}
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">
+                  Playback Quality
+                </h3>
+                <div className="divide-y divide-white/[0.06]">
+                  {/* Preferred Audio Quality */}
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Preferred Audio Quality
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Bitrate target for online streaming
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                      {(['best', 'balanced', 'saver'] as const).map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => onUpdateSettings({ audioQuality: q })}
+                          className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
+                            settings.audioQuality === q
+                              ? 'bg-[#2A2A2A] text-white font-medium'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                  <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
-                    {(
-                      Object.keys(EQ_PRESETS) as Array<Exclude<EqPresetId, 'custom'>>
-                    ).map((id) => (
-                      <button
-                        key={id}
-                        type="button"
-                        onClick={() => onApplyEqPreset(id)}
-                        className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                          eqPreset === id
-                            ? 'bg-[#2A2A2A] text-white font-medium'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {EQ_PRESETS[id].label}
-                      </button>
-                    ))}
+
+                  {/* Preferred Download Quality */}
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Preferred Download Quality
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Bitrate target when saving and downloading songs for offline playback
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                      {(['best', 'balanced', 'saver'] as const).map((q) => (
+                        <button
+                          key={q}
+                          type="button"
+                          onClick={() => onUpdateSettings({ downloadQuality: q })}
+                          className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
+                            (settings.downloadQuality || settings.audioQuality) === q
+                              ? 'bg-[#2A2A2A] text-white font-medium'
+                              : 'text-zinc-400 hover:text-white'
+                          }`}
+                        >
+                          {q}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Equalizer Preset */}
+                  {onApplyEqPreset && (
+                    <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                      <div>
+                        <p className="text-sm font-medium text-white">
+                          Equalizer Preset
+                        </p>
+                        <p className="text-xs text-zinc-400 mt-0.5">
+                          5-band EQ profile synced with the miniplayer controls
+                        </p>
+                      </div>
+                      <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
+                        {(
+                          Object.keys(EQ_PRESETS) as Array<Exclude<EqPresetId, 'custom'>>
+                        ).map((id) => (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() => onApplyEqPreset(id)}
+                            className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                              eqPreset === id
+                                ? 'bg-[#2A2A2A] text-white font-medium'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {EQ_PRESETS[id].label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Playback Speed */}
+                  {onSetPlaybackRate && (
+                    <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
+                      <div>
+                        <p className="text-sm font-medium text-white">
+                          Playback Speed
+                        </p>
+                        <p className="text-xs text-zinc-400 mt-0.5">
+                          Default tempo multiplier for active playback
+                        </p>
+                      </div>
+                      <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
+                        {PLAYBACK_SPEED_OPTIONS.map((rate) => (
+                          <button
+                            key={rate}
+                            type="button"
+                            onClick={() => onSetPlaybackRate(rate)}
+                            className={`px-3 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                              Math.abs(playbackRate - rate) < 0.01
+                                ? 'bg-[#2A2A2A] text-white font-medium'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {rate}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Auto Mix Sub-Settings */}
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">Auto Mix</h3>
+                <div className="divide-y divide-white/[0.06]">
+                  {/* Enable Auto Mix */}
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Enable Auto Mix
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Crossfade smoothly between tracks instead of hard cuts
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.autoMix ?? false}
+                      label="Toggle Auto Mix"
+                      onToggle={() =>
+                        onUpdateSettings({ autoMix: !(settings.autoMix ?? false) })
+                      }
+                    />
+                  </div>
+
+                  {/* Crossfade Duration */}
+                  <div
+                    className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
+                      settings.autoMix ? 'opacity-100' : 'opacity-55'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Crossfade Duration
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Overlap length between outgoing and incoming songs
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
+                      {CROSSFADE_DURATION_OPTIONS.map((sec) => {
+                        const currentSec = settings.crossfadeSeconds ?? 4;
+                        const active = Math.abs(currentSec - sec) < 0.1;
+                        return (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() =>
+                              onUpdateSettings({
+                                autoMix: true,
+                                crossfadeSeconds: sec,
+                              })
+                            }
+                            className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2A2A2A] text-white font-medium'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {sec}s
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Transition Curve */}
+                  <div
+                    className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
+                      settings.autoMix ? 'opacity-100' : 'opacity-55'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Transition Curve
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Volume blend shape during song transitions
+                      </p>
+                    </div>
+                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
+                      {CROSSFADE_CURVE_OPTIONS.map((curve) => {
+                        const active =
+                          (settings.crossfadeCurve || 'equal_power') === curve.id;
+                        return (
+                          <button
+                            key={curve.id}
+                            type="button"
+                            onClick={() =>
+                              onUpdateSettings({
+                                autoMix: true,
+                                crossfadeCurve: curve.id,
+                              })
+                            }
+                            className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#2A2A2A] text-white font-medium'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {curve.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Skip Silence */}
+                  <div
+                    className={`px-1 py-4 flex items-center justify-between gap-4 transition-opacity ${
+                      settings.autoMix ? 'opacity-100' : 'opacity-55'
+                    }`}
+                  >
+                    <div>
+                      <p className="text-sm font-medium text-white">Skip Silence</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Start the next song before quiet outros end and skip silent intros in Auto Mix
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.skipSilence ?? false}
+                      label="Toggle Skip Silence"
+                      onToggle={() => {
+                        const nextSkip = !(settings.skipSilence ?? false);
+                        onUpdateSettings({
+                          ...(nextSkip ? { autoMix: true } : {}),
+                          skipSilence: nextSkip,
+                        });
+                      }}
+                    />
                   </div>
                 </div>
-              )}
+              </section>
 
-              {/* Playback Speed */}
-              {onSetPlaybackRate && (
-                <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                  <div>
-                    <p className="text-sm font-medium text-white">Playback Speed</p>
-                    <p className="text-xs text-zinc-400 mt-0.5">
-                      Default tempo multiplier for active playback
-                    </p>
+              {/* Audio Settings Sub-Settings */}
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">
+                  Audio Settings
+                </h3>
+                <div className="divide-y divide-white/[0.06]">
+                  {/* Audio Normalization */}
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">
+                        Audio Normalization
+                      </p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Will normalize sound level for all songs
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.audioNormalization ?? true}
+                      label="Toggle Audio Normalization"
+                      onToggle={() =>
+                        onUpdateSettings({
+                          audioNormalization: !(settings.audioNormalization ?? true),
+                        })
+                      }
+                    />
                   </div>
-                  <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                    {PLAYBACK_SPEED_OPTIONS.map((rate) => (
-                      <button
-                        key={rate}
-                        type="button"
-                        onClick={() => onSetPlaybackRate(rate)}
-                        className={`px-3 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                          Math.abs(playbackRate - rate) < 0.01
-                            ? 'bg-[#2A2A2A] text-white font-medium'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {rate}x
-                      </button>
-                    ))}
-                  </div>
                 </div>
-              )}
-
-              {/* Auto Mix */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-white">Auto Mix</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Crossfade smoothly between tracks instead of hard cuts
-                  </p>
-                </div>
-                <ToggleSwitch
-                  checked={settings.autoMix ?? false}
-                  label="Toggle Auto Mix"
-                  onToggle={() =>
-                    onUpdateSettings({ autoMix: !(settings.autoMix ?? false) })
-                  }
-                />
-              </div>
-
-              {/* Crossfade Duration */}
-              <div
-                className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
-                  settings.autoMix ? 'opacity-100' : 'opacity-55'
-                }`}
-              >
-                <div>
-                  <p className="text-sm font-medium text-white">Crossfade Duration</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Overlap length between outgoing and incoming songs
-                  </p>
-                </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
-                  {CROSSFADE_DURATION_OPTIONS.map((sec) => {
-                    const currentSec = settings.crossfadeSeconds ?? 4;
-                    const active = Math.abs(currentSec - sec) < 0.1;
-                    return (
-                      <button
-                        key={sec}
-                        type="button"
-                        onClick={() =>
-                          onUpdateSettings({
-                            autoMix: true,
-                            crossfadeSeconds: sec,
-                          })
-                        }
-                        className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2A2A2A] text-white font-medium'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {sec}s
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Transition Curve */}
-              <div
-                className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
-                  settings.autoMix ? 'opacity-100' : 'opacity-55'
-                }`}
-              >
-                <div>
-                  <p className="text-sm font-medium text-white">Transition Curve</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Volume blend shape during song transitions
-                  </p>
-                </div>
-                <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
-                  {CROSSFADE_CURVE_OPTIONS.map((curve) => {
-                    const active =
-                      (settings.crossfadeCurve || 'equal_power') === curve.id;
-                    return (
-                      <button
-                        key={curve.id}
-                        type="button"
-                        onClick={() =>
-                          onUpdateSettings({
-                            autoMix: true,
-                            crossfadeCurve: curve.id,
-                          })
-                        }
-                        className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#2A2A2A] text-white font-medium'
-                            : 'text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {curve.label}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-
-
-              {/* Audio Normalization */}
-              <div className="px-1 py-4 flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-white">Audio Normalization</p>
-                  <p className="text-xs text-zinc-400 mt-0.5">
-                    Will normalize sound level for all songs
-                  </p>
-                </div>
-                <ToggleSwitch
-                  checked={settings.audioNormalization ?? true}
-                  label="Toggle Audio Normalization"
-                  onToggle={() =>
-                    onUpdateSettings({
-                      audioNormalization: !(settings.audioNormalization ?? true),
-                    })
-                  }
-                />
-              </div>
-            </section>
+              </section>
+            </div>
           )}
 
           {/* APPEARANCE SECTION */}

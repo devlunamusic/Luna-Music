@@ -3,8 +3,10 @@ import { getArtistImage } from '../lib/apiClient';
 import {
   deriveArtistCacheKey,
   getArtworkFromMemory,
+  isEffectiveOfflineState,
   readCachedArtistImageUrl,
   saveCachedArtistImageUrl,
+  subscribeEffectiveOfflineState,
 } from '../lib/vaultBridge';
 import { cleanArtistLookupName, upgradeAvatarUrl } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
@@ -44,15 +46,24 @@ export function ArtistAvatar({
   const normalizedFallback = fallbackSrc ? upgradeAvatarUrl(fallbackSrc) : '';
   const cacheIdentity = cleanArtist.toLowerCase();
 
+  const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => isEffectiveOfflineState());
+
+  useEffect(() => {
+    setIsOfflineMode(isEffectiveOfflineState());
+    return subscribeEffectiveOfflineState(setIsOfflineMode);
+  }, []);
+
   const [avatarUrl, setAvatarUrl] = useState<string>(() => {
-    if (artistCacheKey) {
+    if (isOfflineMode && artistCacheKey) {
       const mem = getArtworkFromMemory(artistCacheKey);
       if (mem) return mem;
     }
     const existing = cacheIdentity ? artistCache.get(cacheIdentity) : undefined;
-    if (existing?.url) return existing.url;
+    if (existing?.url && (isOfflineMode || !existing.url.startsWith('data:'))) {
+      return existing.url;
+    }
     if (normalizedPreferred) return normalizedPreferred;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false && normalizedFallback) {
+    if (isOfflineMode && normalizedFallback) {
       return normalizedFallback;
     }
     return '';
@@ -64,49 +75,49 @@ export function ArtistAvatar({
       return;
     }
 
-    if (artistCacheKey) {
+    if (isOfflineMode && artistCacheKey) {
       const mem = getArtworkFromMemory(artistCacheKey);
       if (mem) {
-        artistCache.set(cacheIdentity, { url: mem, authoritative: true });
         setAvatarUrl(mem);
         return;
       }
     }
 
     const existing = artistCache.get(cacheIdentity);
-    if (existing?.url && existing.authoritative) {
-      setAvatarUrl(existing.url);
+    const usableExisting =
+      existing && (isOfflineMode || !existing.url.startsWith('data:')) ? existing : undefined;
+
+    if (usableExisting?.url && usableExisting.authoritative) {
+      setAvatarUrl(usableExisting.url);
       return;
     }
 
     if (normalizedPreferred) {
       artistCache.set(cacheIdentity, { url: normalizedPreferred, authoritative: true });
       setAvatarUrl(normalizedPreferred);
-    } else if (existing?.url) {
-      setAvatarUrl(existing.url);
+    } else if (usableExisting?.url) {
+      setAvatarUrl(usableExisting.url);
     } else {
       setAvatarUrl('');
     }
 
     let active = true;
     void (async () => {
-      const offlineImg = await readCachedArtistImageUrl(cleanArtist);
-      if (!active) return;
-      if (offlineImg) {
-        artistCache.set(cacheIdentity, { url: offlineImg, authoritative: true });
-        setAvatarUrl(offlineImg);
-        return;
-      }
-
-      if (normalizedPreferred) {
-        if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-          void saveCachedArtistImageUrl(cleanArtist, normalizedPreferred);
+      if (isOfflineMode) {
+        const offlineImg = await readCachedArtistImageUrl(cleanArtist);
+        if (!active) return;
+        if (offlineImg) {
+          setAvatarUrl(offlineImg);
+          return;
+        }
+        if (!normalizedPreferred && normalizedFallback) {
+          setAvatarUrl(normalizedFallback);
         }
         return;
       }
 
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        if (normalizedFallback) setAvatarUrl(normalizedFallback);
+      if (normalizedPreferred) {
+        void saveCachedArtistImageUrl(cleanArtist, normalizedPreferred);
         return;
       }
 
@@ -134,7 +145,7 @@ export function ArtistAvatar({
     return () => {
       active = false;
     };
-  }, [artistCacheKey, cacheIdentity, cleanArtist, normalizedFallback, normalizedPreferred]);
+  }, [artistCacheKey, cacheIdentity, cleanArtist, isOfflineMode, normalizedFallback, normalizedPreferred]);
 
   return (
     <ArtworkImage
