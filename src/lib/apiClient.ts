@@ -322,17 +322,8 @@ export async function getApiStatus(): Promise<ApiStatus> {
   };
 }
 
-/**
- * Searches for music (prioritizing audio tracks first)
- */
-function sortAudioFirst(tracks: Track[]): Track[] {
-  const rank = (t: Track) => (t.isAudio === true ? 0 : t.isAudio === false ? 2 : 1);
-  return [...tracks].sort((a, b) => rank(a) - rank(b));
-}
-
-function filterAudioPreference(tracks: Track[], filter: string): Track[] {
-  if (filter === 'videos') return tracks;
-  return sortAudioFirst(tracks);
+function filterAudioPreference(tracks: Track[], _filter: string): Track[] {
+  return tracks;
 }
 
 export async function searchMusic(
@@ -477,7 +468,7 @@ export async function searchMusic(
           .filter((t): t is Track => t !== null);
 
         if (tracks.length > 0 || artists.length > 0) {
-          return { tracks: sortAudioFirst(tracks), playlists: [], artists };
+          return { tracks, playlists: [], artists };
         }
       }
     } catch {
@@ -664,7 +655,7 @@ export async function getArtistDetails(
     bannerUrl: bannerUrl || thumbnail || topTracks[0]?.thumbnail || '',
     description,
     subscriberText,
-    topTracks: sortAudioFirst(topTracks).slice(0, 30),
+    topTracks: topTracks.slice(0, 30),
     albums: [],
     playlists: [],
     relatedArtists: [],
@@ -1116,78 +1107,8 @@ async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   }
 }
 
-const BROWSER_AUDIO_SONG_ID_CACHE = new Map<string, string>();
-
-function stripVideoTitleTags(raw: string): string {
-  return raw
-    .replace(/\((official\s*(music\s*)?video|music\s*video|lyric\s*video|official\s*visualizer|visualizer|official\s*audio|audio|lyrics|4k|hd)\)/gi, ' ')
-    .replace(/\[(official\s*(music\s*)?video|music\s*video|lyric\s*video|official\s*visualizer|visualizer|official\s*audio|audio|lyrics|4k|hd)\]/gi, ' ')
-    .replace(/\|\s*(official\s*(music\s*)?video|music\s*video)\b/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function hasVideoTitleMarker(raw?: string): boolean {
-  if (!raw) return false;
-  return /(official\s*(music\s*)?video|music\s*video|lyric\s*video|visualizer)/i.test(raw);
-}
-
-function normalizeAudioCmp(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
-  if (!track?.id) return '';
-  if (track.isAudio === true) return track.id;
-  if (track.isAudio !== false && !hasVideoTitleMarker(track.title)) {
-    return track.id;
-  }
-  const cached = BROWSER_AUDIO_SONG_ID_CACHE.get(track.id);
-  if (cached) return cached;
-
-  const cleanTitle = stripVideoTitleTags(track.title || '');
-  if (!cleanTitle || /^untitled/i.test(cleanTitle)) {
-    return track.id;
-  }
-  const cleanedArtist = cleanArtistLookupName(track.artist || '');
-  const cleanArtist =
-    cleanedArtist && !/^(unknown artist|artist)$/i.test(cleanedArtist)
-      ? cleanedArtist
-      : '';
-  const query = cleanArtist ? `${cleanTitle} ${cleanArtist}` : cleanTitle;
-
-  try {
-    const res = await searchMusic(query, 'songs', AbortSignal.timeout(800));
-    const normTitle = normalizeAudioCmp(cleanTitle);
-    const titleWords = normTitle.split(' ').filter(Boolean);
-    const artistWords = normalizeAudioCmp(cleanArtist)
-      .split(' ')
-      .filter((w) => w.length >= 2);
-    const best = res.tracks.find((c) => {
-      if (!c.id || c.id === track.id || c.isAudio === false) return false;
-      const ct = normalizeAudioCmp(stripVideoTitleTags(c.title));
-      if (!ct) return false;
-      const titleMatch =
-        ct === normTitle ||
-        (titleWords.length >= 2 && (ct.includes(normTitle) || normTitle.includes(ct)));
-      if (!titleMatch) return false;
-      if (artistWords.length === 0) return true;
-      const combined = `${normalizeAudioCmp(c.artist)} ${ct}`;
-      return artistWords.some((w) => combined.includes(w));
-    });
-    const chosen = best?.id || track.id;
-    if (BROWSER_AUDIO_SONG_ID_CACHE.size >= 512) {
-      BROWSER_AUDIO_SONG_ID_CACHE.clear();
-    }
-    BROWSER_AUDIO_SONG_ID_CACHE.set(track.id, chosen);
-    return chosen;
-  } catch {
-    return track.id;
-  }
+  return track?.id || '';
 }
 
 export interface StreamInfoResult {

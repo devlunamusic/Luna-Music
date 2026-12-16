@@ -3,8 +3,6 @@ import {
   getStreamAudioBlob,
   getStreamInfo,
   prewarmStreamInfo,
-  resolveBrowserAudioSongId,
-  searchMusic,
 } from '../lib/apiClient';
 import {
   fetchNativeStreamBlob,
@@ -1726,11 +1724,7 @@ export function useAudioPlayer(
   recoveryFnRef.current = recoverOnlinePlayback;
 
   const resolveAudioTrackId = useCallback(async (track: Track): Promise<string> => {
-    // On Tauri desktop, Rust's resolve_official_audio_id_cached handles MV -> official audio swap cleanly in-process.
-    if (isTauriRuntime()) {
-      return track.id;
-    }
-    return resolveBrowserAudioSongId(track);
+    return track.id;
   }, []);
 
   resolveAudioTrackIdRef.current = resolveAudioTrackId;

@@ -1622,7 +1622,13 @@ async function resolveNewpipeStreamUncached(
           playabilityStatus?: { status?: string; reason?: string };
           videoDetails?: { title?: string; author?: string; lengthSeconds?: string };
           streamingData?: {
-            adaptiveFormats?: Array<{ url?: string; mimeType?: string; bitrate?: number; itag?: number }>;
+            adaptiveFormats?: Array<{
+              url?: string;
+              mimeType?: string;
+              bitrate?: number;
+              itag?: number;
+              audioTrack?: { audioIsDefault?: boolean; displayName?: string };
+            }>;
           };
         };
         if (pj.playabilityStatus?.status === 'LOGIN_REQUIRED') {
@@ -1652,6 +1658,20 @@ async function resolveNewpipeStreamUncached(
             return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
           })
           .sort((a, b) => {
+            const rankTrack = (at?: { audioIsDefault?: boolean; displayName?: string }): number => {
+              if (!at) return 0;
+              const disp = (at.displayName || '').toLowerCase();
+              const isDescriptive = disp.includes('descriptive') || disp.includes('description');
+              const isDubbed = disp.includes('dubbed') || disp.includes('auto-dubbed');
+              const isOriginal = disp.includes('original');
+              if (at.audioIsDefault && !isDescriptive && !isDubbed) return 0;
+              if (isOriginal && !isDescriptive && !isDubbed) return 1;
+              if (!isDescriptive && !isDubbed) return 2;
+              if (isDubbed && !isDescriptive) return 3;
+              return 4;
+            };
+            const rankDiff = rankTrack(a.audioTrack) - rankTrack(b.audioTrack);
+            if (rankDiff !== 0) return rankDiff;
             const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
             const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
             if (isMp4A !== isMp4B) return isMp4B ? 1 : -1;

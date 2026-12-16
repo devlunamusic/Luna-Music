@@ -1,4 +1,4 @@
-import { Check, Heart, MoreVertical, Pause, Play, Plus, RefreshCw, WifiOff } from 'lucide-react';
+import { Check, Heart, MoreVertical, Pause, Play, Plus, WifiOff } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { prewarmStreamInfo, scheduleHoverPrewarmStreamInfo } from '../../lib/apiClient';
 import type {
@@ -129,12 +129,12 @@ function PlaylistCollectionRow({
             onClick={() => {
               if (!drag.wasDragged()) onOpenRemotePlaylist(pl);
             }}
-            className="group w-[184px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
+            className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
           >
             <ArtworkImage
               src={pl.thumbnail}
               alt={pl.title}
-              className="w-[170px] h-[170px] rounded-lg pointer-events-none"
+              className="w-[183px] h-[183px] rounded-lg pointer-events-none"
               monochrome={monochromeArtwork}
             />
             <div className="min-w-0 px-0.5">
@@ -257,7 +257,7 @@ export function HomePage({
         </div>
 
         {menuOpen && (
-          <div className="absolute right-1 top-12 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-2xl p-1.5">
+          <div className="absolute right-1 top-12 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-lg p-1.5">
             <button
               type="button"
               onClick={() => {
@@ -322,7 +322,18 @@ export function HomePage({
   };
 
   return (
-    <div className="w-full px-5 lg:px-7 py-4 flex flex-col gap-7">
+    <div className="relative w-full">
+      {/* Top-of-page White-to-Black Ambient Gradient (only visible at the upper part of the page) */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-x-0 top-0 h-80 ${
+          monochromeArtwork
+            ? 'bg-gradient-to-b from-[#232323] via-[#171717]/80 to-transparent'
+            : 'bg-gradient-to-b from-white/25 via-white/[0.08] to-transparent'
+        }`}
+      />
+
+      <div className="relative z-10 w-full px-5 lg:px-7 py-4 flex flex-col gap-7">
       {isOffline && (
         <div className="px-3.5 py-2 rounded-xl bg-[#181818] border border-white/[0.06] flex items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-zinc-300 min-w-0">
@@ -348,40 +359,22 @@ export function HomePage({
       {/* Top Tracks — Compact 3-Column Grid */}
       <section className="flex flex-col gap-2.5 pt-1">
         {isOffline || loading ? (
-          <>
-            <div className="flex items-center justify-between h-9">
-              <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
-              {!isOffline && (
-                <div className="h-8 w-20 bg-[#1C1C1C] rounded animate-pulse" />
-              )}
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-2">
-              {Array.from({ length: 9 }).map((_, i) => (
-                <div
-                  key={i}
-                  className="h-14 rounded-lg bg-[#1A1A1A] animate-pulse"
-                />
+          <div aria-hidden="true" className="flex flex-col gap-2.5">
+            <div className="h-8" />
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
+              {Array.from({ length: 15 }).map((_, i) => (
+                <div key={i} className="h-14" />
               ))}
             </div>
-          </>
+          </div>
         ) : (
           <>
-            <div className="flex items-center justify-between">
-              <h2
-                className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
-                style={{ fontFamily: 'var(--font-display)' }}
-              >
-                For You
-              </h2>
-              <button
-                type="button"
-                onClick={onRefresh}
-                className="h-8 px-3 rounded border border-zinc-800 bg-[#1A1A1A] text-xs text-zinc-300 hover:text-white hover:border-zinc-600 flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>Refresh</span>
-              </button>
-            </div>
+            <h2
+              className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              For You
+            </h2>
 
             {error ? (
               <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
@@ -419,8 +412,8 @@ export function HomePage({
             <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
             <div className="flex gap-1.5 overflow-hidden">
               {Array.from({ length: 8 }).map((_, i) => (
-                <div key={i} className="w-[184px] shrink-0 flex flex-col gap-1.5 p-1.5">
-                  <div className="w-[170px] h-[170px] rounded-lg bg-[#1C1C1C] animate-pulse" />
+                <div key={i} className="w-[197px] shrink-0 flex flex-col gap-1.5 p-1.5">
+                  <div className="w-[183px] h-[183px] rounded-lg bg-[#1C1C1C] animate-pulse" />
                   <div className="h-3.5 w-32 bg-[#1C1C1C] rounded animate-pulse mt-0.5" />
                   <div className="h-3 w-20 bg-[#1C1C1C] rounded animate-pulse" />
                 </div>
@@ -441,127 +434,48 @@ export function HomePage({
             <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain touch-pan-x touch-pan-y no-scrollbar select-none">
             {forYouTracks.map((track) => {
               const isCurrent = track.id === currentTrackId;
-              const likedEntry = likedMap.get(track.id);
-              const isLiked = Boolean(likedEntry);
-              const menuKey = `foryou_card:${track.id}`;
-              const menuOpen = openMenuId === menuKey;
 
               return (
-                <div
+                <button
                   key={track.id}
-                  className="group relative w-[184px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors flex flex-col gap-1.5"
+                  type="button"
+                  onMouseEnter={() => {
+                    if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                  }}
+                  onPointerDown={() => {
+                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                  }}
+                  onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
+                  className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
                 >
-                  <button
-                    type="button"
-                    onMouseEnter={() => {
-                      if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }}
-                    onPointerDown={() => {
-                      if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }}
-                    onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
-                    className="group/card relative w-[170px] h-[170px] rounded-lg overflow-hidden shrink-0 cursor-pointer block text-left"
-                  >
-                      <ArtworkImage
-                        src={track.thumbnail}
-                        trackId={track.id}
-                        alt={track.title}
-                        className="w-[170px] h-[170px]"
-                        monochrome={monochromeArtwork}
-                      />
-                      <span
-                        className={`absolute inset-0 bg-black/55 flex items-center justify-center transition-opacity ${
-                          isCurrent ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100'
-                        }`}
-                      >
-                        {isCurrent && isPlaying ? (
-                          <Pause className="w-8 h-8 text-white" fill="currentColor" />
-                        ) : (
-                          <Play className="w-8 h-8 text-white ml-0.5" fill="currentColor" />
-                        )}
-                      </span>
-                    </button>
-
-                    <div className="min-w-0 px-0.5 flex items-start justify-between gap-1">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium text-white truncate">{track.title}</p>
-                        <p className="text-[11px] text-[#9E9E9E] truncate mt-0.5">{track.artist}</p>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setOpenMenuId(menuOpen ? null : menuKey)}
-                        aria-label={`Track options for ${track.title}`}
-                        className="w-6 h-6 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white shrink-0 cursor-pointer"
-                      >
-                        <MoreVertical className="w-4 h-4" />
-                      </button>
-                    </div>
-
-                    {menuOpen && (
-                      <div className="absolute right-2 top-28 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-2xl p-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onToggleLike(track);
-                            setOpenMenuId(null);
-                          }}
-                          className="w-full text-left px-2.5 py-2 rounded text-xs text-white hover:bg-[#262626] flex items-center gap-2 cursor-pointer"
-                        >
-                          <Heart className="w-3.5 h-3.5" fill={isLiked ? 'currentColor' : 'none'} />
-                          <span>{isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}</span>
-                        </button>
-
-                        <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-zinc-800 mt-1">
-                          Add to Playlist
-                        </p>
-                        {!isLoggedIn ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenuId(null);
-                              onOpenAuth?.();
-                            }}
-                            className="w-full text-left px-2.5 py-1.5 rounded text-xs text-white hover:bg-[#262626] cursor-pointer"
-                          >
-                            Sign in to use playlists
-                          </button>
-                        ) : userPlaylists.length === 0 ? (
-                          <p className="px-2.5 py-1.5 text-xs text-zinc-400">No playlists yet</p>
-                        ) : (
-                          userPlaylists.map((pl) => {
-                            const already = pl.tracks.some((t) => t.id === track.id);
-                            const feedbackKey = `${menuKey}:${pl.id}`;
-                            return (
-                              <button
-                                key={pl.id}
-                                type="button"
-                                onClick={() => {
-                                  onAddToPlaylist(pl.id, track);
-                                  setAddedFeedback(feedbackKey);
-                                  window.setTimeout(() => {
-                                    setAddedFeedback(null);
-                                    setOpenMenuId(null);
-                                  }, 400);
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded text-xs text-zinc-200 hover:bg-[#262626] flex items-center justify-between cursor-pointer"
-                              >
-                                <span className="truncate flex items-center gap-1.5">
-                                  <Plus className="w-3 h-3 text-zinc-400" />
-                                  {pl.name}
-                                </span>
-                                {(already || addedFeedback === feedbackKey) && (
-                                  <Check className="w-3.5 h-3.5 text-white shrink-0" />
-                                )}
-                              </button>
-                            );
-                          })
-                        )}
-                      </div>
-                    )}
+                  <div className="group/card relative w-[183px] h-[183px] rounded-lg overflow-hidden shrink-0">
+                    <ArtworkImage
+                      src={track.thumbnail}
+                      trackId={track.id}
+                      alt={track.title}
+                      className="w-[183px] h-[183px]"
+                      monochrome={monochromeArtwork}
+                    />
+                    <span
+                      className={`absolute inset-0 bg-black/55 flex items-center justify-center transition-opacity ${
+                        isCurrent ? 'opacity-100' : 'opacity-0 group-hover/card:opacity-100 group-hover:opacity-100'
+                      }`}
+                    >
+                      {isCurrent && isPlaying ? (
+                        <Pause className="w-8 h-8 text-white" fill="currentColor" />
+                      ) : (
+                        <Play className="w-8 h-8 text-white ml-0.5" fill="currentColor" />
+                      )}
+                    </span>
                   </div>
-                );
-              })}
+
+                  <div className="min-w-0 px-0.5 w-full">
+                    <p className="text-[13px] font-medium text-white truncate">{track.title}</p>
+                    <p className="text-[11px] text-[#9E9E9E] truncate mt-0.5">{track.artist}</p>
+                  </div>
+                </button>
+              );
+            })}
               </div>
           </section>
         )
@@ -575,8 +489,8 @@ export function HomePage({
               <div className="h-7 w-44 bg-[#1C1C1C] rounded animate-pulse" />
               <div className="flex gap-1.5 overflow-hidden">
                 {Array.from({ length: 8 }).map((__, i) => (
-                  <div key={i} className="w-[184px] shrink-0 flex flex-col gap-1.5 p-1.5">
-                    <div className="w-[170px] h-[170px] rounded-lg bg-[#1C1C1C] animate-pulse" />
+                  <div key={i} className="w-[197px] shrink-0 flex flex-col gap-1.5 p-1.5">
+                    <div className="w-[183px] h-[183px] rounded-lg bg-[#1C1C1C] animate-pulse" />
                     <div className="h-3 w-28 bg-[#1C1C1C] rounded animate-pulse" />
                   </div>
                 ))}
@@ -597,6 +511,7 @@ export function HomePage({
           />
         ))
       )}
+      </div>
     </div>
   );
 }

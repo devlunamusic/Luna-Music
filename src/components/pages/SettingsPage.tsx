@@ -1,11 +1,7 @@
 import {
-  Check,
   CheckCircle2,
-  Copy,
   Database,
   Download,
-  Folder,
-  HardDrive,
   Info,
   Loader2,
   Palette,
@@ -112,7 +108,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'appearance',
         label: 'Appearance',
         keywords:
-          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual liquid glass ios 28 transparent',
+          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual',
         icon: Palette,
       },
     ],
@@ -188,7 +184,7 @@ export function SettingsPage({
   vaultStats,
   apiStatus: _apiStatus,
   onRefreshStats,
-  onVerifyVault,
+  onVerifyVault: _onVerifyVault,
   onPurgeCache,
   onRemoveDownloads,
   user,
@@ -215,8 +211,6 @@ export function SettingsPage({
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [verifyResult, setVerifyResult] = useState<string | null>(null);
-  const [confirmPurge, setConfirmPurge] = useState(false);
-  const [purging, setPurging] = useState(false);
   const [confirmRemoveDownloads, setConfirmRemoveDownloads] = useState(false);
   const [removingDownloads, setRemovingDownloads] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -225,8 +219,6 @@ export function SettingsPage({
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
-  const [copiedPath, setCopiedPath] = useState(false);
-  const [vaultPanelOpen, setVaultPanelOpen] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
   const desktopRuntime = isTauriRuntime();
 
@@ -257,27 +249,6 @@ export function SettingsPage({
     if (flat.some((item) => item.id === activeSection)) return activeSection;
     return flat[0]?.id ?? activeSection;
   }, [activeSection, filteredNavGroups, normalizedQuery]);
-
-  const handleVerify = async () => {
-    const res = await onVerifyVault();
-    setVerifyResult(
-      res.ok
-        ? `AES-256-GCM encryption & auth tag verified (${res.latencyMs} ms)`
-        : 'Vault integrity verification failed'
-    );
-    onRefreshStats();
-  };
-
-  const handlePurge = async () => {
-    setPurging(true);
-    try {
-      await onPurgeCache();
-      setConfirmPurge(false);
-      setVerifyResult('Encrypted local vault purged.');
-    } finally {
-      setPurging(false);
-    }
-  };
 
   const handleRemoveDownloads = async () => {
     setRemovingDownloads(true);
@@ -345,24 +316,10 @@ export function SettingsPage({
   const totalBytesFormatted = formatBytes(totalBytes);
   const [totalNumberPart, totalUnitPart = ''] = totalBytesFormatted.split(' ');
   const cachedTracksCount = vaultStats?.cached_tracks ?? 0;
-  const cachedArtworkCount = vaultStats?.cached_artwork ?? 0;
-  const cachedLyricsCount = vaultStats?.cached_lyrics ?? 0;
   const audioSharePercent =
     totalBytes > 0 ? Math.round((audioBytes / totalBytes) * 100) : 0;
   const metaSharePercent =
     totalBytes > 0 ? Math.max(0, 100 - audioSharePercent) : 0;
-
-  const handleCopyVaultPath = async () => {
-    const path = vaultStats?.vault_path;
-    if (!path || !navigator.clipboard) return;
-    try {
-      await navigator.clipboard.writeText(path);
-      setCopiedPath(true);
-      setTimeout(() => setCopiedPath(false), 1800);
-    } catch {
-      // ignore clipboard errors
-    }
-  };
 
   const meta = SECTION_META[effectiveSection];
 
@@ -485,8 +442,18 @@ export function SettingsPage({
       </aside>
 
       {/* Right Scrollable Settings Panel */}
-      <div className="flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar px-6 py-5 lg:px-7 lg:py-6">
-        <div className="w-full flex flex-col gap-6">
+      <div className="relative flex-1 min-w-0 h-full overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar">
+        {/* Top-of-page White-to-Black Ambient Gradient matching HomePage */}
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-x-0 top-0 h-80 ${
+            settings.monochromeArtwork
+              ? 'bg-gradient-to-b from-[#232323] via-[#171717]/80 to-transparent'
+              : 'bg-gradient-to-b from-white/25 via-white/[0.08] to-transparent'
+          }`}
+        />
+
+        <div className="relative z-10 w-full flex flex-col gap-6 px-6 py-5 lg:px-7 lg:py-6">
           <div className="flex items-center justify-between gap-4">
             <h1
               className="text-2xl font-semibold text-white tracking-tight"
@@ -921,32 +888,6 @@ export function SettingsPage({
                   </div>
                 </div>
               </section>
-
-              {/* Liquid Glass Style Sub-Settings */}
-              <section className="flex flex-col gap-1">
-                <h3 className="text-sm font-semibold text-white px-1">
-                  Liquid Glass Style
-                </h3>
-                <div className="divide-y divide-white/[0.06]">
-                  <div className="px-1 py-4 flex items-center justify-between gap-4">
-                    <div>
-                      <p className="text-sm font-medium text-white">Liquid Glass for Miniplayer</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        Enable transparent iOS 28 liquid glass aesthetic with backdrop blur and specular highlights for the miniplayer
-                      </p>
-                    </div>
-                    <ToggleSwitch
-                      checked={settings.liquidGlassMiniplayer ?? false}
-                      label="Toggle Liquid Glass for Miniplayer"
-                      onToggle={() =>
-                        onUpdateSettings({
-                          liquidGlassMiniplayer: !(settings.liquidGlassMiniplayer ?? false),
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-              </section>
             </div>
           )}
 
@@ -998,22 +939,7 @@ export function SettingsPage({
 
               {/* Downloads Group */}
               <section className="flex flex-col gap-1">
-                <div className="flex items-center justify-between px-1">
-                  <h3 className="text-sm font-semibold text-white">Downloads</h3>
-                  <button
-                    type="button"
-                    onClick={() => setVaultPanelOpen((v) => !v)}
-                    title="Inspect local encrypted vault folder"
-                    aria-label="Inspect local encrypted vault folder"
-                    className={`p-1 rounded-md transition-colors cursor-pointer ${
-                      vaultPanelOpen
-                        ? 'text-white bg-white/10'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    <Folder className="w-4 h-4" />
-                  </button>
-                </div>
+                <h3 className="text-sm font-semibold text-white px-1">Downloads</h3>
 
                 <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
@@ -1120,22 +1046,7 @@ export function SettingsPage({
 
               {/* Cache Group */}
               <section className="flex flex-col gap-1">
-                <div className="flex items-center justify-between px-1">
-                  <h3 className="text-sm font-semibold text-white">Cache</h3>
-                  <button
-                    type="button"
-                    onClick={() => setVaultPanelOpen((v) => !v)}
-                    title="Inspect local cache path & integrity"
-                    aria-label="Inspect local cache path and integrity"
-                    className={`p-1 rounded-md transition-colors cursor-pointer ${
-                      vaultPanelOpen
-                        ? 'text-white bg-white/10'
-                        : 'text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    <Folder className="w-4 h-4" />
-                  </button>
-                </div>
+                <h3 className="text-sm font-semibold text-white px-1">Cache</h3>
 
                 <div className="divide-y divide-white/[0.06]">
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
@@ -1204,99 +1115,6 @@ export function SettingsPage({
                   </div>
                 </div>
               </section>
-
-              {/* Expandable Encrypted Vault Details & Maintenance */}
-              {vaultPanelOpen && (
-                <section className="flex flex-col gap-1">
-                  <h3 className="text-sm font-semibold text-white px-1">Encrypted Vault</h3>
-                  <div className="divide-y divide-white/[0.06]">
-                    <div className="px-1 py-4 flex items-center justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium text-white">PC Cache Folder Path</p>
-                        <p className="text-xs text-zinc-400 font-mono break-all mt-0.5">
-                          {vaultStats?.vault_path || 'Local cache folder'}
-                        </p>
-                      </div>
-                      {vaultStats?.vault_path && (
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyVaultPath()}
-                          className="h-8 px-3 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
-                        >
-                          {copiedPath ? (
-                            <>
-                              <Check className="w-3.5 h-3.5" />
-                              <span>Copied</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-3.5 h-3.5" />
-                              <span>Copy</span>
-                            </>
-                          )}
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="px-1 py-4 flex items-center justify-between gap-4">
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-white">
-                          Encryption &amp; Key Storage
-                        </p>
-                        <p className="text-xs text-zinc-400 mt-0.5 truncate">
-                          {vaultStats?.key_storage || 'Hardware / Non-extractable Key'}
-                          {' · '}
-                          {cachedArtworkCount} artwork · {cachedLyricsCount} lyrics
-                        </p>
-                      </div>
-                      <span className="text-xs font-mono text-zinc-300 whitespace-nowrap shrink-0">
-                        AES-256-GCM
-                      </span>
-                    </div>
-
-                    <div className="px-1 py-4 flex items-center justify-between gap-3 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => void handleVerify()}
-                        className="h-9 px-4 rounded-lg bg-[#262626] hover:bg-[#303030] text-xs font-medium text-white flex items-center gap-2 transition-colors cursor-pointer"
-                      >
-                        <HardDrive className="w-3.5 h-3.5" />
-                        <span>Verify Vault Integrity</span>
-                      </button>
-
-                      {!confirmPurge ? (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmPurge(true)}
-                          className="h-9 px-4 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white hover:bg-white/5 flex items-center gap-2 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Purge Encrypted Cache</span>
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs text-zinc-400">Delete all cached files?</span>
-                          <button
-                            type="button"
-                            disabled={purging}
-                            onClick={() => void handlePurge()}
-                            className="h-8 px-3 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
-                          >
-                            {purging ? 'Purging...' : 'Confirm Purge'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmPurge(false)}
-                            className="h-8 px-3 rounded-lg border border-white/10 text-xs text-zinc-300 hover:text-white cursor-pointer"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                </section>
-              )}
 
               {verifyResult && (
                 <div className="px-1 py-3 border-t border-white/[0.06] text-xs text-zinc-200 flex items-center gap-2">

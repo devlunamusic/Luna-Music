@@ -137,7 +137,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   miniplayer: true,
   fullplayer: true,
-  liquidGlassMiniplayer: false,
 };
 
 const PLAYLIST_COVERS = [
@@ -1004,6 +1003,7 @@ export default function App() {
         if (savedSettings) {
           const {
             liquidGlassStyle: _legacyGlass,
+            liquidGlassMiniplayer: _legacyLiquidGlassMiniplayer,
             echoOnStop: _legacyEcho,
             fadeOutOnStop: _legacyFade,
             echoStyle: _legacyStyle,
@@ -1011,6 +1011,7 @@ export default function App() {
             ...cleanSavedSettings
           } = savedSettings as AppSettings & {
             liquidGlassStyle?: unknown;
+            liquidGlassMiniplayer?: unknown;
             echoOnStop?: unknown;
             fadeOutOnStop?: unknown;
             echoStyle?: unknown;
@@ -3586,7 +3587,6 @@ export default function App() {
               }
             }}
             onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
-            liquidGlass={settings.liquidGlassMiniplayer ?? false}
           />
         )}
       </div>

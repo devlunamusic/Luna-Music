@@ -108,8 +108,6 @@ static STANDARD_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<u64, (reqwest
     OnceLock::new();
 static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<u64, (reqwest::Client, u64)>>> =
     OnceLock::new();
-static AUDIO_SONG_ID_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, String>>> =
-    OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -2195,6 +2193,36 @@ struct InnertubeCandidate {
     content_length: Option<u64>,
 }
 
+fn innertube_audio_track_rank(fmt: &serde_json::Value) -> i32 {
+    let Some(at) = fmt.get("audioTrack") else {
+        return 0;
+    };
+    let is_default = at
+        .get("audioIsDefault")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let disp = at
+        .get("displayName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_descriptive = disp.contains("descriptive") || disp.contains("description");
+    let is_dubbed = disp.contains("dubbed") || disp.contains("auto-dubbed");
+    let is_original = disp.contains("original");
+
+    if is_default && !is_descriptive && !is_dubbed {
+        0
+    } else if is_original && !is_descriptive && !is_dubbed {
+        1
+    } else if !is_descriptive && !is_dubbed {
+        2
+    } else if is_dubbed && !is_descriptive {
+        3
+    } else {
+        4
+    }
+}
+
 fn pick_innertube_audio_candidates(
     json: &serde_json::Value,
     quality: &str,
@@ -2207,8 +2235,8 @@ fn pick_innertube_audio_candidates(
         return Vec::new();
     };
 
-    let mut mp4_list: Vec<(i64, InnertubeCandidate)> = Vec::new();
-    let mut webm_list: Vec<(i64, InnertubeCandidate)> = Vec::new();
+    let mut mp4_list: Vec<(i32, i64, InnertubeCandidate)> = Vec::new();
+    let mut webm_list: Vec<(i32, i64, InnertubeCandidate)> = Vec::new();
     for fmt in adaptive {
         let mime_full = fmt
             .get("mimeType")
@@ -2240,6 +2268,7 @@ fn pick_innertube_audio_candidates(
                     .or_else(|| v.as_u64())
             })
             .filter(|&n| n > 0);
+        let track_rank = innertube_audio_track_rank(fmt);
 
         let cand = InnertubeCandidate {
             url,
@@ -2247,35 +2276,48 @@ fn pick_innertube_audio_candidates(
             content_length,
         };
         if is_mp4 {
-            mp4_list.push((bitrate, cand));
+            mp4_list.push((track_rank, bitrate, cand));
         } else {
-            webm_list.push((bitrate, cand));
+            webm_list.push((track_rank, bitrate, cand));
         }
     }
 
-    let sort_by_quality = |list: &mut Vec<(i64, InnertubeCandidate)>| {
-        list.sort_by(|a, b| match quality {
-            "saver" => a.0.cmp(&b.0),
-            "balanced" => {
-                let da = (a.0 - 130_000).abs();
-                let db = (b.0 - 130_000).abs();
-                da.cmp(&db)
-            }
-            _ => b.0.cmp(&a.0),
+    let sort_by_quality = |list: &mut Vec<(i32, i64, InnertubeCandidate)>| {
+        list.sort_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| match quality {
+                "saver" => a.1.cmp(&b.1),
+                "balanced" => {
+                    let da = (a.1 - 130_000).abs();
+                    let db = (b.1 - 130_000).abs();
+                    da.cmp(&db)
+                }
+                _ => b.1.cmp(&a.1),
+            })
         });
     };
     sort_by_quality(&mut mp4_list);
     sort_by_quality(&mut webm_list);
 
-    // Put best M4A first, then best WebM/Opus second for codec diversity, followed by remaining streams
+    // Put best default/original M4A and WebM first for codec diversity, avoiding dubbed/descriptive tracks
+    let best_mp4_rank = mp4_list.first().map(|x| x.0).unwrap_or(i32::MAX);
+    let best_webm_rank = webm_list.first().map(|x| x.0).unwrap_or(i32::MAX);
     let mut out = Vec::with_capacity(mp4_list.len() + webm_list.len());
-    let mut mp4_iter = mp4_list.into_iter().map(|(_, c)| c);
-    let mut webm_iter = webm_list.into_iter().map(|(_, c)| c);
-    if let Some(first_mp4) = mp4_iter.next() {
-        out.push(first_mp4);
-    }
-    if let Some(first_webm) = webm_iter.next() {
-        out.push(first_webm);
+    let mut mp4_iter = mp4_list.into_iter().map(|(_, _, c)| c);
+    let mut webm_iter = webm_list.into_iter().map(|(_, _, c)| c);
+    if best_webm_rank < best_mp4_rank {
+        if let Some(first_webm) = webm_iter.next() {
+            out.push(first_webm);
+        }
+        if let Some(first_mp4) = mp4_iter.next() {
+            out.push(first_mp4);
+        }
+    } else {
+        if let Some(first_mp4) = mp4_iter.next() {
+            out.push(first_mp4);
+        }
+        if let Some(first_webm) = webm_iter.next() {
+            out.push(first_webm);
+        }
     }
     out.extend(mp4_iter);
     out.extend(webm_iter);
@@ -4029,84 +4071,6 @@ fn has_video_title_marker(raw: &str) -> bool {
     ]
     .iter()
     .any(|marker| lower.contains(marker))
-}
-
-fn should_resolve_official_audio(_title: Option<&str>, _is_audio: Option<bool>) -> bool {
-    false
-}
-
-async fn resolve_audio_song_id_for_track(
-    client: &reqwest::Client,
-    track_id: &str,
-    title: Option<&str>,
-    artist: Option<&str>,
-) -> Option<String> {
-    let raw_title = title.map(str::trim).unwrap_or("");
-    if raw_title.is_empty()
-        || raw_title.eq_ignore_ascii_case("untitled")
-        || raw_title.eq_ignore_ascii_case("untitled track")
-    {
-        return None;
-    }
-    let cleaned_title = strip_video_title_tags(raw_title);
-    let search_title = if cleaned_title.is_empty() {
-        raw_title
-    } else {
-        cleaned_title.as_str()
-    };
-    let cleaned_artist_owned = artist.map(clean_artist_lookup_name).unwrap_or_default();
-    let clean_artist = if !cleaned_artist_owned.is_empty()
-        && !cleaned_artist_owned.eq_ignore_ascii_case("unknown artist")
-        && !cleaned_artist_owned.eq_ignore_ascii_case("artist")
-    {
-        cleaned_artist_owned.as_str()
-    } else {
-        ""
-    };
-    let query = if clean_artist.is_empty() {
-        search_title.to_string()
-    } else {
-        format!("{search_title} {clean_artist}")
-    };
-
-    let (mut candidates, _, _) = tokio::time::timeout(
-        Duration::from_millis(850),
-        execute_ytm_search_json(client, &query, "songs"),
-    )
-    .await
-    .ok()?;
-
-    let norm_title = normalize_track_cmp(search_title);
-    let norm_artist = normalize_track_cmp(clean_artist);
-    let title_words: Vec<&str> = norm_title.split_whitespace().collect();
-    let artist_words: Vec<&str> = norm_artist
-        .split_whitespace()
-        .filter(|w| w.len() >= 2)
-        .collect();
-
-    candidates.retain(|c| c.id != track_id && c.is_audio != Some(false));
-    candidates.sort_by_key(|c| if c.is_audio == Some(true) { 0 } else { 1 });
-
-    if let Some(best) = candidates.iter().find(|c| {
-        let ct = normalize_track_cmp(&strip_video_title_tags(&c.title));
-        if ct.is_empty() {
-            return false;
-        }
-        let title_matches = ct == norm_title
-            || (title_words.len() >= 2 && (ct.contains(&norm_title) || norm_title.contains(&ct)));
-        if !title_matches {
-            return false;
-        }
-        if artist_words.is_empty() {
-            return true;
-        }
-        let ca = normalize_track_cmp(&c.artist);
-        let combined = format!("{ca} {ct}");
-        artist_words.iter().any(|w| combined.contains(w))
-    }) {
-        return Some(best.id.clone());
-    }
-    None
 }
 
 async fn resolve_official_audio_id_cached(
@@ -6455,7 +6419,7 @@ async fn resolve_stream_info_internal(
     if is_resolve_superseded(active_seq) {
         return Err("Stream request superseded by newer track".into());
     }
-    let mut sid_owned = source_id;
+    let sid_owned = source_id;
 
     if !force_fb && sid_owned != id {
         let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
@@ -6813,121 +6777,6 @@ async fn resolve_stream_info_internal(
 
     if superseded || is_resolve_superseded(active_seq) {
         return Err("Stream request superseded by newer track".into());
-    }
-
-    // If raw video ID had is_audio != Some(true) and Innertube wasn't bot-blocked outright, swap to its Official Audio Song version cleanly!
-    let all_it_bot_blocked = it_count > 0 && it_bot_errs == it_count;
-    if winner.is_none()
-        && allow_download_rescue
-        && !all_it_bot_blocked
-        && sid_owned == id
-        && is_audio != Some(true)
-    {
-        if let Some(alt_id) = resolve_audio_song_id_for_track(&api_client, id, title.as_deref(), artist.as_deref()).await {
-            if alt_id != id {
-                let cache = AUDIO_SONG_ID_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-                {
-                    let mut guard = cache.write().await;
-                    if guard.len() >= 512 && !guard.contains_key(id) {
-                        guard.clear();
-                    }
-                    guard.insert(id.to_string(), alt_id.clone());
-                }
-                sid_owned = alt_id;
-                let (alt_tx, mut alt_rx) = tokio::sync::mpsc::channel::<(CachedStreamEntry, String, String)>(4);
-                let mut alt_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-                for pidx in [0usize, 2usize] {
-                    if let Some(&prof) = INNERTUBE_PROFILES.get(pidx) {
-                        let ac = api_client.clone();
-                        let pc = probe_client.clone();
-                        let key = api_key.clone();
-                        let tid = sid_owned.clone();
-                        let q = quality_val.clone();
-                        let tx_c = alt_tx.clone();
-                        alt_handles.push(tokio::spawn(async move {
-                            if let Ok(cands) = fetch_innertube_player_candidates(&ac, &prof, &key, &tid, &q).await {
-                                let group: Vec<LocalStreamSource> = cands
-                                    .into_iter()
-                                    .take(2)
-                                    .map(|c| {
-                                        let attach = validate_external_url(&c.url, false)
-                                            .map(|u| should_attach_web_origin(&u, None))
-                                            .unwrap_or(false);
-                                        LocalStreamSource {
-                                            url: c.url,
-                                            mime_type: c.mime_type,
-                                            user_agent: Some(prof.user_agent.to_string()),
-                                            attach_web_origin: attach,
-                                            content_length: c.content_length,
-                                            allow_local: false,
-                                            prefetched_prefix: None,
-                                        }
-                                    })
-                                    .collect();
-                                if let Some(ordered) = probe_first_valid_group(&pc, group).await {
-                                    let mime = ordered[0].mime_type.clone();
-                                    let provider = format!("innertube_{}", prof.id);
-                                    let entry = CachedStreamEntry::Remote {
-                                        sources: ordered,
-                                        duration_seconds: 0,
-                                        provider: provider.clone(),
-                                        created_ms: now_millis(),
-                                    };
-                                    let _ = tx_c.send((entry, mime, provider)).await;
-                                }
-                            }
-                        }));
-                    }
-                }
-                for node in piped_nodes.iter().take(2).copied() {
-                    let mc = mirror_client.clone();
-                    let pc = probe_client.clone();
-                    let tid = sid_owned.clone();
-                    let q = quality_val.clone();
-                    let tx_c = alt_tx.clone();
-                    alt_handles.push(tokio::spawn(async move {
-                        if let Ok(Some((_, cands))) = tokio::time::timeout(
-                            Duration::from_millis(2200),
-                            probe_piped_node(&mc, node, &tid, &q),
-                        )
-                        .await
-                        {
-                            let group: Vec<LocalStreamSource> = cands
-                                .into_iter()
-                                .take(2)
-                                .map(|(u, m)| LocalStreamSource {
-                                    url: u,
-                                    mime_type: m,
-                                    user_agent: None,
-                                    attach_web_origin: false,
-                                    content_length: None,
-                                    allow_local: false,
-                                    prefetched_prefix: None,
-                                })
-                                .collect();
-                            if let Some(ordered) = probe_first_valid_group(&pc, group).await {
-                                let mime = ordered[0].mime_type.clone();
-                                let provider = node.to_string();
-                                let entry = CachedStreamEntry::Remote {
-                                    sources: ordered,
-                                    duration_seconds: 0,
-                                    provider: provider.clone(),
-                                    created_ms: now_millis(),
-                                };
-                                let _ = tx_c.send((entry, mime, provider)).await;
-                            }
-                        }
-                    }));
-                }
-                drop(alt_tx);
-                if let Ok(Some(w)) = tokio::time::timeout(Duration::from_millis(2500), alt_rx.recv()).await {
-                    winner = Some(w);
-                }
-                for h in alt_handles {
-                    h.abort();
-                }
-            }
-        }
     }
 
     if it_count > 0 && it_bot_errs == it_count && winner.as_ref().map_or(true, |(_, _, p)| !p.starts_with("innertube_")) {

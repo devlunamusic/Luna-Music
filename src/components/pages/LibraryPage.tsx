@@ -242,7 +242,7 @@ export function LibraryPage({
         className={`pointer-events-none absolute inset-x-0 top-0 h-80 ${
           monochromeArtwork
             ? 'bg-gradient-to-b from-[#232323] via-[#171717]/80 to-[#121212]'
-            : 'bg-gradient-to-b from-[#171E4B] via-[#141933]/80 to-[#121212]'
+            : 'bg-gradient-to-b from-white/25 via-white/[0.08] to-[#121212]'
         }`}
       />
 
@@ -768,7 +768,7 @@ export function LibraryPage({
                         </button>
 
                         {menuOpen && (
-                          <div className="absolute right-0 top-10 z-30 w-56 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-2xl p-1.5 flex flex-col gap-0.5">
+                          <div className="absolute right-0 top-10 z-30 w-56 bg-[#1A1A1A] border border-white/10 rounded-xl shadow-lg p-1.5 flex flex-col gap-0.5">
                             <button
                               type="button"
                               onClick={() => {

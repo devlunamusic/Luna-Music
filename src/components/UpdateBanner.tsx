@@ -26,7 +26,7 @@ export function UpdateBanner({
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-24 right-4 z-[70] w-[330px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#161616]/95 backdrop-blur-md border border-white/12 p-4 shadow-2xl flex flex-col gap-3"
+      className="fixed bottom-24 right-4 z-[70] w-[330px] max-w-[calc(100vw-2rem)] rounded-2xl bg-[#161616] border border-white/15 p-4 flex flex-col gap-3"
     >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">

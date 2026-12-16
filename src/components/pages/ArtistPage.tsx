@@ -410,7 +410,7 @@ export function ArtistPage({
                         </div>
 
                         {menuOpen && (
-                          <div className="absolute right-2 top-11 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-2xl p-1.5">
+                          <div className="absolute right-2 top-11 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-lg p-1.5">
                             <button
                               type="button"
                               onClick={() => {

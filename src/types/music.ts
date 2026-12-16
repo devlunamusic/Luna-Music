@@ -151,7 +151,6 @@ export interface AppSettings {
   theme?: 'dark' | 'midnight' | 'solar' | 'synth';
   miniplayer?: boolean;
   fullplayer?: boolean;
-  liquidGlassMiniplayer?: boolean;
 }
 
 export interface ApiStatus {

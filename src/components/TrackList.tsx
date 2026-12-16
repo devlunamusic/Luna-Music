@@ -233,7 +233,7 @@ export function TrackList({
                 </span>
 
                 {openMenuId === track.id && (
-                  <div className="absolute right-0 top-10 z-30 w-52 bg-zinc-950 border border-zinc-800 rounded-md shadow-2xl p-1.5">
+                  <div className="absolute right-0 top-10 z-30 w-52 bg-zinc-950 border border-zinc-800 rounded-md shadow-lg p-1.5">
                     <p className="px-2 py-1 text-[11px] text-zinc-500 border-b border-zinc-900 mb-1">
                       Add to Playlist
                     </p>

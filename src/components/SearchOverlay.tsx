@@ -313,7 +313,7 @@ export function SearchOverlay({
                 </div>
 
                 {menuOpen && (
-                  <div className="absolute right-2 top-11 z-40 w-52 bg-[#161616] border border-zinc-800 rounded-md shadow-2xl p-1.5">
+                  <div className="absolute right-2 top-11 z-40 w-52 bg-[#161616] border border-zinc-800 rounded-md shadow-lg p-1.5">
                     <button
                       type="button"
                       onClick={() => {
