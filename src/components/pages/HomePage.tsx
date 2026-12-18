@@ -9,6 +9,7 @@ import type {
   UserPlaylist,
 } from '../../types/music';
 import { ArtworkImage } from '../ArtworkImage';
+import { DecemberSnowfall } from '../DecemberSnowfall';
 
 interface HomePageProps {
   tracks: Track[];
@@ -336,7 +337,7 @@ export function HomePage({
   };
 
   return (
-    <div className="relative w-full">
+    <div className="relative w-full overflow-clip">
       {/* Top-of-page White-to-Black Ambient Gradient (only visible at the upper part of the page) */}
       <div
         aria-hidden="true"
@@ -346,6 +347,9 @@ export function HomePage({
             : 'bg-gradient-to-b from-white/25 via-white/[0.08] to-transparent'
         }`}
       />
+
+      {/* Subtle December Snowfall Atmosphere */}
+      <DecemberSnowfall />
 
       <div className="relative z-10 w-full px-5 lg:px-7 py-4 flex flex-col gap-7">
       {isOffline && (

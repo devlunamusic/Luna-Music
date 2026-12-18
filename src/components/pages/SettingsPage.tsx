@@ -109,7 +109,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'appearance',
         label: 'Appearance',
         keywords:
-          'appearance theme dark midnight solar synth monochrome grayscale artwork cover miniplayer fullplayer visual',
+          'appearance dark monochrome grayscale artwork cover miniplayer fullplayer visual',
         icon: Palette,
       },
     ],
@@ -938,37 +938,6 @@ export function SettingsPage({
           {/* APPEARANCE SECTION */}
           {effectiveSection === 'appearance' && (
             <div className="flex flex-col gap-6">
-              {/* Theme Sub-Settings */}
-              <section className="flex flex-col gap-1">
-                <h3 className="text-sm font-semibold text-white px-1">Theme</h3>
-                <div className="divide-y divide-white/[0.06]">
-                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                    <div>
-                      <p className="text-sm font-medium text-white">Color Theme</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        Choose visual color palette for the app shell and panels
-                      </p>
-                    </div>
-                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
-                      {(['dark', 'midnight', 'solar', 'synth'] as const).map((t) => (
-                        <button
-                          key={t}
-                          type="button"
-                          onClick={() => onUpdateSettings({ theme: t })}
-                          className={`px-3 py-1 text-xs rounded-md capitalize whitespace-nowrap transition-colors cursor-pointer ${
-                            (settings.theme || 'dark') === t
-                              ? 'bg-[#2A2A2A] text-white font-medium'
-                              : 'text-zinc-400 hover:text-white'
-                          }`}
-                        >
-                          {t}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </section>
-
               {/* Artwork Styling */}
               <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">

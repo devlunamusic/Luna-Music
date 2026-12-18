@@ -32,6 +32,7 @@ import { ArtworkImage } from './ArtworkImage';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtistLinks, getPrimaryArtistName } from './ArtistLinks';
 import { MarqueeText } from './MarqueeText';
+import { MiniplayerSkaters } from './MiniplayerSkaters';
 
 interface PlayerBarProps {
   currentTrack: Track | null;
@@ -221,8 +222,11 @@ export function PlayerBar({
         currentTrack && allowFullplayer ? 'cursor-pointer hover:bg-[var(--luna-surface-hover)]' : ''
       }`}
     >
+      {/* Hockey Skaters Overlay (no frozen border/frost, steady entrance/exit from corners) */}
+      <MiniplayerSkaters isStopped={!isPlaying && !isBuffering} />
+
       {/* Left: Cover + Auto-Marquee Title/Artist + Inline Heart */}
-      <div className="flex items-center gap-3 min-w-0">
+      <div className="relative flex items-center gap-3 min-w-0">
         {currentTrack ? (
           <>
             <ArtworkImage
@@ -293,7 +297,7 @@ export function PlayerBar({
       </div>
 
       {/* Center: Transport + Dot-Free Progress Bar */}
-      <div className="flex flex-col items-center gap-1.5 max-w-xl w-full mx-auto">
+      <div className="relative flex flex-col items-center gap-1 pt-1 max-w-xl w-full mx-auto">
         <div className="flex items-center gap-4">
           <button
             type="button"
@@ -302,11 +306,11 @@ export function PlayerBar({
               onToggleShuffle();
             }}
             aria-label="Toggle shuffle"
-            className={`w-7 h-7 rounded flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
               shuffle ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
             }`}
           >
-            <Shuffle className="w-3.5 h-3.5" />
+            <Shuffle className="w-[12.5px] h-[12.5px]" />
           </button>
 
           <button
@@ -317,9 +321,9 @@ export function PlayerBar({
             }}
             disabled={!currentTrack}
             aria-label="Previous track"
-            className="w-7 h-7 rounded flex items-center justify-center text-zinc-200 hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+            className="w-6 h-6 rounded flex items-center justify-center text-zinc-200 hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
           >
-            <SkipBack className="w-4 h-4" fill="currentColor" />
+            <SkipBack className="w-[14.5px] h-[14.5px]" fill="currentColor" />
           </button>
 
           <button
@@ -330,14 +334,14 @@ export function PlayerBar({
             }}
             disabled={!currentTrack}
             aria-label={isPlaying ? 'Pause' : 'Play'}
-            className="w-9 h-9 rounded-full bg-white text-black hover:bg-zinc-200 flex items-center justify-center disabled:opacity-30 transition-all active:scale-95 cursor-pointer"
+            className="w-8 h-8 rounded-full bg-white text-black hover:bg-zinc-200 flex items-center justify-center disabled:opacity-30 transition-all active:scale-95 cursor-pointer"
           >
             {isBuffering ? (
-              <span className="w-3.5 h-3.5 border-2 border-black border-t-transparent rounded-full animate-spin" />
+              <span className="w-3 h-3 border-2 border-black border-t-transparent rounded-full animate-spin" />
             ) : isPlaying ? (
-              <Pause className="w-4 h-4" fill="currentColor" />
+              <Pause className="w-3.5 h-3.5" fill="currentColor" />
             ) : (
-              <Play className="w-4 h-4 ml-0.5" fill="currentColor" />
+              <Play className="w-3.5 h-3.5 ml-0.5" fill="currentColor" />
             )}
           </button>
 
@@ -349,9 +353,9 @@ export function PlayerBar({
             }}
             disabled={!currentTrack}
             aria-label="Next track"
-            className="w-7 h-7 rounded flex items-center justify-center text-zinc-200 hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
+            className="w-6 h-6 rounded flex items-center justify-center text-zinc-200 hover:text-white disabled:opacity-30 transition-colors cursor-pointer"
           >
-            <SkipForward className="w-4 h-4" fill="currentColor" />
+            <SkipForward className="w-[14.5px] h-[14.5px]" fill="currentColor" />
           </button>
 
           <button
@@ -361,11 +365,15 @@ export function PlayerBar({
               onCycleRepeat();
             }}
             aria-label="Cycle repeat mode"
-            className={`w-7 h-7 rounded flex items-center justify-center transition-colors cursor-pointer ${
+            className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
               repeat !== 'off' ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
             }`}
           >
-            {repeat === 'one' ? <Repeat1 className="w-3.5 h-3.5" /> : <Repeat className="w-3.5 h-3.5" />}
+            {repeat === 'one' ? (
+              <Repeat1 className="w-[12.5px] h-[12.5px]" />
+            ) : (
+              <Repeat className="w-[12.5px] h-[12.5px]" />
+            )}
           </button>
         </div>
 
@@ -408,7 +416,7 @@ export function PlayerBar({
               draggingSeekRef.current = false;
               e.currentTarget.releasePointerCapture(e.pointerId);
             }}
-            className="flex-1 h-4 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
+            className="flex-1 h-3.5 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
           >
             <div className="w-full h-1 rounded-full overflow-hidden bg-[#2E2E2E]">
               <div
@@ -427,7 +435,7 @@ export function PlayerBar({
       <div
         ref={popoverRootRef}
         onClick={(e) => e.stopPropagation()}
-        className="flex items-center justify-end gap-1 relative"
+        className="relative flex items-center justify-end gap-1"
       >
         {/* 0. Download Track, Artwork & Lyrics Button */}
         {(() => {

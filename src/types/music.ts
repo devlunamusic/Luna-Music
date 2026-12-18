@@ -153,7 +153,6 @@ export interface AppSettings {
   downloadLimitGb?: 2 | 5 | 20 | null;
   maxCacheLimitGb?: 1 | 3 | 10 | null;
   showCachedInLibrary?: boolean;
-  theme?: 'dark' | 'midnight' | 'solar' | 'synth';
   miniplayer?: boolean;
   fullplayer?: boolean;
 }

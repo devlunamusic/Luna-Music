@@ -391,6 +391,32 @@ function assignAudioSource(audio: HTMLAudioElement, url: string) {
   audio.src = url;
 }
 
+function isPlayInterruptedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+  const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
+  return (
+    name === 'AbortError' ||
+    msg.includes('interrupted by a call to pause') ||
+    msg.includes('interrupted by a new load request')
+  );
+}
+
+async function safePlayElement(audio: HTMLAudioElement): Promise<boolean> {
+  try {
+    const p = audio.play();
+    if (p && typeof p.then === 'function') {
+      await p;
+    }
+    return true;
+  } catch (err) {
+    if (isPlayInterruptedError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
 function playHtml5WithTimeout(audio: HTMLAudioElement, timeoutMs = 7000): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -1702,8 +1728,8 @@ export function useAudioPlayer(
           if (audioCtxRef.current?.state === 'suspended') {
             void audioCtxRef.current.resume().catch(() => {});
           }
-          await targetDeck.audio.play();
-          if (seq !== playSeqRef.current) return true;
+          const started = await safePlayElement(targetDeck.audio);
+          if (!started || seq !== playSeqRef.current) return true;
 
           // Swap active deck to target deck and clean up previous deck
           if (targetId !== deckId) {
@@ -2389,8 +2415,8 @@ export function useAudioPlayer(
           if (audioCtxRef.current?.state === 'suspended') {
             void audioCtxRef.current.resume().catch(() => {});
           }
-          await deck.audio.play();
-          if (seq !== playSeqRef.current) return;
+          const started = await safePlayElement(deck.audio);
+          if (!started || seq !== playSeqRef.current) return;
 
           if (resumeAt > 0 && Math.abs((deck.audio.currentTime || 0) - resumeAt) > 1.5) {
             try {
@@ -2434,7 +2460,7 @@ export function useAudioPlayer(
         setPlaybackOrigin('youtube_embed');
         await loadYtAndPlay(playVideoId, resumeAt, seq, crossfadeInMs);
       } catch (err) {
-        if (seq !== playSeqRef.current) return;
+        if (seq !== playSeqRef.current || isPlayInterruptedError(err)) return;
         lastPlaybackErrorDetailRef.current =
           (err instanceof Error ? err.message : null) ||
           getLastNativeStreamError() ||
@@ -2551,7 +2577,7 @@ export function useAudioPlayer(
             if (!useCrossfade) {
               clearDeckAudio(outgoingId);
               setDeckLevel(incomingId, 1);
-              void incomingDeck.audio.play();
+              void safePlayElement(incomingDeck.audio).catch(() => {});
               setIsPlaying(true);
               setIsBuffering(false);
               return;
@@ -2559,7 +2585,7 @@ export function useAudioPlayer(
 
             crossfadeInProgressRef.current = true;
             setDeckLevel(incomingId, 0);
-            void incomingDeck.audio.play();
+            void safePlayElement(incomingDeck.audio).catch(() => {});
             setIsPlaying(true);
             setIsBuffering(false);
           } catch {
@@ -3276,7 +3302,13 @@ export function useAudioPlayer(
         }
         setDeckLevel(activeId, 1);
         if (activeDeck.audio.paused) {
-          void activeDeck.audio.play();
+          void safePlayElement(activeDeck.audio)
+            .then((ok) => {
+              if (!ok && activeDeck.audio.paused) setIsPlaying(false);
+            })
+            .catch(() => {
+              setIsPlaying(false);
+            });
         } else {
           setIsPlaying(true);
         }
@@ -3338,7 +3370,13 @@ export function useAudioPlayer(
           void audioCtxRef.current.resume().catch(() => {});
         }
         setDeckLevel(activeId, 1);
-        void activeDeck.audio.play();
+        void safePlayElement(activeDeck.audio)
+          .then((ok) => {
+            if (!ok && activeDeck.audio.paused) setIsPlaying(false);
+          })
+          .catch(() => {
+            setIsPlaying(false);
+          });
       } else if (
         activeEngineRef.current === 'yt' &&
         ytPlayerRef.current &&

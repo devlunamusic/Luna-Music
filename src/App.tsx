@@ -136,7 +136,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   downloadLimitGb: 2,
   maxCacheLimitGb: 1,
   showCachedInLibrary: true,
-  theme: 'dark',
   miniplayer: true,
   fullplayer: true,
 };
@@ -3039,7 +3038,7 @@ export default function App() {
 
   return (
     <div
-      data-theme={settings.theme || 'dark'}
+      data-theme="dark"
       className="fixed inset-0 w-full h-full bg-[var(--luna-canvas)] text-white flex p-2 gap-2 overflow-hidden transition-colors duration-200"
     >
       {/* Hidden YouTube Audio Bridge */}
