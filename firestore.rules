@@ -202,11 +202,12 @@ service cloud.firestore {
 
     function isValidStreamHistoryItem(data, userId, trackId) {
       return data.keys().hasAll(['uid', 'trackId', 'title', 'artist', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'trackId', 'title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'trackId', 'title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'listenSeconds', 'playedAt', 'createdAt', 'updatedAt'])
         && isValidBaseTrackFields(data, userId, trackId)
         && data.playCount is int
         && data.playCount >= 1
         && data.playCount <= 1000000
+        && (!('listenSeconds' in data) || (data.listenSeconds is int && data.listenSeconds >= 0 && data.listenSeconds <= 100000000))
         && data.playedAt is int
         && data.playedAt >= 0;
     }
@@ -413,7 +414,7 @@ service cloud.firestore {
           && incoming().trackId == existing().trackId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'playedAt', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'artist', 'album', 'durationSeconds', 'durationLabel', 'thumbnail', 'source', 'playCount', 'listenSeconds', 'playedAt', 'updatedAt']);
         allow delete: if isOwnerOrVerifiedSameEmail(userId) && isValidId(userId) && isValidId(trackId);
       }
 

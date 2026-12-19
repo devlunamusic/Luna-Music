@@ -4,6 +4,7 @@ import {
   Bookmark,
   Check,
   Download,
+  GripVertical,
   Heart,
   ListMusic,
   ListPlus,
@@ -14,13 +15,48 @@ import {
   Plus,
   Search,
   Shuffle,
+  SlidersHorizontal,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../../types/music';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import type { AppSettings, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../../types/music';
 import { upgradeThumbnailUrl } from '../../utils/format';
+import {
+  applyPlaylistOrder,
+  compareBpm,
+  compareKeys,
+  DEFAULT_TRANSITION,
+  getPresetMeta,
+  getTransitionKey,
+  resolveMixTransition,
+  type MixTransition,
+  type PlaylistMixConfig,
+  type PlaylistMixStore,
+  type TrackMixMeta,
+  type TrackMixMetaStore,
+} from '../../utils/mixEngine';
 import { ArtworkImage } from '../ArtworkImage';
+import { MixTransitionPanel } from '../MixTransitionPanel';
+import { PlaylistArtwork } from '../PlaylistArtwork';
+
+function MixIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 7c4.5 0 5.5 10 9 10s4.5-10 9-10" />
+      <path d="M3 17c4.5 0 5.5-10 9-10s4.5 10 9 10" opacity="0.5" />
+    </svg>
+  );
+}
 
 interface PlaylistsPageProps {
   playlists: UserPlaylist[];
@@ -28,7 +64,7 @@ interface PlaylistsPageProps {
   onSelectPlaylist: (id: string | null) => void;
   remotePlaylist: { summary: PlaylistSummary; tracks: Track[]; loading: boolean } | null;
   onClearRemotePlaylist: () => void;
-  onCreatePlaylist: (name: string, description: string) => void;
+  onCreatePlaylist: (name: string, description: string, startMixed?: boolean) => void;
   onImportYouTubePlaylist: (
     urlOrId: string,
     customName?: string
@@ -39,12 +75,19 @@ interface PlaylistsPageProps {
   onAddToQueue: (tracks: Track[]) => void;
   currentTrackId?: string;
   isPlaying: boolean;
-  onPlayTrack: (track: Track, queue?: Track[]) => void;
+  onPlayTrack: (track: Track, queue?: Track[], playlistId?: string) => void;
   onTogglePlay: () => void;
   likedMap: Map<string, LikedTrackEntry>;
   onToggleLike: (track: Track) => void;
   onAddToPlaylist: (playlistId: string, track: Track) => void;
+  playlistMixStore?: PlaylistMixStore;
+  trackMixMeta?: TrackMixMetaStore;
+  onUpdatePlaylistMix?: (playlistId: string, next: PlaylistMixConfig) => void;
+  onUpdateTrackMixMeta?: (trackId: string, meta: TrackMixMeta | null) => void;
   monochromeArtwork: boolean;
+  instancePreset?: AppSettings['instancePreset'];
+  audioQuality?: AppSettings['audioQuality'];
+  isOffline?: boolean;
   isLoggedIn: boolean;
   isCloudSynced: boolean;
   onOpenAuth: () => void;
@@ -82,7 +125,14 @@ export function PlaylistsPage({
   likedMap,
   onToggleLike,
   onAddToPlaylist,
+  playlistMixStore = {},
+  trackMixMeta = {},
+  onUpdatePlaylistMix,
+  onUpdateTrackMixMeta,
   monochromeArtwork,
+  instancePreset = 'auto',
+  audioQuality = 'best',
+  isOffline = false,
   isLoggedIn,
   isCloudSynced,
   onOpenAuth,
@@ -90,6 +140,7 @@ export function PlaylistsPage({
   const [activePanel, setActivePanel] = useState<'none' | 'create' | 'import'>('none');
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
+  const [newStartMixed, setNewStartMixed] = useState(false);
 
   const [ytInput, setYtInput] = useState('');
   const [ytCustomName, setYtCustomName] = useState('');
@@ -101,6 +152,15 @@ export function PlaylistsPage({
   const [playlistSort, setPlaylistSort] = useState<PlaylistSortMode>('recent');
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
+  const [editingTransition, setEditingTransition] = useState<{
+    playlistId: string;
+    fromTrackId: string;
+    toTrackId: string;
+  } | null>(null);
+  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ index: number; pos: 'above' | 'below' } | null>(
+    null
+  );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -162,9 +222,10 @@ export function PlaylistsPage({
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) return;
-    onCreatePlaylist(newName.trim(), newDesc.trim());
+    onCreatePlaylist(newName.trim(), newDesc.trim(), newStartMixed);
     setNewName('');
     setNewDesc('');
+    setNewStartMixed(false);
     setActivePanel('none');
   };
 
@@ -191,6 +252,7 @@ export function PlaylistsPage({
 
   const renderDetailView = (opts: {
     mode: 'remote' | 'local';
+    playlistId?: string;
     title: string;
     subtitle: string;
     thumbnail: string;
@@ -203,8 +265,17 @@ export function PlaylistsPage({
     onDeleteLocal?: () => void;
     onRemoveTrack?: (trackId: string) => void;
   }) => {
+    const mixConfig: PlaylistMixConfig =
+      opts.mode === 'local' && opts.playlistId
+        ? playlistMixStore[opts.playlistId] ?? { enabled: false, transitions: {} }
+        : { enabled: false, transitions: {} };
+    const isMixEnabled = opts.mode === 'local' && Boolean(mixConfig.enabled);
+
+    const orderedTracks =
+      opts.mode === 'local' ? applyPlaylistOrder(opts.tracks, mixConfig.trackOrder) : opts.tracks;
+
     const q = filterText.trim().toLowerCase();
-    const baseFiltered = opts.tracks.filter((t) =>
+    const baseFiltered = orderedTracks.filter((t) =>
       q
         ? t.title.toLowerCase().includes(q) ||
           t.artist.toLowerCase().includes(q) ||
@@ -212,22 +283,94 @@ export function PlaylistsPage({
         : true
     );
     const displayedTracks =
-      trackSort === 'title'
+      !isMixEnabled && trackSort === 'title'
         ? [...baseFiltered].sort((a, b) => a.title.localeCompare(b.title))
-        : trackSort === 'artist'
+        : !isMixEnabled && trackSort === 'artist'
           ? [...baseFiltered].sort((a, b) => a.artist.localeCompare(b.artist))
           : baseFiltered;
 
+    const canReorderMix = isMixEnabled && !q && opts.mode === 'local' && Boolean(opts.playlistId);
+
     const isListPlaying =
       isPlaying && displayedTracks.some((t) => t.id === currentTrackId);
-    const totalDuration = formatTracksDuration(opts.tracks);
+    const totalDuration = formatTracksDuration(orderedTracks);
+
+    const handleToggleMixMode = () => {
+      if (opts.mode !== 'local' || !opts.playlistId || !onUpdatePlaylistMix) return;
+      const nextEnabled = !isMixEnabled;
+      if (nextEnabled) {
+        setTrackSort('order');
+      }
+      onUpdatePlaylistMix(opts.playlistId, {
+        ...mixConfig,
+        enabled: nextEnabled,
+        trackOrder:
+          mixConfig.trackOrder && mixConfig.trackOrder.length > 0
+            ? mixConfig.trackOrder
+            : orderedTracks.map((t) => t.id),
+      });
+    };
+
+    const reorderMixTracks = (fromIndex: number, toIndex: number) => {
+      if (!opts.playlistId || !onUpdatePlaylistMix) return;
+      if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0) return;
+      if (fromIndex >= orderedTracks.length || toIndex >= orderedTracks.length) return;
+      const next = [...orderedTracks];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      onUpdatePlaylistMix(opts.playlistId, {
+        ...mixConfig,
+        enabled: true,
+        trackOrder: next.map((t) => t.id),
+      });
+    };
+
+    const handleRowDragStart = (e: DragEvent<HTMLDivElement>, idx: number) => {
+      if (!canReorderMix) return;
+      setDragIdx(idx);
+      e.dataTransfer.effectAllowed = 'move';
+      try {
+        e.dataTransfer.setData('text/plain', String(idx));
+      } catch {
+        // ignore restricted drag data store
+      }
+    };
+
+    const handleRowDragOver = (e: DragEvent<HTMLDivElement>, idx: number) => {
+      if (!canReorderMix || dragIdx === null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      const rect = e.currentTarget.getBoundingClientRect();
+      const pos: 'above' | 'below' = e.clientY - rect.top < rect.height / 2 ? 'above' : 'below';
+      setDropTarget((prev) => (prev && prev.index === idx && prev.pos === pos ? prev : { index: idx, pos }));
+    };
+
+    const handleRowDrop = (e: DragEvent<HTMLDivElement>, idx: number) => {
+      if (!canReorderMix) return;
+      e.preventDefault();
+      const from = dragIdx !== null ? dragIdx : Number.parseInt(e.dataTransfer.getData('text/plain') || '', 10);
+      if (Number.isInteger(from) && from >= 0 && from < orderedTracks.length) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const pos: 'above' | 'below' =
+          dropTarget && dropTarget.index === idx
+            ? dropTarget.pos
+            : e.clientY - rect.top < rect.height / 2
+              ? 'above'
+              : 'below';
+        let to = pos === 'below' ? idx + 1 : idx;
+        if (from < to) to -= 1;
+        if (to !== from) reorderMixTracks(from, to);
+      }
+      setDragIdx(null);
+      setDropTarget(null);
+    };
 
     const handlePlayAll = () => {
       if (displayedTracks.length === 0) return;
       if (isListPlaying) {
         onTogglePlay();
       } else {
-        onPlayTrack(displayedTracks[0], displayedTracks);
+        onPlayTrack(displayedTracks[0], displayedTracks, isMixEnabled ? opts.playlistId : undefined);
       }
     };
 
@@ -304,16 +447,14 @@ export function PlaylistsPage({
             {/* Hero Header matching LikedPage */}
             <section className="flex flex-col sm:flex-row sm:items-end gap-5">
               <div className="w-28 h-28 sm:w-32 sm:h-32 rounded-2xl overflow-hidden bg-gradient-to-br from-white/15 via-white/10 to-white/5 border border-white/[0.08] shadow-[0_18px_40px_rgba(0,0,0,0.45)] flex items-center justify-center shrink-0">
-                {opts.thumbnail ? (
-                  <ArtworkImage
-                    src={opts.thumbnail}
-                    alt={opts.title}
-                    className="w-full h-full"
-                    monochrome={monochromeArtwork}
-                  />
-                ) : (
-                  <ListMusic className="w-12 h-12 sm:w-14 sm:h-14 text-white/80" />
-                )}
+                <PlaylistArtwork
+                  tracks={orderedTracks}
+                  fallbackSrc={opts.thumbnail}
+                  alt={opts.title}
+                  className="w-full h-full"
+                  monochrome={monochromeArtwork}
+                  iconClassName="w-12 h-12 sm:w-14 sm:h-14 text-white/80"
+                />
               </div>
 
               <div className="flex flex-col gap-1.5 min-w-0 pb-0.5">
@@ -361,6 +502,24 @@ export function PlaylistsPage({
                 >
                   <Shuffle className="w-4 h-4" />
                 </button>
+
+                {opts.mode === 'local' && onUpdatePlaylistMix && (
+                  <button
+                    type="button"
+                    onClick={handleToggleMixMode}
+                    title={isMixEnabled ? 'Disable Mix mode' : 'Turn into Mixed playlist'}
+                    aria-label={isMixEnabled ? 'Disable Mix mode' : 'Turn into Mixed playlist'}
+                    aria-pressed={isMixEnabled}
+                    className={`h-9 px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      isMixEnabled
+                        ? 'bg-[#E4F0CC]/20 text-[#E4F0CC] hover:bg-[#E4F0CC]/30'
+                        : 'bg-white/10 hover:bg-white/15 text-white'
+                    }`}
+                  >
+                    <MixIcon className="w-4 h-4" />
+                    <span>Mix</span>
+                  </button>
+                )}
 
                 {opts.mode === 'remote' && opts.onSaveRemote && (
                   <button
@@ -457,59 +616,161 @@ export function PlaylistsPage({
               </div>
             ) : (
               <div className="flex flex-col gap-0.5">
-                {displayedTracks.map((track) => {
+                {isMixEnabled && (
+                  <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] text-[#9E9E9E]">
+                    <span>Mix order · Click any transition to customize</span>
+                    <div className="hidden sm:flex items-center gap-5 pr-12 font-mono uppercase tracking-wider text-[10px] text-zinc-500">
+                      <span className="w-14 text-right">BPM</span>
+                      <span className="w-14 text-right">Key</span>
+                      <span className="w-10 text-right">Time</span>
+                    </div>
+                  </div>
+                )}
+
+                {displayedTracks.map((track, idx) => {
                   const isCurrent = track.id === currentTrackId;
                   const isLiked = likedMap.has(track.id);
                   const menuOpen = openMenuId === track.id;
+                  const meta = trackMixMeta[track.id];
+                  const nextTrack = displayedTracks[idx + 1];
+                  const showTransitionRow = isMixEnabled && !q && Boolean(nextTrack) && Boolean(opts.playlistId);
+                  const transKey = nextTrack ? getTransitionKey(track.id, nextTrack.id) : '';
+                  const savedTransition: MixTransition =
+                    (transKey && mixConfig.transitions[transKey]) || DEFAULT_TRANSITION;
+                  const resolvedTrans = nextTrack
+                    ? resolveMixTransition(savedTransition, meta, trackMixMeta[nextTrack.id])
+                    : null;
+                  const keyComp = nextTrack ? compareKeys(meta, trackMixMeta[nextTrack.id]) : null;
+                  const bpmComp = nextTrack ? compareBpm(meta, trackMixMeta[nextTrack.id]) : null;
+                  const isDraggingRow = dragIdx === idx;
+                  const showDropAbove =
+                    dropTarget?.index === idx &&
+                    dropTarget.pos === 'above' &&
+                    dragIdx !== null &&
+                    dragIdx !== idx;
+                  const showDropBelow =
+                    dropTarget?.index === idx &&
+                    dropTarget.pos === 'below' &&
+                    dragIdx !== null &&
+                    dragIdx !== idx;
 
                   return (
-                    <div
-                      key={track.id}
-                      className={`group relative flex items-center gap-3.5 px-3 py-2 rounded-lg transition-colors duration-150 ${
-                        isCurrent ? 'bg-white/[0.1]' : 'hover:bg-white/[0.06]'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        onClick={() =>
-                          isCurrent ? onTogglePlay() : onPlayTrack(track, displayedTracks)
-                        }
-                        className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
+                    <div key={track.id} className="flex flex-col">
+                      <div
+                        draggable={canReorderMix}
+                        onDragStart={(e) => handleRowDragStart(e, idx)}
+                        onDragOver={(e) => handleRowDragOver(e, idx)}
+                        onDrop={(e) => handleRowDrop(e, idx)}
+                        onDragEnd={() => {
+                          setDragIdx(null);
+                          setDropTarget(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (!canReorderMix || !e.altKey) return;
+                          if (e.key === 'ArrowUp' && idx > 0) {
+                            e.preventDefault();
+                            reorderMixTracks(idx, idx - 1);
+                          } else if (e.key === 'ArrowDown' && idx < orderedTracks.length - 1) {
+                            e.preventDefault();
+                            reorderMixTracks(idx, idx + 1);
+                          }
+                        }}
+                        className={`group relative flex items-center gap-3 px-3 py-2 rounded-lg transition-colors duration-150 ${
+                          isCurrent ? 'bg-white/[0.1]' : 'hover:bg-white/[0.06]'
+                        } ${isDraggingRow ? 'opacity-40' : 'opacity-100'} ${
+                          showDropAbove
+                            ? 'shadow-[inset_0_2px_0_rgba(228,240,204,0.85)]'
+                            : showDropBelow
+                              ? 'shadow-[inset_0_-2px_0_rgba(228,240,204,0.85)]'
+                              : ''
+                        }`}
                       >
-                        <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0">
-                          <ArtworkImage
-                            src={track.thumbnail}
-                            trackId={track.id}
-                            alt={track.title}
-                            className="w-10 h-10"
-                            monochrome={monochromeArtwork}
-                          />
+                        {canReorderMix && (
                           <span
-                            className={`absolute inset-0 bg-black/55 flex items-center justify-center transition-opacity ${
-                              isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                            aria-hidden="true"
+                            title="Drag to reorder"
+                            className="text-zinc-600 group-hover:text-zinc-300 cursor-grab active:cursor-grabbing shrink-0 -ml-1 flex items-center justify-center w-4 h-7 transition-colors"
+                          >
+                            <GripVertical className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            isCurrent
+                              ? onTogglePlay()
+                              : onPlayTrack(
+                                  track,
+                                  displayedTracks,
+                                  isMixEnabled ? opts.playlistId : undefined
+                                )
+                          }
+                          className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
+                        >
+                          <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0">
+                            <ArtworkImage
+                              src={track.thumbnail}
+                              trackId={track.id}
+                              alt={track.title}
+                              className="w-10 h-10"
+                              monochrome={monochromeArtwork}
+                            />
+                            <span
+                              className={`absolute inset-0 bg-black/55 flex items-center justify-center transition-opacity ${
+                                isCurrent ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                              }`}
+                            >
+                              {isCurrent && isPlaying ? (
+                                <Pause className="w-4 h-4 text-white" fill="currentColor" />
+                              ) : (
+                                <Play className="w-4 h-4 text-white ml-0.5" fill="currentColor" />
+                              )}
+                            </span>
+                          </div>
+
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-medium text-white truncate">{track.title}</p>
+                            <p className="text-xs text-[#9E9E9E] truncate mt-0.5">
+                              {track.artist}
+                              {track.album ? ` · ${track.album}` : ''}
+                            </p>
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-2 sm:gap-5 shrink-0 relative" data-playlist-menu>
+                          {isMixEnabled && (
+                            <>
+                              <span
+                                title={
+                                  meta?.bpm
+                                    ? `${meta.bpm} BPM (${meta.source === 'analyzed' ? 'Detected' : 'Manual'})`
+                                    : 'BPM not detected yet — click a transition to set manually'
+                                }
+                                className="hidden sm:inline-block w-14 text-right font-mono text-xs text-zinc-300 tabular-nums whitespace-nowrap"
+                              >
+                                {meta?.bpm ? `${meta.bpm}` : '—'}
+                              </span>
+                              <span
+                                title={
+                                  meta?.camelot
+                                    ? `${meta.key} (Camelot ${meta.camelot})`
+                                    : 'Key not detected yet — click a transition to set manually'
+                                }
+                                className="hidden sm:inline-block w-14 text-right font-mono text-xs text-zinc-300 tabular-nums whitespace-nowrap"
+                              >
+                                {meta?.camelot ? `${meta.camelot}` : '—'}
+                              </span>
+                            </>
+                          )}
+
+                          <span
+                            className={`font-mono text-xs text-[#9E9E9E] tabular-nums ${
+                              isMixEnabled ? 'w-10 text-right' : ''
                             }`}
                           >
-                            {isCurrent && isPlaying ? (
-                              <Pause className="w-4 h-4 text-white" fill="currentColor" />
-                            ) : (
-                              <Play className="w-4 h-4 text-white ml-0.5" fill="currentColor" />
-                            )}
+                            {track.durationLabel}
                           </span>
-                        </div>
-
-                        <div className="min-w-0 flex-1">
-                          <p className="text-sm font-medium text-white truncate">{track.title}</p>
-                          <p className="text-xs text-[#9E9E9E] truncate mt-0.5">
-                            {track.artist}
-                            {track.album ? ` · ${track.album}` : ''}
-                          </p>
-                        </div>
-                      </button>
-
-                      <div className="flex items-center gap-2 shrink-0 relative" data-playlist-menu>
-                        <span className="font-mono text-xs text-[#9E9E9E] tabular-nums">
-                          {track.durationLabel}
-                        </span>
 
                         <button
                           type="button"
@@ -613,12 +874,114 @@ export function PlaylistsPage({
                         )}
                       </div>
                     </div>
+
+                    {showTransitionRow && nextTrack && resolvedTrans && opts.playlistId && (
+                      <div className="pl-12 pr-3 py-0.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setEditingTransition({
+                              playlistId: opts.playlistId!,
+                              fromTrackId: track.id,
+                              toTrackId: nextTrack.id,
+                            })
+                          }
+                          className="group/tx w-full flex items-center gap-2.5 h-7 px-2.5 rounded-md hover:bg-white/[0.05] text-left transition-colors cursor-pointer"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              savedTransition.preset !== 'auto' ||
+                              keyComp?.status === 'exact' ||
+                              keyComp?.status === 'harmonic'
+                                ? 'bg-[#E4F0CC]'
+                                : 'bg-zinc-600 group-hover/tx:bg-zinc-400'
+                            }`}
+                          />
+                          <SlidersHorizontal className="w-3 h-3 text-zinc-500 group-hover/tx:text-[#E4F0CC] transition-colors shrink-0" />
+                          <span className="text-[11px] text-zinc-400 group-hover/tx:text-white transition-colors truncate">
+                            {getPresetMeta(resolvedTrans.preset).label}
+                            {savedTransition.preset === 'auto' ? ' (Auto)' : ''}
+                            {' · '}
+                            <span className="font-mono tabular-nums">
+                              {resolvedTrans.preset === 'hard_cut'
+                                ? '0s'
+                                : `${resolvedTrans.durationSec}s`}
+                            </span>
+                            {(keyComp?.status === 'exact' ||
+                              keyComp?.status === 'harmonic' ||
+                              bpmComp?.label) && (
+                              <span className="text-zinc-500">
+                                {keyComp?.status === 'exact' || keyComp?.status === 'harmonic'
+                                  ? ` · ${keyComp.label}`
+                                  : ''}
+                                {bpmComp?.label ? ` · ${bpmComp.label}` : ''}
+                              </span>
+                            )}
+                          </span>
+                          <span className="ml-auto text-[10px] text-zinc-500 opacity-0 group-hover/tx:opacity-100 transition-opacity shrink-0">
+                            Edit mix
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   );
                 })}
               </div>
             )}
           </div>
         </div>
+
+        {/* Transition Editor Modal */}
+        {editingTransition &&
+          opts.mode === 'local' &&
+          opts.playlistId === editingTransition.playlistId &&
+          onUpdatePlaylistMix && (() => {
+            const fromT = orderedTracks.find((t) => t.id === editingTransition.fromTrackId);
+            const toT = orderedTracks.find((t) => t.id === editingTransition.toTrackId);
+            if (!fromT || !toT) return null;
+            const key = getTransitionKey(fromT.id, toT.id);
+            const currentTx = mixConfig.transitions[key] ?? DEFAULT_TRANSITION;
+            return (
+              <MixTransitionPanel
+                fromTrack={fromT}
+                toTrack={toT}
+                fromMeta={trackMixMeta[fromT.id]}
+                toMeta={trackMixMeta[toT.id]}
+                transition={currentTx}
+                monochromeArtwork={monochromeArtwork}
+                instancePreset={instancePreset}
+                audioQuality={audioQuality}
+                isOffline={isOffline}
+                onChange={(nextTx) => {
+                  onUpdatePlaylistMix(opts.playlistId!, {
+                    ...mixConfig,
+                    enabled: true,
+                    transitions: {
+                      ...mixConfig.transitions,
+                      [key]: nextTx,
+                    },
+                  });
+                }}
+                onApplyToAll={(nextTx) => {
+                  const allTx: Record<string, MixTransition> = {};
+                  for (let i = 0; i < orderedTracks.length - 1; i++) {
+                    allTx[getTransitionKey(orderedTracks[i].id, orderedTracks[i + 1].id)] = {
+                      ...nextTx,
+                    };
+                  }
+                  onUpdatePlaylistMix(opts.playlistId!, {
+                    ...mixConfig,
+                    enabled: true,
+                    transitions: allTx,
+                  });
+                }}
+                onUpdateTrackMeta={(trackId, meta) => onUpdateTrackMixMeta?.(trackId, meta)}
+                onClose={() => setEditingTransition(null)}
+              />
+            );
+          })()}
       </div>
     );
   };
@@ -643,12 +1006,14 @@ export function PlaylistsPage({
   if (activeLocal) {
     return renderDetailView({
       mode: 'local',
+      playlistId: activeLocal.id,
       title: activeLocal.name,
       subtitle: activeLocal.description,
       thumbnail: activeLocal.coverImage,
       tracks: activeLocal.tracks,
-      sourceLabel:
-        activeLocal.sourceType === 'youtube_import'
+      sourceLabel: playlistMixStore[activeLocal.id]?.enabled
+        ? 'Mixed playlist'
+        : activeLocal.sourceType === 'youtube_import'
           ? 'Imported from YouTube'
           : isCloudSynced
             ? 'Personal cloud playlist'
@@ -865,7 +1230,20 @@ export function PlaylistsPage({
                   className="h-9 px-3 rounded-lg bg-white/[0.06] border border-white/10 text-xs text-white focus:outline-none focus:border-white/30"
                 />
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap">
+                <button
+                  type="button"
+                  onClick={() => setNewStartMixed((v) => !v)}
+                  aria-pressed={newStartMixed}
+                  className={`h-9 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
+                    newStartMixed
+                      ? 'bg-[#E4F0CC]/20 text-[#E4F0CC] hover:bg-[#E4F0CC]/30'
+                      : 'bg-white/10 text-zinc-300 hover:text-white hover:bg-white/15'
+                  }`}
+                >
+                  <MixIcon className="w-3.5 h-3.5" />
+                  <span>Mixed</span>
+                </button>
                 <button
                   type="submit"
                   className="h-9 px-4 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 whitespace-nowrap cursor-pointer"
@@ -1044,11 +1422,13 @@ export function PlaylistsPage({
                       className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
                     >
                       <div className="relative w-11 h-11 rounded-md overflow-hidden shrink-0">
-                        <ArtworkImage
-                          src={pl.coverImage || pl.tracks[0]?.thumbnail || ''}
+                        <PlaylistArtwork
+                          tracks={pl.tracks}
+                          fallbackSrc={pl.coverImage}
                           alt={pl.name}
                           className="w-11 h-11"
                           monochrome={monochromeArtwork}
+                          iconClassName="w-5 h-5 text-white/75"
                         />
                         {pl.tracks.length > 0 && (
                           <span
@@ -1076,6 +1456,15 @@ export function PlaylistsPage({
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2 min-w-0">
                           <p className="text-sm font-medium text-white truncate">{pl.name}</p>
+                          {playlistMixStore[pl.id]?.enabled && (
+                            <span
+                              title="Mixed playlist"
+                              className="inline-flex items-center gap-1 text-[10px] font-medium text-[#E4F0CC] shrink-0"
+                            >
+                              <MixIcon className="w-3.5 h-3.5" />
+                              <span>Mix</span>
+                            </span>
+                          )}
                           {pl.sourceType === 'youtube_import' && (
                             <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-medium text-zinc-300 shrink-0">
                               YouTube

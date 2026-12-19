@@ -30,6 +30,7 @@ import {
 import { formatBytes } from '../../utils/format';
 import { ArtistAvatar } from '../ArtistAvatar';
 import { ArtworkImage } from '../ArtworkImage';
+import { PlaylistArtwork } from '../PlaylistArtwork';
 
 interface LibraryPageProps {
   likedEntries: LikedTrackEntry[];
@@ -487,11 +488,13 @@ export function LibraryPage({
                         className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
                       >
                         <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0">
-                          <ArtworkImage
-                            src={pl.coverImage || pl.tracks[0]?.thumbnail || ''}
+                          <PlaylistArtwork
+                            tracks={pl.tracks}
+                            fallbackSrc={pl.coverImage}
                             alt={pl.name}
                             className="w-10 h-10"
                             monochrome={monochromeArtwork}
+                            iconClassName="w-4 h-4 text-white/75"
                           />
                           {pl.tracks.length > 0 && (
                             <span

@@ -132,6 +132,7 @@
         "thumbnail": { "type": "string", "maxLength": 1000 },
         "source": { "type": "string", "enum": ["newpipe", "ytmusic"], "maxLength": 20 },
         "playCount": { "type": "integer" },
+        "listenSeconds": { "type": "integer" },
         "playedAt": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

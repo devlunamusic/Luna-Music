@@ -16,6 +16,7 @@ export interface StreamHistoryStat {
   track: Track;
   playCount: number;
   playedAt: number;
+  listenSeconds?: number;
 }
 
 export interface PlaylistSummary {

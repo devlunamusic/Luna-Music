@@ -3,6 +3,7 @@ import {
   Download,
   Heart,
   Lock,
+  Moon,
   Pause,
   Play,
   RefreshCw,
@@ -21,6 +22,7 @@ import {
   EQ_PRESETS,
   type EqPresetId,
   type PlaybackOrigin,
+  type SleepTimerMode,
 } from '../hooks/useAudioPlayer';
 import {
   isTrackFullyDownloaded,
@@ -47,6 +49,8 @@ interface PlayerBarProps {
   playbackOrigin: PlaybackOrigin;
   shuffle: boolean;
   repeat: 'off' | 'all' | 'one';
+  sleepTimerMode: SleepTimerMode;
+  sleepTimerRemainingSec: number | null;
   isLiked: boolean;
   downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
@@ -63,6 +67,9 @@ interface PlayerBarProps {
   onSetEqBand: (bandIdx: number, gainDb: number) => void;
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
+  onSetSleepTimerMinutes: (minutes: number | null) => void;
+  onSetSleepTimerEndOfTrack: () => void;
+  onClearSleepTimer: () => void;
   onToggleLike: (track: Track) => void;
   onDownloadTrack?: (track: Track) => void;
   onOpenSettings: () => void;
@@ -72,6 +79,27 @@ interface PlayerBarProps {
 }
 
 const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const SLEEP_PRESET_MINUTES = [5, 10, 15, 30, 45, 60];
+
+function formatSleepCountdown(seconds: number): string {
+  const clamped = Math.max(0, Math.floor(seconds));
+  const hrs = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  const secs = clamped % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatSleepBadge(mode: SleepTimerMode, remainingSec: number | null): string | null {
+  if (mode === 'end_of_track') return 'Track';
+  if (mode === 'duration' && remainingSec !== null) {
+    if (remainingSec < 60) return formatSleepCountdown(remainingSec);
+    return `${Math.ceil(remainingSec / 60)}m`;
+  }
+  return null;
+}
 
 function SpeedPlayIcon() {
   return (
@@ -148,6 +176,8 @@ export function PlayerBar({
   playbackOrigin,
   shuffle,
   repeat,
+  sleepTimerMode,
+  sleepTimerRemainingSec,
   isLiked,
   downloadEntry,
   monochromeArtwork,
@@ -164,6 +194,9 @@ export function PlayerBar({
   onSetEqBand,
   onToggleShuffle,
   onCycleRepeat,
+  onSetSleepTimerMinutes,
+  onSetSleepTimerEndOfTrack,
+  onClearSleepTimer,
   onToggleLike,
   onDownloadTrack,
   onOpenSettings,
@@ -173,8 +206,10 @@ export function PlayerBar({
 }: PlayerBarProps) {
   const safeDuration = duration > 0 ? duration : 1;
   const progressRatio = Math.max(0, Math.min(1, currentTime / safeDuration));
+  const sleepActive = sleepTimerMode !== 'off';
+  const sleepBadge = formatSleepBadge(sleepTimerMode, sleepTimerRemainingSec);
 
-  const [activePopover, setActivePopover] = useState<'eq' | 'speed' | null>(null);
+  const [activePopover, setActivePopover] = useState<'eq' | 'speed' | 'sleep' | null>(null);
   const popoverRootRef = useRef<HTMLDivElement | null>(null);
 
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
@@ -522,6 +557,34 @@ export function PlayerBar({
           <SpeedPlayIcon />
         </button>
 
+        {/* 2b. Sleep Timer Button & Popover */}
+        <button
+          type="button"
+          onClick={() => setActivePopover((p) => (p === 'sleep' ? null : 'sleep'))}
+          title={
+            sleepTimerMode === 'end_of_track'
+              ? 'Sleep Timer (after current track)'
+              : sleepTimerMode === 'duration' && sleepTimerRemainingSec !== null
+                ? `Sleep Timer (${formatSleepCountdown(sleepTimerRemainingSec)} left)`
+                : 'Sleep Timer'
+          }
+          aria-label="Sleep Timer"
+          className={`h-7 rounded flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+            sleepBadge ? 'px-1.5' : 'w-7'
+          } ${
+            activePopover === 'sleep' || sleepActive
+              ? 'text-white'
+              : 'text-[#9E9E9E] hover:text-white'
+          }`}
+        >
+          <Moon className="w-[15px] h-[15px] shrink-0" />
+          {sleepBadge && (
+            <span className="font-mono text-[10px] leading-none tabular-nums whitespace-nowrap">
+              {sleepBadge}
+            </span>
+          )}
+        </button>
+
         {/* 3. Queue Drawer Button */}
         <button
           type="button"
@@ -686,6 +749,82 @@ export function PlayerBar({
                 );
               })}
             </div>
+          </div>
+        )}
+
+        {/* Sleep Timer Floating Popover */}
+        {activePopover === 'sleep' && (
+          <div className="absolute right-4 bottom-16 w-56 rounded-2xl shadow-lg p-3 z-50 bg-[#1A1A1A] border border-white/10">
+            <div className="flex items-center justify-between gap-2 mb-2.5">
+              <span className="text-xs font-semibold text-white">Sleep Timer</span>
+              {sleepTimerMode === 'duration' && sleepTimerRemainingSec !== null ? (
+                <span className="font-mono text-[11px] text-zinc-300 tabular-nums">
+                  {formatSleepCountdown(sleepTimerRemainingSec)}
+                </span>
+              ) : sleepTimerMode === 'end_of_track' ? (
+                <span className="text-[11px] text-zinc-300">End of track</span>
+              ) : (
+                <span className="text-[11px] text-[#9E9E9E]">Off</span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-3 gap-1">
+              {SLEEP_PRESET_MINUTES.map((mins) => {
+                const isApproxActive =
+                  sleepTimerMode === 'duration' &&
+                  sleepTimerRemainingSec !== null &&
+                  Math.ceil(sleepTimerRemainingSec / 60) === mins;
+                return (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => {
+                      onSetSleepTimerMinutes(mins);
+                      setActivePopover(null);
+                    }}
+                    className={`h-8 rounded-lg font-mono text-xs tabular-nums cursor-pointer transition-colors ${
+                      isApproxActive
+                        ? 'bg-white text-black font-semibold'
+                        : 'bg-[#242424] text-zinc-300 hover:text-white hover:bg-[#2E2E2E]'
+                    }`}
+                  >
+                    {mins}m
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                onSetSleepTimerEndOfTrack();
+                setActivePopover(null);
+              }}
+              className={`w-full h-8 mt-1.5 px-2.5 rounded-lg text-xs cursor-pointer transition-colors ${
+                sleepTimerMode === 'end_of_track'
+                  ? 'bg-white text-black font-semibold'
+                  : 'bg-[#242424] text-zinc-300 hover:text-white hover:bg-[#2E2E2E]'
+              }`}
+            >
+              Stop after current track
+            </button>
+
+            <p className="text-[11px] text-[#9E9E9E] mt-2.5 leading-snug">
+              Fades out smoothly over the final 10s
+            </p>
+
+            {sleepActive && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClearSleepTimer();
+                  setActivePopover(null);
+                }}
+                className="w-full h-7 mt-2 rounded-lg text-[11px] text-zinc-300 hover:text-white hover:bg-[#242424] transition-colors cursor-pointer"
+              >
+                Cancel timer
+              </button>
+            )}
           </div>
         )}
       </div>

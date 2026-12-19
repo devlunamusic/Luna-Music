@@ -5,6 +5,7 @@ import { ArtworkImage } from './components/ArtworkImage';
 import { AuthModal } from './components/AuthModal';
 import { FullPlayer } from './components/FullPlayer';
 import { PlayerBar } from './components/PlayerBar';
+import { QueueDrawer } from './components/QueueDrawer';
 import { SearchOverlay } from './components/SearchOverlay';
 import { SidebarSlider } from './components/SidebarSlider';
 import { HomePage } from './components/pages/HomePage';
@@ -31,6 +32,7 @@ import {
 import {
   addTrackToPlaylistInCloud,
   clearAllStreamHistoryInCloud,
+  addTrackListenSecondsInCloud,
   clearSearchHistoryInCloud,
   createPlaylistInCloud,
   deletePlaylistInCloud,
@@ -52,6 +54,7 @@ import {
   removeSubscribedArtistFromCloud,
   setCachedCanonicalUid,
   subscribeLikedTracksFromCloud,
+  subscribeStreamHistoryFromCloud,
   syncLocalUserDataToCloud,
 } from './lib/userDataService';
 import {
@@ -105,6 +108,18 @@ import {
   prewarmStreamInfo,
 } from './lib/apiClient';
 import { cleanArtistLookupName, stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
+import {
+  getTransitionKey,
+  loadPlaylistMixStore,
+  loadTrackMixMetaStore,
+  resolveMixTransition,
+  savePlaylistMixStore,
+  saveTrackMixMetaStore,
+  type PlaylistMixConfig,
+  type PlaylistMixStore,
+  type TrackMixMeta,
+  type TrackMixMetaStore,
+} from './utils/mixEngine';
 import {
   isTrackAudioCached,
   isTrackFullyDownloaded,
@@ -686,6 +701,11 @@ export default function App() {
   const [streamStats, setStreamStats] = useState<StreamHistoryStat[]>([]);
   const streamStatsRef = useRef<StreamHistoryStat[]>(streamStats);
   streamStatsRef.current = streamStats;
+  const listenSessionRef = useRef<{
+    track: Track | null;
+    lastTime: number;
+    accumulatedSec: number;
+  }>({ track: null, lastTime: 0, accumulatedSec: 0 });
   const [recentSearches, setRecentSearches] = useState<Track[]>([]);
   const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
   const personalizedSignatureRef = useRef<string | null>(null);
@@ -745,7 +765,63 @@ export default function App() {
     trackPlayCallbackRef.current(track);
   }, []);
 
-  const player = useAudioPlayer(settings, effectiveOffline, handlePlayerTrackStart);
+  const [playlistMixStore, setPlaylistMixStore] = useState<PlaylistMixStore>(() =>
+    loadPlaylistMixStore()
+  );
+  const [trackMixMeta, setTrackMixMeta] = useState<TrackMixMetaStore>(() =>
+    loadTrackMixMetaStore()
+  );
+  const playlistMixStoreRef = useRef<PlaylistMixStore>(playlistMixStore);
+  playlistMixStoreRef.current = playlistMixStore;
+  const trackMixMetaRef = useRef<TrackMixMetaStore>(trackMixMeta);
+  trackMixMetaRef.current = trackMixMeta;
+  const activeMixPlaylistIdRef = useRef<string | null>(null);
+
+  const handleUpdatePlaylistMix = useCallback((playlistId: string, next: PlaylistMixConfig) => {
+    setPlaylistMixStore((prev) => {
+      const updated = { ...prev, [playlistId]: next };
+      savePlaylistMixStore(updated);
+      return updated;
+    });
+  }, []);
+
+  const handleUpdateTrackMixMeta = useCallback((trackId: string, meta: TrackMixMeta | null) => {
+    setTrackMixMeta((prev) => {
+      const updated = { ...prev };
+      if (!meta) delete updated[trackId];
+      else updated[trackId] = meta;
+      saveTrackMixMetaStore(updated);
+      return updated;
+    });
+  }, []);
+
+  const mixHooks = useMemo(
+    () => ({
+      isPlaylistMixActive: () => {
+        const plId = activeMixPlaylistIdRef.current;
+        return Boolean(plId && playlistMixStoreRef.current[plId]?.enabled);
+      },
+      resolveTransition: (fromTrack: Track, toTrack: Track) => {
+        const fromMeta = trackMixMetaRef.current[fromTrack.id];
+        const toMeta = trackMixMetaRef.current[toTrack.id];
+        const plId = activeMixPlaylistIdRef.current;
+        const cfg = plId ? playlistMixStoreRef.current[plId] : undefined;
+        if (cfg?.enabled) {
+          const tx = cfg.transitions[getTransitionKey(fromTrack.id, toTrack.id)];
+          return resolveMixTransition(tx, fromMeta, toMeta);
+        }
+        return resolveMixTransition(null, fromMeta, toMeta);
+      },
+      onTrackMixMetaAnalyzed: (trackId: string, meta: TrackMixMeta) => {
+        const existing = trackMixMetaRef.current[trackId];
+        if (existing?.source === 'manual') return;
+        handleUpdateTrackMixMeta(trackId, meta);
+      },
+    }),
+    [handleUpdateTrackMixMeta]
+  );
+
+  const player = useAudioPlayer(settings, effectiveOffline, handlePlayerTrackStart, mixHooks);
   const playerTrackRef = useRef<Track | null>(player.currentTrack);
   playerTrackRef.current = player.currentTrack;
   const playerTimeRef = useRef<number>(player.currentTime);
@@ -944,6 +1020,7 @@ export default function App() {
         track,
         playCount: (existing?.playCount || 0) + 1,
         playedAt,
+        listenSeconds: existing?.listenSeconds || 0,
       };
       return [updated, ...prev.filter((s) => s.track.id !== track.id)].slice(0, 200);
     });
@@ -1895,6 +1972,122 @@ export default function App() {
     storageScope,
   ]);
 
+  // Real-time Firestore listener for user's listening history & stats (Top tracks, Top artists, Recent)
+  useEffect(() => {
+    if (!cloudUid || effectiveOffline || loadedScope !== storageScope) return;
+    let active = true;
+
+    const unsubscribe = subscribeStreamHistoryFromCloud(
+      cloudUid,
+      (cloudStats) => {
+        if (!active) return;
+        firestoreRecoveryAttemptsRef.current = 0;
+        const cloudTracks = cloudStats.map((s) => s.track);
+        streamStatsRef.current = cloudStats;
+        setStreamStats(cloudStats);
+        recentTracksRef.current = cloudTracks;
+        setRecentTracks(cloudTracks);
+      },
+      (err) => {
+        if (!active) return;
+        reportCloudError(err);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [
+    cloudUid,
+    effectiveOffline,
+    firestoreRecoveryGen,
+    loadedScope,
+    reportCloudError,
+    storageScope,
+  ]);
+
+  // Flush accumulated real listening time to Firestore on track switch, pause, profile open, or pagehide
+  const flushListenSession = useCallback(
+    (forceMinSec = 5) => {
+      const session = listenSessionRef.current;
+      const track = session.track;
+      const delta = Math.floor(session.accumulatedSec);
+      if (!track || delta < forceMinSec) return;
+      session.accumulatedSec -= delta;
+
+      setStreamStats((prev) => {
+        const idx = prev.findIndex((s) => s.track.id === track.id);
+        if (idx < 0) return prev;
+        const next = [...prev];
+        const cur = next[idx];
+        next[idx] = {
+          ...cur,
+          listenSeconds: (cur.listenSeconds || 0) + delta,
+        };
+        return next;
+      });
+
+      if (cloudUid && !effectiveOffline) {
+        void addTrackListenSecondsInCloud(cloudUid, track, delta).catch(reportCloudError);
+      }
+    },
+    [cloudUid, effectiveOffline, reportCloudError]
+  );
+
+  // Accumulate elapsed seconds accurately while ignoring manual seeks
+  useEffect(() => {
+    const curTrack = player.currentTrack;
+    const session = listenSessionRef.current;
+    if (!curTrack) {
+      flushListenSession(2);
+      session.track = null;
+      session.lastTime = 0;
+      return;
+    }
+    if (session.track?.id !== curTrack.id) {
+      flushListenSession(2);
+      session.track = curTrack;
+      session.lastTime = player.currentTime || 0;
+      session.accumulatedSec = 0;
+      return;
+    }
+    if (player.isPlaying) {
+      const nowTime = player.currentTime || 0;
+      const diff = nowTime - session.lastTime;
+      if (diff > 0 && diff <= 5) {
+        session.accumulatedSec += diff;
+      }
+      session.lastTime = nowTime;
+      if (session.accumulatedSec >= 30) {
+        flushListenSession(30);
+      }
+    } else {
+      session.lastTime = player.currentTime || 0;
+      flushListenSession(3);
+    }
+  }, [flushListenSession, player.currentTime, player.currentTrack, player.isPlaying]);
+
+  useEffect(() => {
+    if (profileOpen) {
+      flushListenSession(1);
+    }
+  }, [flushListenSession, profileOpen]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushListenSession(2);
+    };
+    const onPageHide = () => flushListenSession(1);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      flushListenSession(1);
+    };
+  }, [flushListenSession]);
+
   useEffect(() => {
     if (activePage !== 'liked' || !cloudUid || effectiveOffline || loadedScope !== storageScope) {
       return;
@@ -2454,8 +2647,13 @@ export default function App() {
   }, [storageScope]);
 
   const handlePlayTrack = useCallback(
-    (track: Track, queue?: Track[], options?: { suggestQueue?: boolean }) => {
+    (
+      track: Track,
+      queue?: Track[],
+      options?: { suggestQueue?: boolean; mixPlaylistId?: string }
+    ) => {
       userInteractedPlaybackRef.current = true;
+      activeMixPlaylistIdRef.current = options?.mixPlaylistId ?? null;
 
       queueSuggestAbortRef.current?.abort();
       queueSuggestAbortRef.current = null;
@@ -2574,7 +2772,7 @@ export default function App() {
   }, [cloudUid, reportCloudError, storageScope]);
 
   const handleCreatePlaylist = useCallback(
-    (name: string, description: string) => {
+    (name: string, description: string, startMixed?: boolean) => {
       if (!requireLogin('create playlists')) return;
       const newPlaylist: UserPlaylist = {
         id: `pl-${Date.now()}`,
@@ -2586,13 +2784,16 @@ export default function App() {
         sourceType: 'created',
       };
       setUserPlaylists((prev) => [newPlaylist, ...prev]);
+      if (startMixed) {
+        handleUpdatePlaylistMix(newPlaylist.id, { enabled: true, transitions: {} });
+      }
       if (cloudUid) {
         void createPlaylistInCloud(cloudUid, newPlaylist).catch(reportCloudError);
       } else if (currentUser) {
         markPendingCloudSync(storageScope);
       }
     },
-    [cloudUid, currentUser, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
+    [cloudUid, currentUser, handleUpdatePlaylistMix, markPendingCloudSync, reportCloudError, requireLogin, storageScope, userPlaylists.length]
   );
 
   const handleImportYouTubePlaylist = useCallback(
@@ -3425,12 +3626,21 @@ export default function App() {
                     onAddToQueue={handleAddTracksToQueue}
                     currentTrackId={player.currentTrack?.id}
                     isPlaying={player.isPlaying}
-                    onPlayTrack={handlePlayTrack}
+                    onPlayTrack={(track, queue, mixPlaylistId) =>
+                      handlePlayTrack(track, queue, mixPlaylistId ? { mixPlaylistId } : undefined)
+                    }
                     onTogglePlay={player.togglePlay}
                     likedMap={likedMap}
                     onToggleLike={handleToggleLike}
                     onAddToPlaylist={handleAddToPlaylist}
+                    playlistMixStore={playlistMixStore}
+                    trackMixMeta={trackMixMeta}
+                    onUpdatePlaylistMix={handleUpdatePlaylistMix}
+                    onUpdateTrackMixMeta={handleUpdateTrackMixMeta}
                     monochromeArtwork={settings.monochromeArtwork}
+                    instancePreset={settings.instancePreset}
+                    audioQuality={settings.audioQuality}
+                    isOffline={effectiveOffline}
                     isLoggedIn={Boolean(currentUser)}
                     isCloudSynced={Boolean(cloudUid)}
                     onOpenAuth={() => setAuthModalOpen(true)}
@@ -3531,55 +3741,17 @@ export default function App() {
 
           {/* Optional Right Queue Panel */}
           {queueOpen && (
-            <aside className="w-[290px] rounded-xl bg-[var(--luna-surface)] p-4 flex flex-col gap-3 shrink-0 overflow-hidden transition-colors duration-200">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-white">Queue</h2>
-                <button
-                  type="button"
-                  onClick={() => setQueueOpen(false)}
-                  aria-label="Close queue"
-                  className="text-[#9E9E9E] hover:text-white cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="flex-1 overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar flex flex-col gap-1">
-                {player.queue.length === 0 ? (
-                  <p className="text-xs text-[#9E9E9E] py-6 text-center">Queue is empty</p>
-                ) : (
-                  player.queue.map((t) => {
-                    const isCurrent = t.id === player.currentTrack?.id;
-                    return (
-                      <button
-                        key={t.id}
-                        type="button"
-                        onClick={() => handlePlayTrack(t, player.queue)}
-                        className={`flex items-center gap-2.5 p-2 rounded-lg text-left cursor-pointer ${
-                          isCurrent ? 'bg-[#222222]' : 'hover:bg-[#1C1C1C]'
-                        }`}
-                      >
-                        <ArtworkImage
-                          src={t.thumbnail}
-                          trackId={t.id}
-                          alt={t.title}
-                          className="w-9 h-9 rounded"
-                          monochrome={settings.monochromeArtwork}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-medium text-white truncate">{t.title}</p>
-                          <p className="text-[11px] text-[#9E9E9E] truncate">{t.artist}</p>
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-                {queueSuggestLoading && (
-                  <p className="text-[11px] text-[#9E9E9E] px-2 py-2">
-                    Loading suggested Up Next tracks…
-                  </p>
-                )}
-              </div>
-            </aside>
+            <QueueDrawer
+              queue={player.queue}
+              currentTrackId={player.currentTrack?.id}
+              monochromeArtwork={settings.monochromeArtwork}
+              suggestLoading={queueSuggestLoading}
+              onClose={() => setQueueOpen(false)}
+              onPlayTrack={(t) => handlePlayTrack(t, player.queue)}
+              onReorderQueue={player.reorderQueue}
+              onRemoveFromQueue={player.removeFromQueue}
+              onClearAll={() => player.clearQueue({ keepCurrent: false })}
+            />
           )}
         </div>
 
@@ -3598,6 +3770,8 @@ export default function App() {
             playbackOrigin={player.playbackOrigin}
             shuffle={player.shuffle}
             repeat={player.repeat}
+            sleepTimerMode={player.sleepTimerMode}
+            sleepTimerRemainingSec={player.sleepTimerRemainingSec}
             isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
             downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
             monochromeArtwork={settings.monochromeArtwork}
@@ -3612,6 +3786,9 @@ export default function App() {
             onSetPlaybackRate={player.setPlaybackRate}
             onApplyEqPreset={player.applyEqPreset}
             onSetEqBand={player.setEqBand}
+            onSetSleepTimerMinutes={player.setSleepTimerMinutes}
+            onSetSleepTimerEndOfTrack={player.setSleepTimerEndOfTrack}
+            onClearSleepTimer={player.clearSleepTimer}
             onToggleShuffle={() => player.setShuffle((s) => !s)}
             onCycleRepeat={() =>
               player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
@@ -3657,6 +3834,7 @@ export default function App() {
         shuffle={player.shuffle}
         repeat={player.repeat}
         isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
+        autoMixEnabled={Boolean(settings.autoMix)}
         downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
         monochromeArtwork={settings.monochromeArtwork}
         onClose={() => setNowPlayingOpen(false)}
@@ -3670,6 +3848,9 @@ export default function App() {
           player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
         }
         onToggleLike={handleToggleLike}
+        onToggleAutoMix={() =>
+          setSettings((prev) => ({ ...prev, autoMix: !(prev.autoMix ?? false) }))
+        }
         onDownloadTrack={handleDownloadTrack}
         onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
       />

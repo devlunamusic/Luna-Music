@@ -21,7 +21,6 @@ import { isTauriRuntime } from '../../lib/vaultBridge';
 import type {
   ApiStatus,
   AppSettings,
-  CrossfadeCurve,
   VaultStats,
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
@@ -97,7 +96,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'playback',
         label: 'Playback',
         keywords:
-          'playback streaming audio quality bitrate download quality auto mix crossfade duration seconds curve transition skip silence outro intro equalizer eq speed normalization sound level',
+          'playback streaming audio quality bitrate download quality auto mix transition skip silence outro intro equalizer eq speed normalization sound level',
         icon: Play,
       },
     ],
@@ -144,12 +143,6 @@ const SECTION_META: Record<SettingsSectionId, { title: string }> = {
 };
 
 const PLAYBACK_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const;
-const CROSSFADE_DURATION_OPTIONS = [1, 2, 4, 6, 8, 12] as const;
-const CROSSFADE_CURVE_OPTIONS: Array<{ id: CrossfadeCurve; label: string }> = [
-  { id: 'equal_power', label: 'Equal Power' },
-  { id: 'smooth', label: 'Smooth' },
-  { id: 'linear', label: 'Linear' },
-];
 
 function ToggleSwitch({
   checked,
@@ -783,7 +776,7 @@ export function SettingsPage({
                         Enable Auto Mix
                       </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Crossfade smoothly between tracks instead of hard cuts
+                        Blend smoothly between tracks using smart preset transitions
                       </p>
                     </div>
                     <ToggleSwitch
@@ -793,88 +786,6 @@ export function SettingsPage({
                         onUpdateSettings({ autoMix: !(settings.autoMix ?? false) })
                       }
                     />
-                  </div>
-
-                  {/* Crossfade Duration */}
-                  <div
-                    className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
-                      settings.autoMix ? 'opacity-100' : 'opacity-55'
-                    }`}
-                  >
-                    <div>
-                      <p className="text-sm font-medium text-white">
-                        Crossfade Duration
-                      </p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        Overlap length between outgoing and incoming songs
-                      </p>
-                    </div>
-                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
-                      {CROSSFADE_DURATION_OPTIONS.map((sec) => {
-                        const currentSec = settings.crossfadeSeconds ?? 4;
-                        const active = Math.abs(currentSec - sec) < 0.1;
-                        return (
-                          <button
-                            key={sec}
-                            type="button"
-                            onClick={() =>
-                              onUpdateSettings({
-                                autoMix: true,
-                                crossfadeSeconds: sec,
-                              })
-                            }
-                            className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-[#2A2A2A] text-white font-medium'
-                                : 'text-zinc-400 hover:text-white'
-                            }`}
-                          >
-                            {sec}s
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Transition Curve */}
-                  <div
-                    className={`px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap transition-opacity ${
-                      settings.autoMix ? 'opacity-100' : 'opacity-55'
-                    }`}
-                  >
-                    <div>
-                      <p className="text-sm font-medium text-white">
-                        Transition Curve
-                      </p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        Volume blend shape during song transitions
-                      </p>
-                    </div>
-                    <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0 flex-wrap">
-                      {CROSSFADE_CURVE_OPTIONS.map((curve) => {
-                        const active =
-                          (settings.crossfadeCurve || 'equal_power') === curve.id;
-                        return (
-                          <button
-                            key={curve.id}
-                            type="button"
-                            onClick={() =>
-                              onUpdateSettings({
-                                autoMix: true,
-                                crossfadeCurve: curve.id,
-                              })
-                            }
-                            className={`px-2.5 py-1 text-xs rounded-md whitespace-nowrap transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-[#2A2A2A] text-white font-medium'
-                                : 'text-zinc-400 hover:text-white'
-                            }`}
-                          >
-                            {curve.label}
-                          </button>
-                        );
-                      })}
-                    </div>
                   </div>
 
                   {/* Skip Silence */}

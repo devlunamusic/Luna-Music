@@ -13,6 +13,7 @@ import { formatListeningTime, formatTime } from '../utils/format';
 import { ArtistAvatar } from './ArtistAvatar';
 import { parseArtistSegments } from './ArtistLinks';
 import { ArtworkImage } from './ArtworkImage';
+import { PlaylistArtwork } from './PlaylistArtwork';
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -92,10 +93,22 @@ export function ProfileModal({
     }));
   }, [recentTracks, streamStats, user]);
 
-  // Derived user top tracks (ranked by how many times user played each track)
+  const getStatListenSeconds = (s: StreamHistoryStat): number => {
+    if (typeof s.listenSeconds === 'number' && Number.isFinite(s.listenSeconds) && s.listenSeconds > 0) {
+      return s.listenSeconds;
+    }
+    return Math.max(0, (s.track.durationSeconds || 0) * Math.max(1, s.playCount || 1));
+  };
+
+  // Derived user top tracks (ranked by most time listened according to database history)
   const topTracks: StreamHistoryStat[] = useMemo(() => {
     const list = [...effectiveStats];
-    list.sort((a, b) => b.playCount - a.playCount || b.playedAt - a.playedAt);
+    list.sort(
+      (a, b) =>
+        getStatListenSeconds(b) - getStatListenSeconds(a) ||
+        b.playCount - a.playCount ||
+        b.playedAt - a.playedAt
+    );
     return list.slice(0, 5);
   }, [effectiveStats]);
 
@@ -145,9 +158,9 @@ export function ProfileModal({
     return list.slice(0, 5);
   }, [effectiveStats]);
 
-  // Total listening time
+  // Total listening time across user's synced database history
   const totalSeconds = useMemo(() => {
-    return effectiveStats.reduce((sum, s) => sum + (s.track.durationSeconds || 0) * s.playCount, 0);
+    return effectiveStats.reduce((sum, s) => sum + getStatListenSeconds(s), 0);
   }, [effectiveStats]);
 
   // Recent tracks
@@ -199,7 +212,7 @@ export function ProfileModal({
                     alt={displayName}
                     referrerPolicy="no-referrer"
                     onError={() => setAvatarFailed(true)}
-                    className="w-full h-full object-cover"
+                    className="w-full h-full object-cover grayscale"
                   />
                 ) : (
                   <span
@@ -280,9 +293,16 @@ export function ProfileModal({
               <div className="flex flex-col gap-3">
                 {/* Top tracks card */}
                 <div className="bg-[#181818] border border-white/5 rounded-2xl p-3.5 flex flex-col gap-2 shadow-lg">
-                  <div className="flex items-baseline gap-1.5">
-                    <h3 className="text-sm font-bold text-white tracking-tight">Top tracks</h3>
-                    <span className="text-xs text-zinc-400 font-medium">Month</span>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <div className="flex items-baseline gap-1.5">
+                      <h3 className="text-sm font-bold text-white tracking-tight">Top tracks</h3>
+                      <span className="text-[11px] text-zinc-400 font-medium">Most listened</span>
+                    </div>
+                    {totalSeconds > 0 && (
+                      <span className="text-[11px] text-zinc-400 font-mono tabular-nums">
+                        {formatListeningTime(totalSeconds)}
+                      </span>
+                    )}
                   </div>
 
                   {loadingStats && topTracks.length === 0 ? (
@@ -299,12 +319,13 @@ export function ProfileModal({
                 <div className="flex flex-col gap-0.5">
                   {topTracks.map((stat, idx) => {
                     const isCurrent = stat.track.id === currentTrack?.id;
+                    const listenedSec = getStatListenSeconds(stat);
                     return (
                       <button
                         key={`${stat.track.id}-${idx}`}
                         type="button"
                         onClick={() => onPlayTrack(stat.track, topTracks.map((s) => s.track))}
-                        title={`${stat.track.title} (${stat.playCount} ${stat.playCount === 1 ? 'play' : 'plays'})`}
+                        title={`${stat.track.title} (${formatListeningTime(listenedSec)} · ${stat.playCount} ${stat.playCount === 1 ? 'play' : 'plays'})`}
                         className={`group w-full flex items-center gap-2.5 p-1 rounded-xl transition-colors cursor-pointer text-left ${
                           isCurrent ? 'bg-[#262626]' : 'hover:bg-[#202020]'
                         }`}
@@ -342,6 +363,12 @@ export function ProfileModal({
                             {stat.track.artist}
                           </p>
                         </div>
+
+                        {listenedSec > 0 && (
+                          <span className="text-[10px] text-zinc-500 font-mono tabular-nums shrink-0 pr-1">
+                            {formatListeningTime(listenedSec)}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
@@ -421,7 +448,7 @@ export function ProfileModal({
             <div className="relative bg-[#181818] border border-white/5 rounded-2xl p-3.5 flex flex-col gap-2 shadow-lg overflow-hidden min-h-[185px]">
               <div className="flex items-baseline gap-1.5 z-10">
                 <h3 className="text-sm font-bold text-white tracking-tight">Top artists</h3>
-                <span className="text-xs text-zinc-400 font-medium">Month</span>
+                <span className="text-[11px] text-zinc-400 font-medium">Most streamed</span>
               </div>
 
               {topArtists.length > 0 && (
@@ -478,8 +505,11 @@ export function ProfileModal({
                       <div className="w-5 h-5 rounded-full overflow-hidden shrink-0 bg-zinc-800">
                         <ArtistAvatar artist={item.artist} className="w-full h-full object-cover" monochrome={monochromeArtwork} />
                       </div>
-                      <span className="text-xs font-medium text-white truncate max-w-[130px]">
+                      <span className="text-xs font-medium text-white truncate max-w-[110px]">
                         {item.artist}
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-zinc-400 shrink-0">
+                        {item.totalPlays}
                       </span>
                     </div>
                   ))}
@@ -506,13 +536,14 @@ export function ProfileModal({
                       className="p-2 rounded-xl bg-[#222222] hover:bg-[#2A2A2A] border border-white/5 flex items-center gap-2 text-left transition-colors cursor-pointer"
                     >
                       <div className="w-8 h-8 rounded-lg overflow-hidden bg-zinc-800 shrink-0">
-                        {pl.coverImage ? (
-                          <ArtworkImage src={pl.coverImage} alt={pl.name} className="w-full h-full object-cover" monochrome={monochromeArtwork} />
-                        ) : (
-                          <div className="w-full h-full flex items-center justify-center text-zinc-500">
-                            <ListMusic className="w-4 h-4" />
-                          </div>
-                        )}
+                        <PlaylistArtwork
+                          tracks={pl.tracks}
+                          fallbackSrc={pl.coverImage}
+                          alt={pl.name}
+                          className="w-full h-full"
+                          monochrome={monochromeArtwork}
+                          iconClassName="w-4 h-4 text-zinc-500"
+                        />
                       </div>
                       <div className="min-w-0 flex-1">
                         <p className="text-xs font-medium text-white truncate">{pl.name}</p>

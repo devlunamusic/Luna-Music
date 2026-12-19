@@ -630,23 +630,7 @@ export async function loadUserAccountData(uidRaw: string): Promise<CloudUserData
     };
   });
 
-  const streamStats: StreamHistoryStat[] = streamSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      track: {
-        id: String(data.trackId || d.id),
-        title: String(data.title || 'Untitled Track'),
-        artist: String(data.artist || 'Unknown Artist'),
-        album: typeof data.album === 'string' ? data.album : undefined,
-        durationSeconds: Number(data.durationSeconds || 0),
-        durationLabel: String(data.durationLabel || '0:00'),
-        thumbnail: String(data.thumbnail || ''),
-        source: normalizeSource(data.source),
-      },
-      playCount: Math.max(1, Number(data.playCount || 1)),
-      playedAt: Number(data.playedAt || Date.now()),
-    };
-  });
+  const streamStats: StreamHistoryStat[] = streamSnap.docs.map(parseStreamHistoryDoc);
 
   const streamHistory: Track[] = streamStats.map((s) => s.track);
 
@@ -772,23 +756,7 @@ export async function loadProfileStatsFromCloud(uidRaw: string): Promise<{
     })
   );
 
-  const streamStats: StreamHistoryStat[] = streamSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      track: {
-        id: String(data.trackId || d.id),
-        title: String(data.title || 'Untitled Track'),
-        artist: String(data.artist || 'Unknown Artist'),
-        album: typeof data.album === 'string' ? data.album : undefined,
-        durationSeconds: Number(data.durationSeconds || 0),
-        durationLabel: String(data.durationLabel || '0:00'),
-        thumbnail: String(data.thumbnail || ''),
-        source: normalizeSource(data.source),
-      },
-      playCount: Math.max(1, Number(data.playCount || 1)),
-      playedAt: Number(data.playedAt || Date.now()),
-    };
-  });
+  const streamStats: StreamHistoryStat[] = streamSnap.docs.map(parseStreamHistoryDoc);
 
   const streamHistory: Track[] = streamStats.map((s) => s.track);
 
@@ -812,6 +780,72 @@ export async function loadLikedTracksFromCloud(
   } catch (error) {
     if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
     handleFirestoreError(error, OperationType.LIST, likedPath);
+  }
+}
+
+function parseStreamHistoryDoc(d: QueryDocumentSnapshot<DocumentData>): StreamHistoryStat {
+  const data = d.data();
+  const rawListen = Number(data.listenSeconds);
+  const listenSeconds =
+    Number.isFinite(rawListen) && rawListen >= 0
+      ? Math.min(100000000, Math.round(rawListen))
+      : undefined;
+  return {
+    track: {
+      id: String(data.trackId || d.id),
+      title: String(data.title || 'Untitled Track'),
+      artist: String(data.artist || 'Unknown Artist'),
+      album: typeof data.album === 'string' ? data.album : undefined,
+      durationSeconds: Number(data.durationSeconds || 0),
+      durationLabel: String(data.durationLabel || '0:00'),
+      thumbnail: String(data.thumbnail || ''),
+      source: normalizeSource(data.source),
+    },
+    playCount: Math.max(1, Number(data.playCount || 1)),
+    playedAt: Number(data.playedAt || Date.now()),
+    ...(listenSeconds !== undefined ? { listenSeconds } : {}),
+  };
+}
+
+export function subscribeStreamHistoryFromCloud(
+  uidRaw: string,
+  onData: (stats: StreamHistoryStat[]) => void,
+  onError?: (error: unknown) => void
+): Unsubscribe {
+  if (!db) return () => {};
+  const uid = sanitizeId(uidRaw);
+  const streamPath = `users/${uid}/streamHistory`;
+  try {
+    const q = query(collection(db, streamPath), orderBy('playedAt', 'desc'), limit(250));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onData(snap.docs.map(parseStreamHistoryDoc));
+      },
+      (error) => {
+        if (isFirestoreOfflineError(error)) return;
+        if (isFirestoreInternalAssertionError(error)) {
+          void recoverFirestoreClient().finally(() => {
+            onError?.(error);
+          });
+          return;
+        }
+        try {
+          handleFirestoreError(error, OperationType.LIST, streamPath);
+        } catch (wrapped) {
+          onError?.(wrapped);
+        }
+      }
+    );
+  } catch (err) {
+    if (isFirestoreInternalAssertionError(err)) {
+      void recoverFirestoreClient().finally(() => {
+        onError?.(err);
+      });
+      return () => {};
+    }
+    onError?.(err);
+    return () => {};
   }
 }
 
@@ -1272,6 +1306,7 @@ export async function recordStreamHistoryInCloud(
         uid,
         ...fields,
         playCount: 1,
+        listenSeconds: 0,
         playedAt: Date.now(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1281,9 +1316,65 @@ export async function recordStreamHistoryInCloud(
         title: fields.title,
         artist: fields.artist,
         ...(fields.album ? { album: fields.album } : {}),
+        ...(fields.durationSeconds > 0
+          ? {
+              durationSeconds: fields.durationSeconds,
+              durationLabel: fields.durationLabel,
+            }
+          : {}),
         thumbnail: fields.thumbnail,
         playCount: increment(1),
         playedAt: Date.now(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    if (isFirestoreOfflineError(error)) throw new FirestoreOfflineError();
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function addTrackListenSecondsInCloud(
+  uidRaw: string,
+  track: Track,
+  deltaSeconds: number
+): Promise<void> {
+  const safeDelta = Math.max(0, Math.min(3600, Math.round(deltaSeconds)));
+  if (safeDelta < 1) return;
+  const uid = sanitizeId(uidRaw);
+  const fields = sanitizeTrackFields(track);
+  const path = `users/${uid}/streamHistory/${fields.trackId}`;
+  const ref = doc(db, 'users', uid, 'streamHistory', fields.trackId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...fields,
+        playCount: 1,
+        listenSeconds: safeDelta,
+        playedAt: Date.now(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existingData = snap.data();
+      const existingListen = Number(existingData.listenSeconds || 0);
+      const nextListen = Math.min(
+        100000000,
+        Math.max(0, Math.round(Number.isFinite(existingListen) ? existingListen : 0)) + safeDelta
+      );
+      await updateDoc(ref, {
+        title: fields.title,
+        artist: fields.artist,
+        ...(fields.durationSeconds > 0
+          ? {
+              durationSeconds: fields.durationSeconds,
+              durationLabel: fields.durationLabel,
+            }
+          : {}),
+        listenSeconds: nextListen,
         updatedAt: serverTimestamp(),
       });
     }
@@ -1447,12 +1538,20 @@ export async function syncLocalUserDataToCloud(
   for (const stat of local.streamStats) {
     const existingStat = cloudStatMap.get(stat.track.id);
     const localCount = Math.max(1, Math.min(1000000, Math.round(stat.playCount || 1)));
+    const localListen = Math.max(0, Math.min(100000000, Math.round(stat.listenSeconds || 0)));
+    const existingListen = existingStat?.listenSeconds || 0;
     const localPlayedAt = Math.max(0, Math.round(stat.playedAt || Date.now()));
-    if (!existingStat || localCount > existingStat.playCount || localPlayedAt > existingStat.playedAt) {
+    if (
+      !existingStat ||
+      localCount > existingStat.playCount ||
+      localListen > existingListen ||
+      localPlayedAt > existingStat.playedAt
+    ) {
       const fields = sanitizeTrackFields(stat.track);
       const path = `users/${uid}/streamHistory/${fields.trackId}`;
       const ref = doc(db, 'users', uid, 'streamHistory', fields.trackId);
       const mergedCount = Math.max(localCount, existingStat?.playCount || 0);
+      const mergedListen = Math.max(localListen, existingListen);
       const mergedPlayedAt = Math.max(localPlayedAt, existingStat?.playedAt || 0);
       try {
         const snap = await getDoc(ref);
@@ -1461,6 +1560,7 @@ export async function syncLocalUserDataToCloud(
             uid,
             ...fields,
             playCount: mergedCount,
+            listenSeconds: mergedListen,
             playedAt: mergedPlayedAt,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -1470,8 +1570,15 @@ export async function syncLocalUserDataToCloud(
             title: fields.title,
             artist: fields.artist,
             ...(fields.album ? { album: fields.album } : {}),
+            ...(fields.durationSeconds > 0
+              ? {
+                  durationSeconds: fields.durationSeconds,
+                  durationLabel: fields.durationLabel,
+                }
+              : {}),
             thumbnail: fields.thumbnail,
             playCount: mergedCount,
+            listenSeconds: mergedListen,
             playedAt: mergedPlayedAt,
             updatedAt: serverTimestamp(),
           });
@@ -1484,6 +1591,7 @@ export async function syncLocalUserDataToCloud(
         track: stat.track,
         playCount: mergedCount,
         playedAt: mergedPlayedAt,
+        listenSeconds: mergedListen,
       });
     }
   }
