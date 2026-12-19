@@ -182,9 +182,9 @@ export function SidebarSlider({
           aria-expanded={profileOpen}
           className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-150 cursor-pointer overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
             profileOpen
-              ? 'bg-[#242424] text-white ring-1 ring-white/30'
+              ? 'bg-[#242424] text-white'
               : user
-                ? 'bg-[#242424] text-white border border-white/15 hover:bg-[#2C2C2C]'
+                ? 'bg-[#242424] text-white hover:bg-[#2C2C2C]'
                 : 'bg-[#141414] text-[#A0A0A0] hover:text-white hover:bg-[#1E1E1E]'
           }`}
         >

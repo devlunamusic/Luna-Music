@@ -7,19 +7,63 @@ export type MixPresetId =
   | 'rise'
   | 'blend'
   | 'wave'
-  | 'bass_swap'
-  | 'hard_cut';
+  | 'melt'
+  | 'dissolve';
 
-export type MixEqMode = 'none' | 'bass_swap' | 'three_band_fade' | 'bass_dip';
-export type MixFilterMode = 'none' | 'highpass_sweep' | 'lowpass_dip';
+export type MixEqMode =
+  | 'custom'
+  | 'none'
+  | 'bass_swap'
+  | 'three_band_fade'
+  | 'bass_dip'
+  | 'end_cut';
+
+export type MixFilterMode =
+  | 'custom'
+  | 'none'
+  | 'highpass_sweep'
+  | 'lowpass_dip'
+  | 'rise_sweep'
+  | 'wave_sweep'
+  | 'melt_sweep'
+  | 'dissolve_sweep';
+
+export type MixVolumeMode =
+  | 'custom'
+  | 'smooth_crossfade'
+  | 'overlap'
+  | 'fade_in_fade_out'
+  | 'cut_in_fade_out'
+  | 'fade_in_cut_out'
+  | 'center_cut'
+  | 'crossfade'
+  | 'fade_in_fast_out'
+  | 'melt_curve'
+  | 'dissolve_curve';
+
+export interface MixCurvePoint {
+  /** Normalized horizontal position inside overlap window (0..1) */
+  p: number;
+  /** Normalized vertical amplitude (0..1) */
+  v: number;
+}
 
 export interface MixTransition {
   preset: MixPresetId;
-  durationSec: number; // 0..24
+  durationSec: number; // 1..64
+  bars?: 4 | 8 | 16;
   curve: CrossfadeCurve;
   eqSweep: boolean;
+  volumeMode?: MixVolumeMode;
   eqMode?: MixEqMode;
   filterMode?: MixFilterMode;
+  volumeOutPoints?: MixCurvePoint[];
+  volumeInPoints?: MixCurvePoint[];
+  eqOutPoints?: MixCurvePoint[];
+  eqInPoints?: MixCurvePoint[];
+  filterOutPoints?: MixCurvePoint[];
+  filterInPoints?: MixCurvePoint[];
+  beatmatch?: boolean;
   /** Seconds before end of outgoing track where transition starts (default = durationSec) */
   outOffsetSec?: number;
   /** Seconds into incoming track where track enters (default = 0) */
@@ -52,10 +96,21 @@ export interface PlaylistMixConfig {
 export interface ResolvedMixTransition {
   preset: Exclude<MixPresetId, 'auto'>;
   durationSec: number;
+  bars?: 4 | 8 | 16;
   curve: CrossfadeCurve;
   eqSweep: boolean;
+  volumeMode: MixVolumeMode;
   eqMode: MixEqMode;
   filterMode: MixFilterMode;
+  volumeOutPoints?: MixCurvePoint[];
+  volumeInPoints?: MixCurvePoint[];
+  eqOutPoints?: MixCurvePoint[];
+  eqInPoints?: MixCurvePoint[];
+  filterOutPoints?: MixCurvePoint[];
+  filterInPoints?: MixCurvePoint[];
+  beatmatch: boolean;
+  /** Playback rate ratio for incoming track at transition start (1 when disabled/unknown BPM) */
+  beatmatchStartRatio: number;
   outOffsetSec: number;
   inOffsetSec: number;
   isAuto: boolean;
@@ -70,9 +125,23 @@ export interface MixPresetMeta {
   defaultEqSweep: boolean;
   defaultEqMode: MixEqMode;
   defaultFilterMode: MixFilterMode;
+  defaultVolumeMode?: MixVolumeMode;
 }
 
+export const MIX_VOLUME_OPTIONS: Array<{ id: MixVolumeMode; label: string }> = [
+  { id: 'custom', label: 'Custom' },
+  { id: 'smooth_crossfade', label: 'Smooth crossfade' },
+  { id: 'overlap', label: 'Overlap' },
+  { id: 'fade_in_fade_out', label: 'Fade in fade out' },
+  { id: 'cut_in_fade_out', label: 'Cut in fade out' },
+  { id: 'fade_in_cut_out', label: 'Fade in cut out' },
+  { id: 'center_cut', label: 'Center cut' },
+  { id: 'crossfade', label: 'Crossfade' },
+  { id: 'fade_in_fast_out', label: 'Fade in fast out' },
+];
+
 export const MIX_EQ_OPTIONS: Array<{ id: MixEqMode; label: string }> = [
+  { id: 'custom', label: 'Custom' },
   { id: 'none', label: 'None' },
   { id: 'three_band_fade', label: '3-band fade' },
   { id: 'bass_swap', label: 'Bass swap' },
@@ -80,6 +149,7 @@ export const MIX_EQ_OPTIONS: Array<{ id: MixEqMode; label: string }> = [
 ];
 
 export const MIX_FILTER_OPTIONS: Array<{ id: MixFilterMode; label: string }> = [
+  { id: 'custom', label: 'Custom' },
   { id: 'none', label: 'None' },
   { id: 'highpass_sweep', label: 'High-pass sweep' },
   { id: 'lowpass_dip', label: 'Low-pass dip' },
@@ -93,7 +163,8 @@ export const MIX_PRESETS: MixPresetMeta[] = [
     defaultDuration: 8,
     defaultCurve: 'equal_power',
     defaultEqSweep: true,
-    defaultEqMode: 'three_band_fade',
+    defaultVolumeMode: 'custom',
+    defaultEqMode: 'bass_swap',
     defaultFilterMode: 'none',
   },
   {
@@ -103,68 +174,75 @@ export const MIX_PRESETS: MixPresetMeta[] = [
     defaultDuration: 8,
     defaultCurve: 'equal_power',
     defaultEqSweep: true,
-    defaultEqMode: 'three_band_fade',
+    defaultVolumeMode: 'overlap',
+    defaultEqMode: 'bass_swap',
     defaultFilterMode: 'none',
   },
   {
     id: 'fade',
     label: 'Fade',
-    shortDesc: 'Gentle smooth volume fade',
-    defaultDuration: 6,
+    shortDesc: 'Smooth crossfade with mid-point bass swap',
+    defaultDuration: 8,
     defaultCurve: 'smooth',
-    defaultEqSweep: false,
-    defaultEqMode: 'none',
+    defaultEqSweep: true,
+    defaultVolumeMode: 'smooth_crossfade',
+    defaultEqMode: 'bass_swap',
     defaultFilterMode: 'none',
   },
   {
     id: 'rise',
     label: 'Rise',
-    shortDesc: 'High-pass sweep out into the next drop',
-    defaultDuration: 6,
-    defaultCurve: 'smooth',
+    shortDesc: 'Full overlap with rising filter sweep into the next drop',
+    defaultDuration: 8,
+    defaultCurve: 'equal_power',
     defaultEqSweep: true,
-    defaultEqMode: 'bass_dip',
-    defaultFilterMode: 'highpass_sweep',
+    defaultVolumeMode: 'overlap',
+    defaultEqMode: 'end_cut',
+    defaultFilterMode: 'rise_sweep',
   },
   {
     id: 'blend',
     label: 'Blend',
-    shortDesc: 'Balanced overlap with soft 3-band EQ fade',
+    shortDesc: 'Full overlap with sharp DJ bass swap',
     defaultDuration: 8,
     defaultCurve: 'equal_power',
     defaultEqSweep: true,
-    defaultEqMode: 'three_band_fade',
+    defaultVolumeMode: 'overlap',
+    defaultEqMode: 'bass_swap',
     defaultFilterMode: 'none',
   },
   {
     id: 'wave',
     label: 'Wave',
-    shortDesc: 'Swooping low-pass filter wave into incoming groove',
-    defaultDuration: 8,
-    defaultCurve: 'smooth',
-    defaultEqSweep: true,
-    defaultEqMode: 'bass_dip',
-    defaultFilterMode: 'lowpass_dip',
-  },
-  {
-    id: 'bass_swap',
-    label: 'Bass Swap',
-    shortDesc: 'DJ-style low-end switch halfway through',
+    shortDesc: 'Warm low-pass dip wave with bass swap',
     defaultDuration: 8,
     defaultCurve: 'equal_power',
     defaultEqSweep: true,
+    defaultVolumeMode: 'overlap',
     defaultEqMode: 'bass_swap',
-    defaultFilterMode: 'none',
+    defaultFilterMode: 'wave_sweep',
   },
   {
-    id: 'hard_cut',
-    label: 'Hard Cut',
-    shortDesc: 'Instant switch with zero overlap',
-    defaultDuration: 0,
-    defaultCurve: 'linear',
-    defaultEqSweep: false,
-    defaultEqMode: 'none',
-    defaultFilterMode: 'none',
+    id: 'melt',
+    label: 'Melt',
+    shortDesc: 'Half-fade overlap with bass swap and opposite filter sweep',
+    defaultDuration: 8,
+    defaultCurve: 'smooth',
+    defaultEqSweep: true,
+    defaultVolumeMode: 'melt_curve',
+    defaultEqMode: 'bass_swap',
+    defaultFilterMode: 'melt_sweep',
+  },
+  {
+    id: 'dissolve',
+    label: 'Dissolve',
+    shortDesc: 'Gradual fade-in over outgoing track with gentle high-pass lift',
+    defaultDuration: 8,
+    defaultCurve: 'smooth',
+    defaultEqSweep: true,
+    defaultVolumeMode: 'dissolve_curve',
+    defaultEqMode: 'end_cut',
+    defaultFilterMode: 'dissolve_sweep',
   },
 ];
 
@@ -173,8 +251,10 @@ export const DEFAULT_TRANSITION: MixTransition = {
   durationSec: 8,
   curve: 'equal_power',
   eqSweep: true,
-  eqMode: 'three_band_fade',
+  volumeMode: 'overlap',
+  eqMode: 'bass_swap',
   filterMode: 'none',
+  beatmatch: false,
   inOffsetSec: 0,
 };
 
@@ -186,15 +266,220 @@ export function getPresetMeta(id: MixPresetId): MixPresetMeta {
   return MIX_PRESETS.find((p) => p.id === id) ?? MIX_PRESETS[0];
 }
 
-export function formatBarsLabel(durationSec: number, bpm?: number): string {
+export function evalControlPoints(
+  points: MixCurvePoint[] | undefined,
+  p: number,
+  fallback: number
+): number {
+  if (!points || points.length === 0) return fallback;
+  const x = Math.max(0, Math.min(1, p));
+  const sorted = [...points].sort((a, b) => a.p - b.p);
+  if (x <= sorted[0].p) return Math.max(0, Math.min(1, sorted[0].v));
+  const last = sorted[sorted.length - 1];
+  if (x >= last.p) return Math.max(0, Math.min(1, last.v));
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (x >= a.p && x <= b.p) {
+      const span = Math.max(0.0001, b.p - a.p);
+      const t = (x - a.p) / span;
+      return Math.max(0, Math.min(1, a.v + (b.v - a.v) * t));
+    }
+  }
+  return fallback;
+}
+
+export function evalMixVolumeValue(
+  p: number,
+  dir: 'out' | 'in',
+  mode: MixVolumeMode,
+  curve: CrossfadeCurve,
+  customPoints?: MixCurvePoint[]
+): number {
+  const x = Math.max(0, Math.min(1, p));
+  if (mode === 'custom' && customPoints && customPoints.length >= 2) {
+    return evalControlPoints(customPoints, x, dir === 'out' ? 1 - x : x);
+  }
+  switch (mode) {
+    case 'overlap':
+      if (dir === 'out') return x < 0.985 ? 1 : Math.max(0, (1 - x) / 0.015);
+      return x < 0.015 ? x / 0.015 : 1;
+    case 'melt_curve':
+      if (dir === 'out') return x <= 0.5 ? 1 : Math.max(0, (1 - x) / 0.5);
+      return x >= 0.5 ? 1 : Math.max(0, x / 0.5);
+    case 'dissolve_curve':
+      if (dir === 'out') return x < 0.985 ? 1 : Math.max(0, (1 - x) / 0.015);
+      return x >= 0.5 ? 1 : Math.max(0, x / 0.5);
+    case 'fade_in_fade_out':
+      return dir === 'out' ? Math.max(0, 1 - x * 1.15) : Math.max(0, Math.min(1, (x - 0.1) / 0.9));
+    case 'cut_in_fade_out':
+      return dir === 'out' ? 0.5 + 0.5 * Math.cos(x * Math.PI) : x < 0.04 ? x / 0.04 : 1;
+    case 'fade_in_cut_out':
+      return dir === 'out' ? (x < 0.96 ? 1 : (1 - x) / 0.04) : Math.sin(x * Math.PI * 0.5);
+    case 'center_cut':
+      return dir === 'out' ? (x < 0.5 ? 1 : 0) : x < 0.5 ? 0 : 1;
+    case 'crossfade':
+      return dir === 'out' ? 1 - x : x;
+    case 'fade_in_fast_out':
+      return dir === 'out' ? Math.pow(1 - x, 2.6) : Math.sin(x * Math.PI * 0.5);
+    case 'smooth_crossfade':
+    case 'custom':
+    default: {
+      if (curve === 'linear') return dir === 'in' ? x : 1 - x;
+      if (curve === 'smooth') {
+        const e = 0.5 - 0.5 * Math.cos(x * Math.PI);
+        return dir === 'in' ? e : 1 - e;
+      }
+      return dir === 'in' ? Math.sin(x * Math.PI * 0.5) : Math.cos(x * Math.PI * 0.5);
+    }
+  }
+}
+
+export function evalMixEqNorm(
+  p: number,
+  dir: 'outgoing' | 'incoming',
+  mode: MixEqMode,
+  customPoints?: MixCurvePoint[]
+): number {
+  const x = Math.max(0, Math.min(1, p));
+  if (mode === 'custom' && customPoints && customPoints.length >= 2) {
+    return evalControlPoints(customPoints, x, dir === 'outgoing' ? 1 - x : x);
+  }
+  if (mode === 'none') return 1;
+  if (mode === 'end_cut') {
+    const cutT = Math.max(0, Math.min(1, (x - 0.955) / 0.04));
+    const eased = cutT * cutT * (3 - 2 * cutT);
+    return dir === 'outgoing' ? 1 - eased : eased;
+  }
+  if (mode === 'bass_swap') {
+    const swapT = Math.max(0, Math.min(1, (x - 0.47) / 0.06));
+    const eased = swapT * swapT * (3 - 2 * swapT);
+    return dir === 'outgoing' ? 1 - eased : eased;
+  }
+  if (mode === 'three_band_fade') {
+    return dir === 'outgoing' ? 1 - x * 0.68 : 0.32 + x * 0.68;
+  }
+  // bass_dip
+  const dip = Math.sin(x * Math.PI);
+  return dir === 'outgoing' ? Math.max(0.22, 1 - x * 0.78) : Math.max(0.2, 1 - dip * 0.78 * (1 - x * 0.65));
+}
+
+export function evalMixEqGainDb(
+  p: number,
+  dir: 'outgoing' | 'incoming',
+  mode: MixEqMode,
+  customPoints?: MixCurvePoint[]
+): number {
+  if (mode === 'none') return 0;
+  const norm = evalMixEqNorm(p, dir, mode, customPoints);
+  return (norm - 1) * 20; // maps 1 -> 0 dB, 0 -> -20 dB
+}
+
+/**
+ * Bipolar filter norm:
+ * 0.5 = neutral / bypass (center of waveform)
+ * 0.5..1.0 = high-pass sweep UP (removes bass)
+ * 0.0..0.5 = low-pass sweep DOWN (removes highs / warm muffle)
+ */
+export function evalMixFilterNorm(
+  p: number,
+  dir: 'outgoing' | 'incoming',
+  mode: MixFilterMode,
+  customPoints?: MixCurvePoint[]
+): number {
+  const x = Math.max(0, Math.min(1, p));
+  if (mode === 'custom' && customPoints && customPoints.length >= 2) {
+    return evalControlPoints(customPoints, x, 0.5);
+  }
+  if (mode === 'none') return 0.5;
+  if (mode === 'rise_sweep') {
+    if (dir === 'outgoing') return x <= 0.5 ? 0.5 : 0.5 + ((x - 0.5) / 0.5) * 0.42;
+    return x >= 0.5 ? 0.5 : 0.14 + (x / 0.5) * 0.36;
+  }
+  if (mode === 'wave_sweep') {
+    if (dir === 'outgoing') return x <= 0.5 ? 0.5 : 0.5 - ((x - 0.5) / 0.5) * 0.35;
+    return x >= 0.5 ? 0.5 : 0.14 + (x / 0.5) * 0.36;
+  }
+  if (mode === 'melt_sweep') {
+    if (dir === 'outgoing') return x <= 0.5 ? 0.5 : 0.5 + ((x - 0.5) / 0.5) * 0.4;
+    return x >= 0.5 ? 0.5 : 0.85 - (x / 0.5) * 0.35;
+  }
+  if (mode === 'dissolve_sweep') {
+    if (dir === 'outgoing') return x <= 0.5 ? 0.5 : 0.5 + ((x - 0.5) / 0.5) * 0.28;
+    return 0.5;
+  }
+  if (mode === 'highpass_sweep') {
+    return dir === 'outgoing' ? 0.5 + Math.pow(x, 1.2) * 0.42 : 0.92 - Math.pow(x, 0.9) * 0.42;
+  }
+  // lowpass_dip
+  return dir === 'outgoing' ? 0.5 - x * 0.36 : 0.14 + Math.pow(x, 0.85) * 0.36;
+}
+
+export function mixFilterNormToBiquad(norm: number): {
+  type: BiquadFilterType;
+  freqHz: number;
+} {
+  const n = Math.max(0, Math.min(1, norm));
+  if (n > 0.52) {
+    const t = (n - 0.5) / 0.5;
+    return {
+      type: 'highpass',
+      freqHz: 20 * Math.pow(3200 / 20, Math.pow(t, 1.35)),
+    };
+  }
+  if (n < 0.48) {
+    const t = n / 0.5;
+    return {
+      type: 'lowpass',
+      freqHz: 320 * Math.pow(20000 / 320, Math.pow(t, 1.15)),
+    };
+  }
+  return { type: 'highpass', freqHz: 20 };
+}
+
+export function formatBarsLabel(
+  durationSec: number,
+  bpm?: number,
+  explicitBars?: 4 | 8 | 16
+): string {
+  if (explicitBars) return `${explicitBars} bars`;
   if (durationSec <= 0) return 'Cut';
   if (bpm && bpm >= 55 && bpm <= 220) {
     const secPerBar = (60 / bpm) * 4;
     const bars = Math.max(1, Math.round(durationSec / secPerBar));
     return `${bars} ${bars === 1 ? 'bar' : 'bars'}`;
   }
-  const rounded = Math.round(durationSec * 2) / 2;
-  return `${rounded}s`;
+  const approxBars = durationSec <= 6 ? 4 : durationSec <= 13 ? 8 : 16;
+  return `${approxBars} bars`;
+}
+
+export function cycleBarLength(
+  currentDurationSec: number,
+  bpm?: number,
+  currentBars?: 4 | 8 | 16
+): {
+  bars: 4 | 8 | 16;
+  durationSec: number;
+} {
+  const secPerBar = bpm && bpm >= 55 && bpm <= 220 ? (60 / bpm) * 4 : 2;
+  const activeBars =
+    currentBars ??
+    (bpm && bpm >= 55 && bpm <= 220
+      ? currentDurationSec / secPerBar < 6
+        ? 4
+        : currentDurationSec / secPerBar < 12
+          ? 8
+          : 16
+      : currentDurationSec <= 6
+        ? 4
+        : currentDurationSec <= 13
+          ? 8
+          : 16);
+  const nextBars: 4 | 8 | 16 = activeBars === 4 ? 8 : activeBars === 8 ? 16 : 4;
+  // Use exact BPM bar duration (capped safely at 64s) so 4 -> 8 -> 16 always scales noticeably
+  const rawSec = bpm && bpm >= 55 && bpm <= 220 ? nextBars * secPerBar : nextBars;
+  const durationSec = Math.max(2, Math.min(64, Math.round(rawSec * 2) / 2));
+  return { bars: nextBars, durationSec };
 }
 
 /**
@@ -334,44 +619,58 @@ export function resolveMixTransition(
   toMeta?: TrackMixMeta | null
 ): ResolvedMixTransition {
   const base = transition ?? DEFAULT_TRANSITION;
-  const clampedIn = Math.max(0, Math.min(60, Math.round((base.inOffsetSec ?? 0) * 10) / 10));
+  const clampedIn = Math.max(0, Math.min(90, Math.round((base.inOffsetSec ?? 0) * 10) / 10));
+  const beatmatch = Boolean(base.beatmatch);
+  const beatmatchStartRatio =
+    beatmatch && fromMeta?.bpm && toMeta?.bpm && fromMeta.bpm > 40 && toMeta.bpm > 40
+      ? Math.max(0.85, Math.min(1.18, fromMeta.bpm / toMeta.bpm))
+      : 1;
 
   if (base.preset !== 'auto') {
-    if (base.preset === 'hard_cut') {
-      return {
-        preset: 'hard_cut',
-        durationSec: 0,
-        curve: 'linear',
-        eqSweep: false,
-        eqMode: 'none',
-        filterMode: 'none',
-        outOffsetSec: 0,
-        inOffsetSec: clampedIn,
-        isAuto: false,
-      };
-    }
-    const presetMeta = getPresetMeta(base.preset);
-    const dur = Math.max(1, Math.min(24, Math.round(base.durationSec * 2) / 2));
-    const eqMode = base.eqMode ?? presetMeta.defaultEqMode;
-    const filterMode = base.filterMode ?? presetMeta.defaultFilterMode;
+    // Gracefully map any legacy saved preset IDs (e.g., bass_swap, hard_cut)
+    const rawPreset = base.preset as string;
+    const normalizedPreset: Exclude<MixPresetId, 'auto'> =
+      rawPreset === 'bass_swap'
+        ? 'blend'
+        : rawPreset === 'hard_cut'
+          ? 'fade'
+          : (MIX_PRESETS.some((p) => p.id === rawPreset && p.id !== 'auto')
+              ? (rawPreset as Exclude<MixPresetId, 'auto'>)
+              : 'blend');
+
+    const presetMeta = getPresetMeta(normalizedPreset);
+    const dur = Math.max(1, Math.min(64, Math.round((base.durationSec || presetMeta.defaultDuration) * 2) / 2));
+    const volumeMode: MixVolumeMode = base.volumeMode ?? presetMeta.defaultVolumeMode ?? 'overlap';
+    const eqMode: MixEqMode = base.eqMode ?? presetMeta.defaultEqMode;
+    const filterMode: MixFilterMode = base.filterMode ?? presetMeta.defaultFilterMode;
     const outOffsetSec =
       typeof base.outOffsetSec === 'number' && Number.isFinite(base.outOffsetSec)
-        ? Math.max(dur, Math.min(60, Math.round(base.outOffsetSec * 10) / 10))
+        ? Math.max(1, Math.min(90, Math.round(base.outOffsetSec * 10) / 10))
         : dur;
     return {
-      preset: base.preset,
+      preset: normalizedPreset,
       durationSec: dur,
+      bars: base.bars,
       curve: base.curve,
       eqSweep: eqMode !== 'none' || filterMode !== 'none' || base.eqSweep,
+      volumeMode,
       eqMode,
       filterMode,
+      volumeOutPoints: base.volumeOutPoints,
+      volumeInPoints: base.volumeInPoints,
+      eqOutPoints: base.eqOutPoints,
+      eqInPoints: base.eqInPoints,
+      filterOutPoints: base.filterOutPoints,
+      filterInPoints: base.filterInPoints,
+      beatmatch,
+      beatmatchStartRatio,
       outOffsetSec,
       inOffsetSec: clampedIn,
       isAuto: false,
     };
   }
 
-  // Smart Auto selection based on BPM & harmonic key compatibility
+  // Smart Auto selection from the current presets based on BPM & harmonic key compatibility
   const keyComp = compareKeys(fromMeta, toMeta);
   const bpmComp = compareBpm(fromMeta, toMeta);
   const absBpmDiff = bpmComp.diff === null ? null : Math.abs(bpmComp.diff);
@@ -382,12 +681,15 @@ export function resolveMixTransition(
     absBpmDiff <= 6
   ) {
     return {
-      preset: 'bass_swap',
+      preset: 'blend',
       durationSec: 8,
       curve: 'equal_power',
       eqSweep: true,
+      volumeMode: 'overlap',
       eqMode: 'bass_swap',
       filterMode: 'none',
+      beatmatch,
+      beatmatchStartRatio,
       outOffsetSec: 8,
       inOffsetSec: clampedIn,
       isAuto: true,
@@ -396,12 +698,15 @@ export function resolveMixTransition(
   if (absBpmDiff !== null && absBpmDiff >= 18) {
     return {
       preset: 'rise',
-      durationSec: 6,
-      curve: 'smooth',
+      durationSec: 8,
+      curve: 'equal_power',
       eqSweep: true,
-      eqMode: 'bass_dip',
-      filterMode: 'highpass_sweep',
-      outOffsetSec: 6,
+      volumeMode: 'overlap',
+      eqMode: 'end_cut',
+      filterMode: 'rise_sweep',
+      beatmatch,
+      beatmatchStartRatio,
+      outOffsetSec: 8,
       inOffsetSec: clampedIn,
       isAuto: true,
     };
@@ -409,23 +714,29 @@ export function resolveMixTransition(
   if (keyComp.status === 'contrast') {
     return {
       preset: 'fade',
-      durationSec: 6,
+      durationSec: 8,
       curve: 'smooth',
-      eqSweep: false,
-      eqMode: 'none',
+      eqSweep: true,
+      volumeMode: 'smooth_crossfade',
+      eqMode: 'bass_swap',
       filterMode: 'none',
-      outOffsetSec: 6,
+      beatmatch,
+      beatmatchStartRatio,
+      outOffsetSec: 8,
       inOffsetSec: clampedIn,
       isAuto: true,
     };
   }
   return {
-    preset: 'blend',
+    preset: 'melt',
     durationSec: 8,
-    curve: 'equal_power',
+    curve: 'smooth',
     eqSweep: true,
-    eqMode: 'three_band_fade',
-    filterMode: 'none',
+    volumeMode: 'melt_curve',
+    eqMode: 'bass_swap',
+    filterMode: 'melt_sweep',
+    beatmatch,
+    beatmatchStartRatio,
     outOffsetSec: 8,
     inOffsetSec: clampedIn,
     isAuto: true,

@@ -6,7 +6,7 @@ import {
   Play,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import type { User } from 'firebase/auth';
 import type { StreamHistoryStat, Track, UserPlaylist } from '../types/music';
 import { formatListeningTime, formatTime } from '../utils/format';
@@ -65,12 +65,6 @@ export function ProfileModal({
   onNavigatePlaylists,
   monochromeArtwork = false,
 }: ProfileModalProps) {
-  const [avatarFailed, setAvatarFailed] = useState(false);
-
-  useEffect(() => {
-    setAvatarFailed(false);
-  }, [user?.uid, user?.photoURL]);
-
   // Close modal on Escape
   useEffect(() => {
     if (!isOpen) return;
@@ -205,23 +199,13 @@ export function ProfileModal({
           <div className="flex items-center gap-3 min-w-0">
             {/* Profile Avatar */}
             <div className="relative shrink-0">
-              <div className="w-12 h-12 rounded-2xl bg-[#242424] border border-white/15 flex items-center justify-center overflow-hidden shadow-lg">
-                {user?.photoURL && !avatarFailed ? (
-                  <img
-                    src={user.photoURL}
-                    alt={displayName}
-                    referrerPolicy="no-referrer"
-                    onError={() => setAvatarFailed(true)}
-                    className="w-full h-full object-cover grayscale"
-                  />
-                ) : (
-                  <span
-                    className="text-2xl font-bold text-white select-none"
-                    style={{ fontFamily: 'var(--font-display)' }}
-                  >
-                    {initial}
-                  </span>
-                )}
+              <div className="w-12 h-12 rounded-2xl bg-transparent border border-white/15 flex items-center justify-center overflow-hidden">
+                <span
+                  className="text-2xl font-bold text-white select-none"
+                  style={{ fontFamily: 'var(--font-display)' }}
+                >
+                  {initial}
+                </span>
               </div>
             </div>
 

@@ -17,6 +17,10 @@ import {
 import type { AppSettings, CrossfadeCurve, Track } from '../types/music';
 import {
   analyzeAudioBufferMixMeta,
+  evalMixEqGainDb,
+  evalMixFilterNorm,
+  evalMixVolumeValue,
+  mixFilterNormToBiquad,
   resolveMixTransition,
   type ResolvedMixTransition,
   type TrackMixMeta,
@@ -741,36 +745,25 @@ export function useAudioPlayer(
       if (!deck || !deck.webAudioConnected || !deck.lowFilter || !deck.highFilter) return;
       const eqMode = transition.eqMode ?? 'none';
       const filterMode = transition.filterMode ?? 'none';
-      if (transition.preset === 'hard_cut' || (eqMode === 'none' && filterMode === 'none')) {
+      if (eqMode === 'none' && filterMode === 'none') {
         resetDeckFilters(deckId);
         return;
       }
       const p = Math.max(0, Math.min(1, progress));
-      let lowGainDb = 0;
+      const eqPoints = role === 'outgoing' ? transition.eqOutPoints : transition.eqInPoints;
+      const filterPoints = role === 'outgoing' ? transition.filterOutPoints : transition.filterInPoints;
+
+      const lowGainDb =
+        eqMode === 'none' ? 0 : evalMixEqGainDb(p, role, eqMode, eqPoints);
+
       let filterType: BiquadFilterType = 'highpass';
       let filterFreqHz = 20;
 
-      // EQ automation
-      if (eqMode === 'bass_swap') {
-        const swapT = Math.max(0, Math.min(1, (p - 0.45) / 0.1));
-        const eased = swapT * swapT * (3 - 2 * swapT);
-        lowGainDb = role === 'outgoing' ? -22 * eased : -22 * (1 - eased);
-      } else if (eqMode === 'three_band_fade') {
-        lowGainDb = role === 'outgoing' ? -14 * p : -12 * (1 - p);
-      } else if (eqMode === 'bass_dip') {
-        lowGainDb = role === 'outgoing' ? -10 * p : -10 * (1 - p);
-      }
-
-      // Filter automation
-      if (filterMode === 'highpass_sweep') {
-        filterType = 'highpass';
-        filterFreqHz = role === 'outgoing' ? 20 * Math.pow(1100 / 20, p * p) : 20;
-      } else if (filterMode === 'lowpass_dip') {
-        filterType = 'lowpass';
-        filterFreqHz =
-          role === 'outgoing'
-            ? 18000 * Math.pow(420 / 18000, p)
-            : 420 * Math.pow(18000 / 420, Math.min(1, p * 1.15));
+      if (filterMode !== 'none') {
+        const fNorm = evalMixFilterNorm(p, role, filterMode, filterPoints);
+        const mapped = mixFilterNormToBiquad(fNorm);
+        filterType = mapped.type;
+        filterFreqHz = mapped.freqHz;
       } else if (eqMode === 'three_band_fade' && role === 'outgoing') {
         filterType = 'highpass';
         filterFreqHz = 20 + 110 * p;
@@ -1134,7 +1127,8 @@ export function useAudioPlayer(
       durationMs: number,
       timerSlot: 'incoming' | 'outgoing',
       onComplete?: () => void,
-      curveOverride?: CrossfadeCurve
+      curveOverride?: CrossfadeCurve,
+      mixTransition?: ResolvedMixTransition
     ) => {
       const slotRef = timerSlot === 'incoming' ? incomingFadeTimerRef : outgoingFadeTimerRef;
       if (slotRef.current) {
@@ -1146,27 +1140,79 @@ export function useAudioPlayer(
         onComplete?.();
         return;
       }
-      const activeCurve = curveOverride ?? getCrossfadeCurve(settingsRef.current);
+      const activeCurve = mixTransition?.curve ?? curveOverride ?? getCrossfadeCurve(settingsRef.current);
+      const role = timerSlot === 'incoming' ? 'incoming' : 'outgoing';
+      const baseRate = playbackRateRef.current;
+      const startBeatRatio =
+        timerSlot === 'incoming' && mixTransition?.beatmatch
+          ? mixTransition.beatmatchStartRatio
+          : 1;
+      const deckEl = decksRef.current?.[deckId]?.audio;
+      if (deckEl && startBeatRatio !== 1) {
+        try {
+          deckEl.playbackRate = baseRate * startBeatRatio;
+        } catch {
+          // ignore
+        }
+      }
       const startTime = performance.now();
       setDeckLevel(deckId, fromFactor);
       slotRef.current = window.setInterval(() => {
         const elapsed = performance.now() - startTime;
         const p = Math.max(0, Math.min(1, elapsed / durationMs));
-        const val =
-          toFactor >= fromFactor
-            ? fromFactor + (toFactor - fromFactor) * evalCrossfadeCurve(p, activeCurve, 'in')
-            : toFactor + (fromFactor - toFactor) * evalCrossfadeCurve(p, activeCurve, 'out');
+        let val: number;
+        if (mixTransition) {
+          const pts =
+            timerSlot === 'incoming'
+              ? mixTransition.volumeInPoints
+              : mixTransition.volumeOutPoints;
+          const v = evalMixVolumeValue(
+            p,
+            timerSlot === 'incoming' ? 'in' : 'out',
+            mixTransition.volumeMode,
+            activeCurve,
+            pts
+          );
+          val =
+            timerSlot === 'incoming'
+              ? fromFactor + (toFactor - fromFactor) * v
+              : toFactor + (fromFactor - toFactor) * v;
+          applyDeckMixFilter(deckId, role, p, mixTransition);
+        } else {
+          val =
+            toFactor >= fromFactor
+              ? fromFactor + (toFactor - fromFactor) * evalCrossfadeCurve(p, activeCurve, 'in')
+              : toFactor + (fromFactor - toFactor) * evalCrossfadeCurve(p, activeCurve, 'out');
+        }
         setDeckLevel(deckId, val);
+        if (deckEl && startBeatRatio !== 1) {
+          try {
+            const curRatio = startBeatRatio + (1 - startBeatRatio) * p;
+            deckEl.playbackRate = playbackRateRef.current * curRatio;
+          } catch {
+            // ignore
+          }
+        }
         if (p >= 1) {
           if (slotRef.current) {
             window.clearInterval(slotRef.current);
             slotRef.current = null;
           }
+          if (mixTransition) {
+            resetDeckFilters(deckId);
+          }
+          if (deckEl && startBeatRatio !== 1) {
+            try {
+              deckEl.playbackRate = playbackRateRef.current;
+            } catch {
+              // ignore
+            }
+          }
           onComplete?.();
         }
       }, 25);
     },
-    [setDeckLevel]
+    [applyDeckMixFilter, resetDeckFilters, setDeckLevel]
   );
 
   const preloadNextTrack = useCallback(
@@ -2377,6 +2423,7 @@ export function useAudioPlayer(
       options?: {
         crossfadeInMs?: number;
         preserveOutgoingDeckId?: DeckId;
+        mixTransition?: ResolvedMixTransition;
       }
     ) => {
       const seq = ++playSeqRef.current;
@@ -2397,6 +2444,7 @@ export function useAudioPlayer(
       lastPlaybackPosRef.current = { seq, sec: resumeAt };
       const crossfadeInMs = options?.crossfadeInMs ?? 0;
       const preserveOutgoing = options?.preserveOutgoingDeckId;
+      const activeMixTransition = options?.mixTransition;
       activeOnlineTrackRef.current = null;
       activeVaultTrackRef.current = { track, seq };
 
@@ -2525,7 +2573,16 @@ export function useAudioPlayer(
               }
               setCurrentTime(effectiveStartSec);
               if (crossfadeInMs > 0) {
-                rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
+                rampDeckGain(
+                  targetDeckId,
+                  0,
+                  1,
+                  crossfadeInMs,
+                  'incoming',
+                  undefined,
+                  activeMixTransition?.curve,
+                  activeMixTransition
+                );
               }
               setIsPlaying(true);
               setIsBuffering(false);
@@ -2573,7 +2630,16 @@ export function useAudioPlayer(
             setCurrentTime(effectiveStartSec);
 
             if (crossfadeInMs > 0) {
-              rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
+              rampDeckGain(
+                targetDeckId,
+                0,
+                1,
+                crossfadeInMs,
+                'incoming',
+                undefined,
+                activeMixTransition?.curve,
+                activeMixTransition
+              );
             }
 
             setIsPlaying(true);
@@ -2726,7 +2792,16 @@ export function useAudioPlayer(
           }
 
           if (crossfadeInMs > 0) {
-            rampDeckGain(targetDeckId, 0, 1, crossfadeInMs, 'incoming');
+            rampDeckGain(
+              targetDeckId,
+              0,
+              1,
+              crossfadeInMs,
+              'incoming',
+              undefined,
+              activeMixTransition?.curve,
+              activeMixTransition
+            );
           }
 
           setIsPlaying(true);
@@ -2808,7 +2883,7 @@ export function useAudioPlayer(
         fadeOverrideMs !== undefined
           ? fadeOverrideMs
           : Math.round(resolvedTransition.durationSec * 1000);
-      const useCrossfade = mixEnabled && resolvedTransition.preset !== 'hard_cut' && configuredFadeMs > 0;
+      const useCrossfade = mixEnabled && configuredFadeMs > 0;
       const fadeDurationMs = configuredFadeMs;
       const activeCurve = resolvedTransition.curve;
 
@@ -2887,7 +2962,12 @@ export function useAudioPlayer(
                 // ignore
               }
             }
-            incomingDeck.audio.playbackRate = playbackRateRef.current;
+            const baseRate = playbackRateRef.current;
+            const beatStartRatio =
+              useCrossfade && resolvedTransition.beatmatch
+                ? resolvedTransition.beatmatchStartRatio
+                : 1;
+            incomingDeck.audio.playbackRate = baseRate * beatStartRatio;
 
             if (!useCrossfade) {
               clearDeckAudio(outgoingId);
@@ -2907,34 +2987,73 @@ export function useAudioPlayer(
             crossfadeInProgressRef.current = false;
             void startTrack(nextTrackObj, startOffsetSec, false, {
               crossfadeInMs: useCrossfade ? fadeDurationMs : 0,
+              mixTransition: useCrossfade ? resolvedTransition : undefined,
             });
             return;
           }
 
           const startTime = performance.now();
           const outStartLevel = outgoingDeck?.level ?? 1;
+          const beatStartRatio =
+            resolvedTransition.beatmatch ? resolvedTransition.beatmatchStartRatio : 1;
           crossfadeTimerRef.current = window.setInterval(() => {
             if (seq !== playSeqRef.current) {
               if (crossfadeTimerRef.current) {
                 window.clearInterval(crossfadeTimerRef.current);
                 crossfadeTimerRef.current = null;
               }
+              if (beatStartRatio !== 1) {
+                try {
+                  incomingDeck.audio.playbackRate = playbackRateRef.current;
+                } catch {
+                  // ignore
+                }
+              }
               clearDeckAudio(outgoingId);
               crossfadeInProgressRef.current = false;
               return;
             }
             const p = Math.max(0, Math.min(1, (performance.now() - startTime) / fadeDurationMs));
-            const outFactor = outStartLevel * evalCrossfadeCurve(p, activeCurve, 'out');
-            const inFactor = evalCrossfadeCurve(p, activeCurve, 'in');
+            const outFactor =
+              outStartLevel *
+              evalMixVolumeValue(
+                p,
+                'out',
+                resolvedTransition.volumeMode,
+                activeCurve,
+                resolvedTransition.volumeOutPoints
+              );
+            const inFactor = evalMixVolumeValue(
+              p,
+              'in',
+              resolvedTransition.volumeMode,
+              activeCurve,
+              resolvedTransition.volumeInPoints
+            );
             setDeckLevel(outgoingId, outFactor);
             setDeckLevel(incomingId, inFactor);
             applyDeckMixFilter(outgoingId, 'outgoing', p, resolvedTransition);
             applyDeckMixFilter(incomingId, 'incoming', p, resolvedTransition);
+            if (beatStartRatio !== 1) {
+              try {
+                const curRatio = beatStartRatio + (1 - beatStartRatio) * p;
+                incomingDeck.audio.playbackRate = playbackRateRef.current * curRatio;
+              } catch {
+                // ignore
+              }
+            }
 
             if (p >= 1) {
               if (crossfadeTimerRef.current) {
                 window.clearInterval(crossfadeTimerRef.current);
                 crossfadeTimerRef.current = null;
+              }
+              if (beatStartRatio !== 1) {
+                try {
+                  incomingDeck.audio.playbackRate = playbackRateRef.current;
+                } catch {
+                  // ignore
+                }
               }
               clearDeckAudio(outgoingId);
               resetDeckFilters(incomingId);
@@ -2974,6 +3093,7 @@ export function useAudioPlayer(
         const incomingId = getStandbyDeckId(outgoingId);
         activeDeckRef.current = incomingId;
         setCurrentIndex(nextIdx);
+        const manualInOffset = Math.max(0, resolvedTransition.inOffsetSec || 0);
         rampDeckGain(
           outgoingId,
           outgoingDeck?.level ?? 1,
@@ -2994,11 +3114,13 @@ export function useAudioPlayer(
               }
             }
           },
-          activeCurve
+          activeCurve,
+          resolvedTransition
         );
-        void startTrack(nextTrackObj, 0, false, {
+        void startTrack(nextTrackObj, manualInOffset, false, {
           crossfadeInMs: fadeDurationMs,
           preserveOutgoingDeckId: outgoingId,
+          mixTransition: resolvedTransition,
         });
         return;
       }

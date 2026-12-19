@@ -1,11 +1,11 @@
 import {
+  Check,
   ChevronDown,
   Loader2,
   Pause,
   Play,
   RotateCcw,
   Sparkles,
-  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -13,6 +13,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { getStreamAudioBlob, getStreamInfo, searchMusic } from '../lib/apiClient';
@@ -23,23 +24,32 @@ import {
   openNativeOfflineStream,
   readEncryptedAudio,
 } from '../lib/vaultBridge';
-import type { AppSettings, CrossfadeCurve, Track } from '../types/music';
+import type { AppSettings, Track } from '../types/music';
 import {
   analyzeAudioBufferMixMeta,
   camelotForKey,
+  cycleBarLength,
   DEFAULT_TRANSITION,
+  evalMixEqGainDb,
+  evalMixEqNorm,
+  evalMixFilterNorm,
+  evalMixVolumeValue,
   extractWaveformBands,
   formatBarsLabel,
   getPresetMeta,
   MIX_EQ_OPTIONS,
   MIX_FILTER_OPTIONS,
   MIX_PRESETS,
+  MIX_VOLUME_OPTIONS,
+  mixFilterNormToBiquad,
   MUSICAL_KEY_OPTIONS,
   resolveMixTransition,
+  type MixCurvePoint,
   type MixEqMode,
   type MixFilterMode,
   type MixPresetId,
   type MixTransition,
+  type MixVolumeMode,
   type TrackMixMeta,
   type WaveformBands,
 } from '../utils/mixEngine';
@@ -56,16 +66,13 @@ interface MixTransitionPanelProps {
   audioQuality?: AppSettings['audioQuality'];
   isOffline?: boolean;
   onChange: (next: MixTransition) => void;
-  onApplyToAll: (next: MixTransition) => void;
+  onApplyToAll?: (next: MixTransition) => void;
   onUpdateTrackMeta: (trackId: string, meta: TrackMixMeta | null) => void;
   onClose: () => void;
 }
 
-const CURVE_OPTIONS: Array<{ id: CrossfadeCurve; label: string }> = [
-  { id: 'equal_power', label: 'Equal Power' },
-  { id: 'smooth', label: 'Smooth' },
-  { id: 'linear', label: 'Linear' },
-];
+type CurveLayer = 'volume' | 'eq' | 'filter';
+type CurveSide = 'out' | 'in';
 
 // Shared decoded AudioBuffer cache so dragging waveforms or switching presets previews instantly
 const BUFFER_CACHE_MAX = 10;
@@ -98,7 +105,6 @@ async function decodeTrackAudioBuffer(
   if (cached) return cached;
 
   const tryDecode = async (bytes: ArrayBuffer): Promise<AudioBuffer> => {
-    // decodeAudioData detaches the buffer, so pass a copy
     const copy = bytes.slice(0);
     return audioCtx.decodeAudioData(copy);
   };
@@ -215,57 +221,36 @@ async function decodeTrackAudioBuffer(
   throw new Error(`Could not stream audio preview for "${track.title}".`);
 }
 
-function evalCurve(p: number, curve: CrossfadeCurve, dir: 'in' | 'out'): number {
-  const x = Math.max(0, Math.min(1, p));
-  if (curve === 'linear') return dir === 'in' ? x : 1 - x;
-  if (curve === 'smooth') {
-    const e = 0.5 - 0.5 * Math.cos(x * Math.PI);
-    return dir === 'in' ? e : 1 - e;
-  }
-  return dir === 'in' ? Math.sin(x * Math.PI * 0.5) : Math.cos(x * Math.PI * 0.5);
-}
-
-function evalEqLowGainDb(p: number, dir: 'outgoing' | 'incoming', mode: MixEqMode): number {
-  const x = Math.max(0, Math.min(1, p));
-  if (mode === 'none') return 0;
-  if (mode === 'bass_swap') {
-    const swapT = Math.max(0, Math.min(1, (x - 0.45) / 0.1));
-    const eased = swapT * swapT * (3 - 2 * swapT);
-    return dir === 'outgoing' ? -18 * eased : -18 * (1 - eased);
-  }
-  if (mode === 'three_band_fade') {
-    return dir === 'outgoing' ? -12 * x : -12 * (1 - x);
-  }
-  // bass_dip
-  const dip = Math.sin(x * Math.PI);
-  return dir === 'outgoing' ? -14 * Math.min(1, x * 1.15) : -14 * dip * (1 - x * 0.65);
-}
-
-function evalEqCurveNorm(p: number, dir: 'outgoing' | 'incoming', mode: MixEqMode): number {
-  const db = evalEqLowGainDb(p, dir, mode);
-  return Math.max(0, Math.min(1, (db + 18) / 18));
-}
-
-function evalFilterNorm(p: number, dir: 'outgoing' | 'incoming', mode: MixFilterMode): number {
-  const x = Math.max(0, Math.min(1, p));
-  if (mode === 'none') return 1;
-  if (mode === 'highpass_sweep') {
-    return dir === 'outgoing' ? 1 - Math.pow(x, 1.35) * 0.85 : Math.min(1, 0.25 + x * 0.85);
-  }
-  // lowpass_dip
-  return dir === 'outgoing' ? Math.max(0.2, 1 - x * 0.78) : Math.min(1, 0.2 + Math.pow(x, 0.85) * 0.85);
+function volumeLabel(mode: MixVolumeMode): string {
+  if (mode === 'melt_curve') return 'Melt';
+  if (mode === 'dissolve_curve') return 'Dissolve';
+  return MIX_VOLUME_OPTIONS.find((o) => o.id === mode)?.label ?? 'Overlap';
 }
 
 function eqLabel(mode: MixEqMode): string {
+  if (mode === 'end_cut') return 'End cut';
   return MIX_EQ_OPTIONS.find((o) => o.id === mode)?.label ?? 'None';
 }
 
 function filterLabel(mode: MixFilterMode): string {
+  if (mode === 'rise_sweep') return 'Rise sweep';
+  if (mode === 'wave_sweep') return 'Wave sweep';
+  if (mode === 'melt_sweep') return 'Melt sweep';
+  if (mode === 'dissolve_sweep') return 'Dissolve lift';
   return MIX_FILTER_OPTIONS.find((o) => o.id === mode)?.label ?? 'None';
 }
 
-function curveLabel(curve: CrossfadeCurve): string {
-  return CURVE_OPTIONS.find((o) => o.id === curve)?.label ?? 'Equal Power';
+function samplePoints(evaluator: (p: number) => number, anchors = [0, 0.35, 0.65, 1]): MixCurvePoint[] {
+  return anchors.map((p) => ({
+    p,
+    v: Math.round(Math.max(0, Math.min(1, evaluator(p))) * 100) / 100,
+  }));
+}
+
+function layerColor(layer: CurveLayer): string {
+  if (layer === 'volume') return '#38BDF8';
+  if (layer === 'eq') return '#FACC15';
+  return '#E855A0';
 }
 
 interface ActivePreviewNodes {
@@ -283,7 +268,34 @@ const POST_ROLL_SEC = 2.0;
 const OVERLAP_BOX_WIDTH = 310;
 const BLEED_WIDTH = 66;
 const TOTAL_SVG_W = OVERLAP_BOX_WIDTH + BLEED_WIDTH * 2;
+const SVG_HEIGHT = 198;
 const WAVE_HALF_H = 26;
+
+// Vertical bands matching the stacked Spotify-style waveform editor
+const BAND_MAP: Record<CurveLayer, Record<CurveSide, { topY: number; bandH: number }>> = {
+  volume: {
+    out: { topY: 26, bandH: 48 },
+    in: { topY: 118, bandH: 48 },
+  },
+  eq: {
+    out: { topY: 48, bandH: 30 },
+    in: { topY: 132, bandH: 30 },
+  },
+  filter: {
+    out: { topY: 32, bandH: 42 },
+    in: { topY: 122, bandH: 42 },
+  },
+};
+
+function mapY(norm: number, layer: CurveLayer, side: CurveSide): number {
+  const { topY, bandH } = BAND_MAP[layer][side];
+  return topY + (1 - Math.max(0, Math.min(1, norm))) * bandH;
+}
+
+function unmapY(y: number, layer: CurveLayer, side: CurveSide): number {
+  const { topY, bandH } = BAND_MAP[layer][side];
+  return Math.max(0, Math.min(1, 1 - (y - topY) / bandH));
+}
 
 export function MixTransitionPanel({
   fromTrack,
@@ -296,26 +308,41 @@ export function MixTransitionPanel({
   audioQuality = 'best',
   isOffline = false,
   onChange,
-  onApplyToAll,
   onUpdateTrackMeta,
   onClose,
 }: MixTransitionPanelProps) {
   const [editingMetaFor, setEditingMetaFor] = useState<'from' | 'to' | null>(null);
-  const [openAccordion, setOpenAccordion] = useState<'volume' | 'eq' | 'filter' | null>(null);
+  const [openMenu, setOpenMenu] = useState<CurveLayer | null>(null);
+  const [activeCurveEdit, setActiveCurveEdit] = useState<CurveLayer | null>(null);
 
   const [bufA, setBufA] = useState<AudioBuffer | null>(() => getCachedBuffer(fromTrack.id));
   const [bufB, setBufB] = useState<AudioBuffer | null>(() => getCachedBuffer(toTrack.id));
   const [loadingAudio, setLoadingAudio] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPlaying, setPreviewPlaying] = useState(false);
-  const [playheadFrac, setPlayheadFrac] = useState(0); // 0..1 inside overlap window
+  const [playheadFrac, setPlayheadFrac] = useState(0);
 
-  const [dragState, setDragState] = useState<{
+  // Smooth local drag offsets while pointer is down so dragging never lags or sticks
+  const [dragPreview, setDragPreview] = useState<{ outOffsetSec?: number; inOffsetSec?: number } | null>(null);
+  const dragRef = useRef<{
     track: 'from' | 'to';
+    pointerId: number;
     startX: number;
     origOffset: number;
   } | null>(null);
 
+  const dotDragRef = useRef<{
+    layer: CurveLayer;
+    side: CurveSide;
+    index: number;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    moved: boolean;
+  } | null>(null);
+
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const controlsAreaRef = useRef<HTMLDivElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const activePreviewRef = useRef<ActivePreviewNodes | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -326,13 +353,30 @@ export function MixTransitionPanel({
     [transition, fromMeta, toMeta]
   );
 
+  const displayOutOffset = dragPreview?.outOffsetSec ?? resolved.outOffsetSec;
+  const displayInOffset = dragPreview?.inOffsetSec ?? resolved.inOffsetSec;
+
   // Sync cached buffers when switching track pair
   useEffect(() => {
     setBufA(getCachedBuffer(fromTrack.id));
     setBufB(getCachedBuffer(toTrack.id));
     setPreviewError(null);
     setPlayheadFrac(0);
+    setDragPreview(null);
+    setOpenMenu(null);
   }, [fromTrack.id, toTrack.id]);
+
+  // Close floating dropdown menus on outside click
+  useEffect(() => {
+    if (!openMenu) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (controlsAreaRef.current && !controlsAreaRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    return () => window.removeEventListener('pointerdown', handleOutside);
+  }, [openMenu]);
 
   const stopPreview = useCallback((resetHead = false) => {
     if (rafRef.current !== null) {
@@ -380,13 +424,103 @@ export function MixTransitionPanel({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (openMenu) {
+          setOpenMenu(null);
+          return;
+        }
         stopPreview(false);
         onClose();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, stopPreview]);
+  }, [onClose, openMenu, stopPreview]);
+
+  // Helper to commit edits while preserving all custom points & settings
+  const updateCustom = useCallback(
+    (patch: Partial<MixTransition>) => {
+      const nextEqMode = patch.eqMode ?? resolved.eqMode;
+      const nextFilterMode = patch.filterMode ?? resolved.filterMode;
+      onChange({
+        ...transition,
+        preset: patch.preset ?? (transition.preset === 'auto' ? 'custom' : transition.preset),
+        durationSec: patch.durationSec ?? resolved.durationSec,
+        bars: patch.bars !== undefined ? patch.bars : transition.bars,
+        curve: patch.curve ?? resolved.curve,
+        volumeMode: patch.volumeMode ?? resolved.volumeMode,
+        eqMode: nextEqMode,
+        filterMode: nextFilterMode,
+        volumeOutPoints:
+          patch.volumeOutPoints !== undefined ? patch.volumeOutPoints : transition.volumeOutPoints,
+        volumeInPoints:
+          patch.volumeInPoints !== undefined ? patch.volumeInPoints : transition.volumeInPoints,
+        eqOutPoints: patch.eqOutPoints !== undefined ? patch.eqOutPoints : transition.eqOutPoints,
+        eqInPoints: patch.eqInPoints !== undefined ? patch.eqInPoints : transition.eqInPoints,
+        filterOutPoints:
+          patch.filterOutPoints !== undefined ? patch.filterOutPoints : transition.filterOutPoints,
+        filterInPoints:
+          patch.filterInPoints !== undefined ? patch.filterInPoints : transition.filterInPoints,
+        beatmatch: patch.beatmatch !== undefined ? patch.beatmatch : resolved.beatmatch,
+        outOffsetSec: patch.outOffsetSec ?? resolved.outOffsetSec,
+        inOffsetSec: patch.inOffsetSec ?? resolved.inOffsetSec,
+        eqSweep: nextEqMode !== 'none' || nextFilterMode !== 'none',
+      });
+    },
+    [onChange, resolved, transition]
+  );
+
+  // Get or seed custom control points for a curve layer + side
+  const getLayerPoints = useCallback(
+    (layer: CurveLayer, side: CurveSide): MixCurvePoint[] => {
+      if (layer === 'volume') {
+        const existing = side === 'out' ? transition.volumeOutPoints : transition.volumeInPoints;
+        if (existing && existing.length >= 2) return existing;
+        return samplePoints((p) =>
+          evalMixVolumeValue(p, side, resolved.volumeMode, resolved.curve, existing)
+        );
+      }
+      if (layer === 'eq') {
+        const existing = side === 'out' ? transition.eqOutPoints : transition.eqInPoints;
+        if (existing && existing.length >= 2) return existing;
+        const dir = side === 'out' ? 'outgoing' : 'incoming';
+        return samplePoints((p) => evalMixEqNorm(p, dir, resolved.eqMode, existing));
+      }
+      const existing = side === 'out' ? transition.filterOutPoints : transition.filterInPoints;
+      if (existing && existing.length >= 2) return existing;
+      const dir = side === 'out' ? 'outgoing' : 'incoming';
+      return samplePoints((p) => evalMixFilterNorm(p, dir, resolved.filterMode, existing));
+    },
+    [resolved, transition]
+  );
+
+  const commitLayerPoints = useCallback(
+    (layer: CurveLayer, side: CurveSide, points: MixCurvePoint[], otherSidePoints?: MixCurvePoint[]) => {
+      const sorted = [...points].sort((a, b) => a.p - b.p);
+      if (layer === 'volume') {
+        updateCustom({
+          preset: 'custom',
+          volumeMode: 'custom',
+          volumeOutPoints: side === 'out' ? sorted : (otherSidePoints ?? getLayerPoints('volume', 'out')),
+          volumeInPoints: side === 'in' ? sorted : (otherSidePoints ?? getLayerPoints('volume', 'in')),
+        });
+      } else if (layer === 'eq') {
+        updateCustom({
+          preset: 'custom',
+          eqMode: 'custom',
+          eqOutPoints: side === 'out' ? sorted : (otherSidePoints ?? getLayerPoints('eq', 'out')),
+          eqInPoints: side === 'in' ? sorted : (otherSidePoints ?? getLayerPoints('eq', 'in')),
+        });
+      } else {
+        updateCustom({
+          preset: 'custom',
+          filterMode: 'custom',
+          filterOutPoints: side === 'out' ? sorted : (otherSidePoints ?? getLayerPoints('filter', 'out')),
+          filterInPoints: side === 'in' ? sorted : (otherSidePoints ?? getLayerPoints('filter', 'in')),
+        });
+      }
+    },
+    [getLayerPoints, updateCustom]
+  );
 
   const getOrCreateAudioCtx = useCallback((): AudioContext => {
     if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
@@ -453,12 +587,10 @@ export function MixTransitionPanel({
 
       stopPreview(true);
 
-      const isHardCut = resolved.preset === 'hard_cut' || resolved.durationSec <= 0;
-      const overlapSec = isHardCut ? 0.08 : resolved.durationSec;
-      const outOffsetSec = isHardCut ? Math.max(0.08, Math.min(a.duration - 0.5, 0.2)) : Math.min(resolved.outOffsetSec, Math.max(overlapSec, a.duration - 0.5));
+      const overlapSec = Math.max(1, resolved.durationSec);
+      const outOffsetSec = Math.max(1, Math.min(a.duration - 0.5, resolved.outOffsetSec));
       const inOffsetSec = Math.max(0, Math.min(Math.max(0, b.duration - overlapSec - 1), resolved.inOffsetSec));
 
-      // Window timeline: [preRoll] [overlap] [postRoll]
       const overlapStartInA = Math.max(0, a.duration - outOffsetSec);
       const preRollSec = Math.min(PRE_ROLL_SEC, overlapStartInA);
       const postRollSec = Math.min(POST_ROLL_SEC, Math.max(0.5, b.duration - inOffsetSec - overlapSec));
@@ -467,87 +599,133 @@ export function MixTransitionPanel({
       const now = ctx.currentTime + 0.05;
       const overlapStartCtx = now + preRollSec;
 
-      // Graph A: srcA -> lowFilterA -> sweepFilterA -> gainA -> master -> dest
       const master = ctx.createGain();
       master.gain.setValueAtTime(0.92, now);
       master.connect(ctx.destination);
 
+      // Graph A: srcA -> lowA -> hpA -> lpA -> gainA -> master (cascaded HP+LP supports bipolar filter sweeps smoothly)
       const srcA = ctx.createBufferSource();
       srcA.buffer = a;
       const lowA = ctx.createBiquadFilter();
       lowA.type = 'lowshelf';
       lowA.frequency.setValueAtTime(220, now);
       lowA.gain.setValueAtTime(0, now);
-      const filtA = ctx.createBiquadFilter();
-      filtA.type = resolved.filterMode === 'lowpass_dip' ? 'lowpass' : 'highpass';
-      filtA.frequency.setValueAtTime(resolved.filterMode === 'lowpass_dip' ? 20000 : 20, now);
+      const hpA = ctx.createBiquadFilter();
+      hpA.type = 'highpass';
+      hpA.frequency.setValueAtTime(20, now);
+      const lpA = ctx.createBiquadFilter();
+      lpA.type = 'lowpass';
+      lpA.frequency.setValueAtTime(20000, now);
       const gainA = ctx.createGain();
       gainA.gain.setValueAtTime(1, now);
       srcA.connect(lowA);
-      lowA.connect(filtA);
-      filtA.connect(gainA);
+      lowA.connect(hpA);
+      hpA.connect(lpA);
+      lpA.connect(gainA);
       gainA.connect(master);
 
-      // Graph B: srcB -> lowFilterB -> sweepFilterB -> gainB -> master -> dest
+      // Graph B: srcB -> lowB -> hpB -> lpB -> gainB -> master
       const srcB = ctx.createBufferSource();
       srcB.buffer = b;
       const lowB = ctx.createBiquadFilter();
       lowB.type = 'lowshelf';
       lowB.frequency.setValueAtTime(220, now);
-      const filtB = ctx.createBiquadFilter();
-      filtB.type = resolved.filterMode === 'lowpass_dip' ? 'lowpass' : 'highpass';
+      const hpB = ctx.createBiquadFilter();
+      hpB.type = 'highpass';
+      hpB.frequency.setValueAtTime(20, now);
+      const lpB = ctx.createBiquadFilter();
+      lpB.type = 'lowpass';
+      lpB.frequency.setValueAtTime(20000, now);
       const gainB = ctx.createGain();
       gainB.gain.setValueAtTime(0, now);
       srcB.connect(lowB);
-      lowB.connect(filtB);
-      filtB.connect(gainB);
+      lowB.connect(hpB);
+      hpB.connect(lpB);
+      lpB.connect(gainB);
       gainB.connect(master);
 
-      // Schedule volume / EQ / filter automation along 40 points
-      const steps = isHardCut ? 2 : 40;
-      gainA.gain.setValueAtTime(1, overlapStartCtx);
-      gainB.gain.setValueAtTime(0, overlapStartCtx);
+      // Beatmatching playbackRate ramp on incoming track B
+      const beatStartRatio = resolved.beatmatch ? resolved.beatmatchStartRatio : 1;
+      if (beatStartRatio !== 1) {
+        srcB.playbackRate.setValueAtTime(beatStartRatio, overlapStartCtx);
+        srcB.playbackRate.linearRampToValueAtTime(1.0, overlapStartCtx + overlapSec);
+      } else {
+        srcB.playbackRate.setValueAtTime(1.0, now);
+      }
+
+      // Schedule volume / EQ / bipolar filter automation across 40 steps
+      const steps = 40;
+      const startVolOut = evalMixVolumeValue(
+        0,
+        'out',
+        resolved.volumeMode,
+        resolved.curve,
+        resolved.volumeOutPoints
+      );
+      const startVolIn = evalMixVolumeValue(
+        0,
+        'in',
+        resolved.volumeMode,
+        resolved.curve,
+        resolved.volumeInPoints
+      );
+      gainA.gain.setValueAtTime(startVolOut, overlapStartCtx);
+      gainB.gain.setValueAtTime(startVolIn, overlapStartCtx);
+      lowB.gain.setValueAtTime(
+        evalMixEqGainDb(0, 'incoming', resolved.eqMode, resolved.eqInPoints),
+        overlapStartCtx
+      );
 
       for (let i = 0; i <= steps; i++) {
         const p = i / steps;
         const t = overlapStartCtx + p * overlapSec;
-        if (isHardCut) {
-          gainA.gain.setValueAtTime(p < 0.5 ? 1 : 0, t);
-          gainB.gain.setValueAtTime(p < 0.5 ? 0 : 1, t);
-          continue;
-        }
-        const gOut = evalCurve(p, resolved.curve, 'out');
-        const gIn = evalCurve(p, resolved.curve, 'in');
+        const gOut = evalMixVolumeValue(
+          p,
+          'out',
+          resolved.volumeMode,
+          resolved.curve,
+          resolved.volumeOutPoints
+        );
+        const gIn = evalMixVolumeValue(
+          p,
+          'in',
+          resolved.volumeMode,
+          resolved.curve,
+          resolved.volumeInPoints
+        );
         gainA.gain.linearRampToValueAtTime(Math.max(0, Math.min(1, gOut)), t);
         gainB.gain.linearRampToValueAtTime(Math.max(0, Math.min(1, gIn)), t);
 
-        const eqOutDb = evalEqLowGainDb(p, 'outgoing', resolved.eqMode);
-        const eqInDb = evalEqLowGainDb(p, 'incoming', resolved.eqMode);
+        const eqOutDb = evalMixEqGainDb(p, 'outgoing', resolved.eqMode, resolved.eqOutPoints);
+        const eqInDb = evalMixEqGainDb(p, 'incoming', resolved.eqMode, resolved.eqInPoints);
         lowA.gain.linearRampToValueAtTime(eqOutDb, t);
         lowB.gain.linearRampToValueAtTime(eqInDb, t);
 
-        if (resolved.filterMode === 'highpass_sweep') {
-          filtA.frequency.linearRampToValueAtTime(20 + Math.pow(p, 1.4) * 2600, t);
-          filtB.frequency.linearRampToValueAtTime(Math.max(20, 900 * Math.pow(1 - p, 1.6)), t);
-        } else if (resolved.filterMode === 'lowpass_dip') {
-          filtA.frequency.linearRampToValueAtTime(Math.max(380, 18000 * Math.pow(1 - p, 1.8) + 380), t);
-          filtB.frequency.linearRampToValueAtTime(Math.min(20000, 420 + Math.pow(p, 1.4) * 19580), t);
+        if (resolved.filterMode !== 'none') {
+          const fOutNorm = evalMixFilterNorm(p, 'outgoing', resolved.filterMode, resolved.filterOutPoints);
+          const fInNorm = evalMixFilterNorm(p, 'incoming', resolved.filterMode, resolved.filterInPoints);
+          const mapOut = mixFilterNormToBiquad(fOutNorm);
+          const mapIn = mixFilterNormToBiquad(fInNorm);
+          hpA.frequency.linearRampToValueAtTime(mapOut.type === 'highpass' ? mapOut.freqHz : 20, t);
+          lpA.frequency.linearRampToValueAtTime(mapOut.type === 'lowpass' ? mapOut.freqHz : 20000, t);
+          hpB.frequency.linearRampToValueAtTime(mapIn.type === 'highpass' ? mapIn.freqHz : 20, t);
+          lpB.frequency.linearRampToValueAtTime(mapIn.type === 'lowpass' ? mapIn.freqHz : 20000, t);
         }
       }
 
-      // Initialize B's starting EQ/filter before playback starts
-      lowB.gain.setValueAtTime(isHardCut ? 0 : evalEqLowGainDb(0, 'incoming', resolved.eqMode), overlapStartCtx);
-      if (resolved.filterMode === 'highpass_sweep' && !isHardCut) {
-        filtB.frequency.setValueAtTime(920, overlapStartCtx);
-      } else if (resolved.filterMode === 'lowpass_dip' && !isHardCut) {
-        filtB.frequency.setValueAtTime(420, overlapStartCtx);
-      } else {
-        filtB.frequency.setValueAtTime(resolved.filterMode === 'lowpass_dip' ? 20000 : 20, overlapStartCtx);
+      if (resolved.filterMode !== 'none') {
+        const fIn0 = mixFilterNormToBiquad(
+          evalMixFilterNorm(0, 'incoming', resolved.filterMode, resolved.filterInPoints)
+        );
+        hpB.frequency.setValueAtTime(fIn0.type === 'highpass' ? fIn0.freqHz : 20, overlapStartCtx);
+        lpB.frequency.setValueAtTime(fIn0.type === 'lowpass' ? fIn0.freqHz : 20000, overlapStartCtx);
       }
 
       const startPosA = Math.max(0, overlapStartInA - preRollSec);
       srcA.start(now, startPosA, preRollSec + overlapSec + 0.05);
-      srcB.start(overlapStartCtx, inOffsetSec, overlapSec + postRollSec + 0.05);
+      const avgRatio = (beatStartRatio + 1) * 0.5;
+      const bReadDuration = overlapSec * avgRatio + postRollSec + 0.25;
+      srcB.start(overlapStartCtx, inOffsetSec, bReadDuration);
 
       const active: ActivePreviewNodes = {
         ctx,
@@ -568,7 +746,6 @@ export function MixTransitionPanel({
           stopPreview(true);
           return;
         }
-        // Map playhead to overlap box [0..1] (extending slightly left during preRoll and right during postRoll)
         const frac = (elapsed - active.preRollSec) / Math.max(0.1, active.overlapSec);
         setPlayheadFrac(Math.max(-0.08, Math.min(1.08, frac)));
         rafRef.current = requestAnimationFrame(tick);
@@ -592,81 +769,277 @@ export function MixTransitionPanel({
     stopPreview,
   ]);
 
-  // Helper to commit edits, flipping 'auto' -> 'custom' on manual tweaks
-  const updateCustom = useCallback(
-    (patch: Partial<MixTransition>) => {
-      const basePreset = transition.preset === 'auto' ? 'custom' : transition.preset;
-      onChange({
-        ...transition,
-        preset: patch.preset ?? basePreset,
-        durationSec: patch.durationSec ?? resolved.durationSec,
-        curve: patch.curve ?? resolved.curve,
-        eqMode: patch.eqMode ?? resolved.eqMode,
-        filterMode: patch.filterMode ?? resolved.filterMode,
-        outOffsetSec: patch.outOffsetSec ?? resolved.outOffsetSec,
-        inOffsetSec: patch.inOffsetSec ?? resolved.inOffsetSec,
-        eqSweep: (patch.eqMode ?? resolved.eqMode) !== 'none' || (patch.filterMode ?? resolved.filterMode) !== 'none',
-      });
-    },
-    [onChange, resolved, transition]
-  );
-
   const handleSelectPreset = (presetId: MixPresetId) => {
     stopPreview(true);
+    setOpenMenu(null);
     const meta = getPresetMeta(presetId);
+    setActiveCurveEdit(presetId === 'custom' ? 'volume' : null);
+    const keepDuration = resolved.durationSec || meta.defaultDuration;
     onChange({
       preset: presetId,
-      durationSec: presetId === 'hard_cut' ? 0 : meta.defaultDuration,
+      durationSec: keepDuration,
+      bars: transition.bars,
       curve: meta.defaultCurve,
+      volumeMode: meta.defaultVolumeMode ?? 'overlap',
       eqSweep: meta.defaultEqSweep,
       eqMode: meta.defaultEqMode,
       filterMode: meta.defaultFilterMode,
-      outOffsetSec: presetId === 'hard_cut' ? 0 : meta.defaultDuration,
+      beatmatch: resolved.beatmatch,
+      outOffsetSec: keepDuration,
       inOffsetSec: resolved.inOffsetSec,
     });
   };
 
-  // Drag-to-position handlers for outgoing (top) & incoming (bottom) track waveforms
-  const effectiveDurationSec = Math.max(1, resolved.durationSec || 4);
-  const pxPerSec = OVERLAP_BOX_WIDTH / effectiveDurationSec;
-  const maxTrackAOffset = Math.min(60, Math.max(effectiveDurationSec, (bufA?.duration ?? fromTrack.durationSeconds ?? 180) - 4));
-  const maxTrackBOffset = Math.min(60, Math.max(0, (bufB?.duration ?? toTrack.durationSeconds ?? 180) - effectiveDurationSec - 4));
-
-  const startWaveformDrag = (track: 'from' | 'to', e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
+  const handleSelectVolumeMode = (mode: MixVolumeMode) => {
     stopPreview(true);
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragState({
-      track,
-      startX: e.clientX,
-      origOffset: track === 'from' ? resolved.outOffsetSec : resolved.inOffsetSec,
+    setOpenMenu(null);
+    if (mode === 'custom') {
+      const outPts = transition.volumeOutPoints?.length
+        ? transition.volumeOutPoints
+        : getLayerPoints('volume', 'out');
+      const inPts = transition.volumeInPoints?.length
+        ? transition.volumeInPoints
+        : getLayerPoints('volume', 'in');
+      setActiveCurveEdit('volume');
+      updateCustom({
+        preset: 'custom',
+        volumeMode: 'custom',
+        volumeOutPoints: outPts,
+        volumeInPoints: inPts,
+      });
+      return;
+    }
+    const mappedCurve =
+      mode === 'crossfade' ? 'linear' : mode === 'smooth_crossfade' ? 'equal_power' : resolved.curve;
+    if (activeCurveEdit === 'volume') setActiveCurveEdit(null);
+    updateCustom({
+      preset: 'custom',
+      volumeMode: mode,
+      curve: mappedCurve,
+      volumeOutPoints: undefined,
+      volumeInPoints: undefined,
     });
   };
 
+  const handleSelectEqMode = (mode: MixEqMode) => {
+    stopPreview(true);
+    setOpenMenu(null);
+    if (mode === 'custom') {
+      const outPts = transition.eqOutPoints?.length ? transition.eqOutPoints : getLayerPoints('eq', 'out');
+      const inPts = transition.eqInPoints?.length ? transition.eqInPoints : getLayerPoints('eq', 'in');
+      setActiveCurveEdit('eq');
+      updateCustom({
+        preset: 'custom',
+        eqMode: 'custom',
+        eqOutPoints: outPts,
+        eqInPoints: inPts,
+      });
+      return;
+    }
+    if (activeCurveEdit === 'eq') setActiveCurveEdit(null);
+    updateCustom({
+      preset: 'custom',
+      eqMode: mode,
+      eqOutPoints: undefined,
+      eqInPoints: undefined,
+    });
+  };
+
+  const handleSelectFilterMode = (mode: MixFilterMode) => {
+    stopPreview(true);
+    setOpenMenu(null);
+    if (mode === 'custom') {
+      const outPts = transition.filterOutPoints?.length
+        ? transition.filterOutPoints
+        : getLayerPoints('filter', 'out');
+      const inPts = transition.filterInPoints?.length
+        ? transition.filterInPoints
+        : getLayerPoints('filter', 'in');
+      setActiveCurveEdit('filter');
+      updateCustom({
+        preset: 'custom',
+        filterMode: 'custom',
+        filterOutPoints: outPts,
+        filterInPoints: inPts,
+      });
+      return;
+    }
+    if (activeCurveEdit === 'filter') setActiveCurveEdit(null);
+    updateCustom({
+      preset: 'custom',
+      filterMode: mode,
+      filterOutPoints: undefined,
+      filterInPoints: undefined,
+    });
+  };
+
+  // Clickable 4 / 8 / 16 bars pill — adjusts the real transition period while keeping the current preset
+  const handleCycleBars = () => {
+    stopPreview(true);
+    const refBpm = fromMeta?.bpm || toMeta?.bpm;
+    const { bars, durationSec } = cycleBarLength(
+      resolved.durationSec || 8,
+      refBpm,
+      transition.bars
+    );
+    updateCustom({
+      preset: transition.preset,
+      bars,
+      durationSec,
+      outOffsetSec: durationSec,
+    });
+  };
+
+  // Smooth horizontal track drag (unlocked [1..maxTrackAOffset] and [0..maxTrackBOffset])
+  const effectiveDurationSec = Math.max(1, resolved.durationSec || 4);
+  const pxPerSec = OVERLAP_BOX_WIDTH / effectiveDurationSec;
+  const rawDurA = bufA?.duration || fromTrack.durationSeconds || 180;
+  const rawDurB = bufB?.duration || toTrack.durationSeconds || 180;
+  const maxTrackAOffset = Math.max(24, Math.min(90, rawDurA - 2));
+  const maxTrackBOffset = Math.max(0, Math.min(90, rawDurB - effectiveDurationSec - 2));
+
+  const startWaveformDrag = (track: 'from' | 'to', e: ReactPointerEvent<HTMLDivElement>) => {
+    if (dotDragRef.current) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopPreview(true);
+    setOpenMenu(null);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    const origOffset = track === 'from' ? displayOutOffset : displayInOffset;
+    dragRef.current = {
+      track,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      origOffset,
+    };
+  };
+
   const moveWaveformDrag = (track: 'from' | 'to', e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragState || dragState.track !== track) return;
-    const dx = e.clientX - dragState.startX;
-    const deltaSec = dx / pxPerSec;
+    const active = dragRef.current;
+    if (!active || active.track !== track || active.pointerId !== e.pointerId) return;
+    const dx = e.clientX - active.startX;
+    // Scale drag delta by rendered SVG pixel width for accurate 1:1 tracking on mobile/desktop
+    const renderedWidth = svgRef.current?.getBoundingClientRect().width || TOTAL_SVG_W;
+    const svgDx = (dx / renderedWidth) * TOTAL_SVG_W;
+    const deltaSec = svgDx / pxPerSec;
+
     if (track === 'from') {
-      // Dragging Track A right pulls earlier audio into overlap -> larger outOffsetSec
-      const nextOut = Math.round(Math.max(effectiveDurationSec, Math.min(maxTrackAOffset, dragState.origOffset + deltaSec)) * 10) / 10;
-      updateCustom({ outOffsetSec: nextOut });
+      const nextOut = Math.round(Math.max(1, Math.min(maxTrackAOffset, active.origOffset + deltaSec)) * 10) / 10;
+      setDragPreview({ outOffsetSec: nextOut });
     } else {
-      // Dragging Track B left skips deeper into intro -> larger inOffsetSec
-      const nextIn = Math.round(Math.max(0, Math.min(maxTrackBOffset, dragState.origOffset - deltaSec)) * 10) / 10;
-      updateCustom({ inOffsetSec: nextIn });
+      const nextIn = Math.round(Math.max(0, Math.min(maxTrackBOffset, active.origOffset - deltaSec)) * 10) / 10;
+      setDragPreview({ inOffsetSec: nextIn });
     }
   };
 
   const endWaveformDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragState) return;
+    const active = dragRef.current;
+    if (!active || active.pointerId !== e.pointerId) return;
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {
       // ignore
     }
-    setDragState(null);
+    const committed = dragPreview;
+    dragRef.current = null;
+    setDragPreview(null);
+    if (committed?.outOffsetSec !== undefined) {
+      updateCustom({ outOffsetSec: committed.outOffsetSec });
+    } else if (committed?.inOffsetSec !== undefined) {
+      updateCustom({ inOffsetSec: committed.inOffsetSec });
+    }
+  };
+
+  // Convert client pointer position to SVG coordinate space
+  const clientToSvg = (clientX: number, clientY: number): { x: number; y: number } => {
+    const rect = svgRef.current?.getBoundingClientRect();
+    if (!rect || rect.width === 0 || rect.height === 0) return { x: BLEED_WIDTH, y: SVG_HEIGHT / 2 };
+    return {
+      x: ((clientX - rect.left) / rect.width) * TOTAL_SVG_W,
+      y: ((clientY - rect.top) / rect.height) * SVG_HEIGHT,
+    };
+  };
+
+  // Dot drag vs tap-to-remove handlers for custom Volume / EQ / Filter curve editing
+  const startDotDrag = (
+    layer: CurveLayer,
+    side: CurveSide,
+    index: number,
+    e: ReactPointerEvent<SVGCircleElement>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    stopPreview(true);
+    setOpenMenu(null);
+    setActiveCurveEdit(layer);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    dotDragRef.current = {
+      layer,
+      side,
+      index,
+      pointerId: e.pointerId,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      moved: false,
+    };
+  };
+
+  const moveDotDrag = (e: ReactPointerEvent<SVGSVGElement>) => {
+    const d = dotDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    if (!d.moved) {
+      const dist = Math.hypot(e.clientX - d.startClientX, e.clientY - d.startClientY);
+      if (dist < 5) return;
+      d.moved = true;
+    }
+    e.preventDefault();
+    const { x, y } = clientToSvg(e.clientX, e.clientY);
+    const p = Math.round(Math.max(0, Math.min(1, (x - BLEED_WIDTH) / OVERLAP_BOX_WIDTH)) * 100) / 100;
+    const v = Math.round(unmapY(y, d.layer, d.side) * 100) / 100;
+    const pts = [...getLayerPoints(d.layer, d.side)];
+    if (!pts[d.index]) return;
+    pts[d.index] = { p, v };
+    commitLayerPoints(d.layer, d.side, pts);
+  };
+
+  const endDotDrag = (e: ReactPointerEvent<SVGSVGElement>) => {
+    const d = dotDragRef.current;
+    if (!d || d.pointerId !== e.pointerId) return;
+    dotDragRef.current = null;
+    // Touching / tapping a dot without dragging removes it (keep at least 2 points)
+    if (!d.moved) {
+      const pts = getLayerPoints(d.layer, d.side);
+      if (pts.length > 2) {
+        const next = pts.filter((_, i) => i !== d.index);
+        commitLayerPoints(d.layer, d.side, next);
+      }
+    }
+  };
+
+  // Clicking directly on a curve line adds a draggable dot and enables custom editing
+  const handleAddDotOnLine = (
+    layer: CurveLayer,
+    side: CurveSide,
+    e: ReactMouseEvent<SVGPathElement>
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    stopPreview(true);
+    setOpenMenu(null);
+    setActiveCurveEdit(layer);
+    const { x, y } = clientToSvg(e.clientX, e.clientY);
+    const p = Math.round(Math.max(0.02, Math.min(0.98, (x - BLEED_WIDTH) / OVERLAP_BOX_WIDTH)) * 100) / 100;
+    const v = Math.round(unmapY(y, layer, side) * 100) / 100;
+    const pts = [...getLayerPoints(layer, side), { p, v }];
+    commitLayerPoints(layer, side, pts);
   };
 
   // Extract visible multi-band waveforms across [BLEED_LEFT + OVERLAP + BLEED_RIGHT]
@@ -675,18 +1048,18 @@ export function MixTransitionPanel({
 
   const waveA = useMemo<WaveformBands | null>(() => {
     if (!bufA) return null;
-    const overlapStartA = Math.max(0, bufA.duration - resolved.outOffsetSec);
+    const overlapStartA = Math.max(0, bufA.duration - displayOutOffset);
     const sliceStart = Math.max(0, overlapStartA - bleedSec);
     return extractWaveformBands(bufA, sliceStart, visibleWindowSec, 118);
-  }, [bleedSec, bufA, resolved.outOffsetSec, visibleWindowSec]);
+  }, [bleedSec, bufA, displayOutOffset, visibleWindowSec]);
 
   const waveB = useMemo<WaveformBands | null>(() => {
     if (!bufB) return null;
-    const sliceStart = Math.max(0, resolved.inOffsetSec - bleedSec);
+    const sliceStart = Math.max(0, displayInOffset - bleedSec);
     return extractWaveformBands(bufB, sliceStart, visibleWindowSec, 118);
-  }, [bleedSec, bufB, resolved.inOffsetSec, visibleWindowSec]);
+  }, [bleedSec, bufB, displayInOffset, visibleWindowSec]);
 
-  // SVG paths for Volume (Cyan), EQ (Yellow), Filter (Magenta) curves inside the overlap box
+  // SVG paths for Volume (Cyan), EQ (Yellow), Filter (Magenta) curves
   const overlayPaths = useMemo(() => {
     const steps = 48;
     const topVol: string[] = [];
@@ -696,43 +1069,53 @@ export function MixTransitionPanel({
     const topFilt: string[] = [];
     const botFilt: string[] = [];
 
-    const isHard = resolved.preset === 'hard_cut';
     const xStart = BLEED_WIDTH;
     const w = OVERLAP_BOX_WIDTH;
-
-    // Track A band y-range: 28..88, Track B band y-range: 112..172
-    const mapY = (norm: number, topY: number, bandH: number) => topY + (1 - norm) * bandH;
 
     for (let i = 0; i <= steps; i++) {
       const p = i / steps;
       const x = xStart + p * w;
-      const vOut = isHard ? (p < 0.5 ? 1 : 0) : evalCurve(p, resolved.curve, 'out');
-      const vIn = isHard ? (p < 0.5 ? 0 : 1) : evalCurve(p, resolved.curve, 'in');
-      topVol.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(vOut, 26, 48).toFixed(1)}`);
-      botVol.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(vIn, 118, 48).toFixed(1)}`);
+      const vOut = evalMixVolumeValue(
+        p,
+        'out',
+        resolved.volumeMode,
+        resolved.curve,
+        resolved.volumeOutPoints
+      );
+      const vIn = evalMixVolumeValue(
+        p,
+        'in',
+        resolved.volumeMode,
+        resolved.curve,
+        resolved.volumeInPoints
+      );
+      topVol.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(vOut, 'volume', 'out').toFixed(1)}`);
+      botVol.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(vIn, 'volume', 'in').toFixed(1)}`);
 
-      const eqOut = isHard ? 1 : evalEqCurveNorm(p, 'outgoing', resolved.eqMode);
-      const eqIn = isHard ? 1 : evalEqCurveNorm(p, 'incoming', resolved.eqMode);
-      topEq.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(eqOut, 48, 30).toFixed(1)}`);
-      botEq.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(eqIn, 132, 30).toFixed(1)}`);
+      const eqOut = evalMixEqNorm(p, 'outgoing', resolved.eqMode, resolved.eqOutPoints);
+      const eqIn = evalMixEqNorm(p, 'incoming', resolved.eqMode, resolved.eqInPoints);
+      topEq.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(eqOut, 'eq', 'out').toFixed(1)}`);
+      botEq.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(eqIn, 'eq', 'in').toFixed(1)}`);
 
-      if (resolved.filterMode !== 'none' && !isHard) {
-        const fOut = evalFilterNorm(p, 'outgoing', resolved.filterMode);
-        const fIn = evalFilterNorm(p, 'incoming', resolved.filterMode);
-        topFilt.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(fOut, 32, 42).toFixed(1)}`);
-        botFilt.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(fIn, 122, 42).toFixed(1)}`);
+      if (resolved.filterMode !== 'none') {
+        const fOut = evalMixFilterNorm(p, 'outgoing', resolved.filterMode, resolved.filterOutPoints);
+        const fIn = evalMixFilterNorm(p, 'incoming', resolved.filterMode, resolved.filterInPoints);
+        topFilt.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(fOut, 'filter', 'out').toFixed(1)}`);
+        botFilt.push(`${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${mapY(fIn, 'filter', 'in').toFixed(1)}`);
       }
     }
 
-    // Extend Volume line gently into bottom Track B left bracket (matching Spotify visual)
-    const botVolBracket = `M ${(xStart + 2).toFixed(1)} ${mapY(1, 118, 48).toFixed(1)} L ${(xStart + 2).toFixed(1)} ${mapY(0, 118, 48).toFixed(1)}`;
-    const topVolExtend = `M ${(xStart + w).toFixed(1)} ${mapY(0, 26, 48).toFixed(1)} L ${(xStart + w).toFixed(1)} ${mapY(0, 26, 48).toFixed(1)}`;
+    const botVolBracket = `M ${(xStart + 2).toFixed(1)} ${mapY(1, 'volume', 'in').toFixed(1)} L ${(xStart + 2).toFixed(1)} ${mapY(0, 'volume', 'in').toFixed(1)}`;
+    const topVolBracket =
+      resolved.volumeMode === 'overlap' || resolved.volumeMode === 'dissolve_curve'
+        ? `M ${(xStart + w - 1).toFixed(1)} ${mapY(1, 'volume', 'out').toFixed(1)} L ${(xStart + w - 1).toFixed(1)} ${mapY(0, 'volume', 'out').toFixed(1)}`
+        : null;
 
     return {
       topVol: topVol.join(' '),
       botVol: botVol.join(' '),
       botVolBracket,
-      topVolExtend,
+      topVolBracket,
       topEq: topEq.join(' '),
       botEq: botEq.join(' '),
       topFilt: topFilt.length ? topFilt.join(' ') : null,
@@ -740,12 +1123,22 @@ export function MixTransitionPanel({
     };
   }, [resolved]);
 
-  // Beat grid lines matching BPM or fallback 4-beat bar feel
+  // Which curve layer currently shows interactive draggable dots
+  const editableLayer: CurveLayer | null = useMemo(() => {
+    if (activeCurveEdit) return activeCurveEdit;
+    if (resolved.volumeMode === 'custom') return 'volume';
+    if (resolved.eqMode === 'custom') return 'eq';
+    if (resolved.filterMode === 'custom') return 'filter';
+    return null;
+  }, [activeCurveEdit, resolved.eqMode, resolved.filterMode, resolved.volumeMode]);
+
+  // Beat grid lines matching BPM or explicit 4 / 8 / 16 bars
   const gridLinePositions = useMemo(() => {
     const refBpm = fromMeta?.bpm || toMeta?.bpm || 0;
-    const totalBeats =
-      refBpm >= 55 && refBpm <= 220
-        ? Math.max(4, Math.min(32, Math.round((effectiveDurationSec * refBpm) / 60)))
+    const totalBeats = transition.bars
+      ? transition.bars * 4
+      : refBpm >= 55 && refBpm <= 220
+        ? Math.max(8, Math.min(64, Math.round((effectiveDurationSec * refBpm) / 60)))
         : 16;
     const lines: Array<{ x: number; isBar: boolean }> = [];
     for (let i = 0; i <= totalBeats; i++) {
@@ -755,11 +1148,11 @@ export function MixTransitionPanel({
       });
     }
     return lines;
-  }, [effectiveDurationSec, fromMeta?.bpm, toMeta?.bpm]);
+  }, [effectiveDurationSec, fromMeta?.bpm, toMeta?.bpm, transition.bars]);
 
   const barsLabel = useMemo(
-    () => formatBarsLabel(resolved.durationSec, fromMeta?.bpm || toMeta?.bpm),
-    [fromMeta?.bpm, resolved.durationSec, toMeta?.bpm]
+    () => formatBarsLabel(resolved.durationSec, fromMeta?.bpm || toMeta?.bpm, transition.bars),
+    [fromMeta?.bpm, resolved.durationSec, toMeta?.bpm, transition.bars]
   );
 
   const renderWaveformBars = (
@@ -769,7 +1162,6 @@ export function MixTransitionPanel({
     offsetSec: number
   ) => {
     if (!bands) {
-      // Honest flat neutral baseline until audio is decoded
       return (
         <g opacity={0.45}>
           {Array.from({ length: 64 }).map((_, i) => {
@@ -793,7 +1185,6 @@ export function MixTransitionPanel({
 
     const count = bands.low.length;
     const barW = Math.max(1.5, TOTAL_SVG_W / count - 0.8);
-    // Keep visual hint of audio tail fading gently for Track A beyond overlap end
     const visualEndX =
       clipSide === 'out'
         ? BLEED_WIDTH + OVERLAP_BOX_WIDTH + Math.max(0, (offsetSec - effectiveDurationSec) * pxPerSec)
@@ -811,38 +1202,16 @@ export function MixTransitionPanel({
           const inWindow = x >= BLEED_WIDTH && x <= BLEED_WIDTH + OVERLAP_BOX_WIDTH;
           const baseAlpha = inWindow ? 1 : 0.42;
 
-          // Subtle taper near end of Track A when inside overlap
           const lowH = Math.max(1.5, lv * WAVE_HALF_H * 0.96);
           const midH = Math.max(1, mv * WAVE_HALF_H * 0.72);
           const hiH = Math.max(0.8, hv * WAVE_HALF_H * 0.36);
 
           return (
             <g key={i} opacity={baseAlpha}>
-              <rect
-                x={x}
-                y={centerY - lowH}
-                width={barW}
-                height={lowH * 2}
-                rx={0.7}
-                fill="#2142B8"
-              />
-              <rect
-                x={x}
-                y={centerY - midH}
-                width={barW}
-                height={midH * 2}
-                rx={0.7}
-                fill="#B56E2C"
-              />
+              <rect x={x} y={centerY - lowH} width={barW} height={lowH * 2} rx={0.7} fill="#2142B8" />
+              <rect x={x} y={centerY - midH} width={barW} height={midH * 2} rx={0.7} fill="#B56E2C" />
               {inWindow && (
-                <rect
-                  x={x}
-                  y={centerY - hiH}
-                  width={barW}
-                  height={hiH * 2}
-                  rx={0.5}
-                  fill="#F5E9D6"
-                />
+                <rect x={x} y={centerY - hiH} width={barW} height={hiH * 2} rx={0.5} fill="#F5E9D6" />
               )}
             </g>
           );
@@ -963,8 +1332,47 @@ export function MixTransitionPanel({
     );
   };
 
+  const renderDotsForLayer = (layer: CurveLayer) => {
+    const color = layerColor(layer);
+    const outPts = getLayerPoints(layer, 'out');
+    const inPts = getLayerPoints(layer, 'in');
+    return (
+      <g>
+        {outPts.map((pt, idx) => (
+          <circle
+            key={`${layer}-out-${idx}`}
+            cx={BLEED_WIDTH + pt.p * OVERLAP_BOX_WIDTH}
+            cy={mapY(pt.v, layer, 'out')}
+            r={5.5}
+            fill={color}
+            stroke="#111111"
+            strokeWidth={2}
+            className="cursor-move pointer-events-auto"
+            onPointerDown={(e) => startDotDrag(layer, 'out', idx, e)}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        ))}
+        {inPts.map((pt, idx) => (
+          <circle
+            key={`${layer}-in-${idx}`}
+            cx={BLEED_WIDTH + pt.p * OVERLAP_BOX_WIDTH}
+            cy={mapY(pt.v, layer, 'in')}
+            r={5.5}
+            fill={color}
+            stroke="#111111"
+            strokeWidth={2}
+            className="cursor-move pointer-events-auto"
+            onPointerDown={(e) => startDotDrag(layer, 'in', idx, e)}
+            onContextMenu={(e) => e.preventDefault()}
+          />
+        ))}
+      </g>
+    );
+  };
+
   const playheadX = BLEED_WIDTH + playheadFrac * OVERLAP_BOX_WIDTH;
   const activePresetId = transition.preset;
+  const hasBothBpms = Boolean(fromMeta?.bpm && toMeta?.bpm && fromMeta.bpm > 40 && toMeta.bpm > 40);
 
   return (
     <div
@@ -997,13 +1405,47 @@ export function MixTransitionPanel({
             }}
           />
 
-          {/* SVG: beat grid + multi-band waveforms + Volume / EQ / Filter curves + green playhead */}
+          {/* Transparent drag hit-zone: Upper track (Track A outro offset) */}
+          <div
+            role="slider"
+            tabIndex={0}
+            aria-label="Drag outgoing track position"
+            aria-valuemin={1}
+            aria-valuemax={Math.round(maxTrackAOffset)}
+            aria-valuenow={Math.round(displayOutOffset)}
+            onPointerDown={(e) => startWaveformDrag('from', e)}
+            onPointerMove={(e) => moveWaveformDrag('from', e)}
+            onPointerUp={endWaveformDrag}
+            onPointerCancel={endWaveformDrag}
+            className="absolute inset-x-0 top-0 h-[86px] cursor-grab active:cursor-grabbing touch-none z-[1]"
+          />
+
+          {/* Transparent drag hit-zone: Lower track (Track B intro offset) */}
+          <div
+            role="slider"
+            tabIndex={0}
+            aria-label="Drag incoming track position"
+            aria-valuemin={0}
+            aria-valuemax={Math.round(maxTrackBOffset)}
+            aria-valuenow={Math.round(displayInOffset)}
+            onPointerDown={(e) => startWaveformDrag('to', e)}
+            onPointerMove={(e) => moveWaveformDrag('to', e)}
+            onPointerUp={endWaveformDrag}
+            onPointerCancel={endWaveformDrag}
+            className="absolute inset-x-0 top-[112px] h-[86px] cursor-grab active:cursor-grabbing touch-none z-[1]"
+          />
+
+          {/* SVG: beat grid + multi-band waveforms + interactive Volume/EQ/Filter curves + dots + green playhead */}
           <svg
-            viewBox={`0 0 ${TOTAL_SVG_W} 198`}
-            className="absolute inset-x-0 top-0 w-full h-[200px] pointer-events-none"
+            ref={svgRef}
+            viewBox={`0 0 ${TOTAL_SVG_W} ${SVG_HEIGHT}`}
+            className="absolute inset-x-0 top-0 w-full h-[200px] pointer-events-none z-[2] touch-none"
             preserveAspectRatio="none"
+            onPointerMove={moveDotDrag}
+            onPointerUp={endDotDrag}
+            onPointerCancel={endDotDrag}
           >
-            {/* Vertical beat/bar grid lines inside overlap window */}
+            {/* Vertical beat/bar grid lines */}
             {gridLinePositions.map((line, i) => (
               <line
                 key={i}
@@ -1017,30 +1459,81 @@ export function MixTransitionPanel({
             ))}
 
             {/* Track A Multi-band Waveform (top) */}
-            {renderWaveformBars(waveA, 56, 'out', resolved.outOffsetSec)}
+            {renderWaveformBars(waveA, 56, 'out', displayOutOffset)}
 
             {/* Track B Multi-band Waveform (bottom) */}
-            {renderWaveformBars(waveB, 146, 'in', resolved.inOffsetSec)}
+            {renderWaveformBars(waveB, 146, 'in', displayInOffset)}
 
             {/* Cyan Volume Curves */}
             <path d={overlayPaths.topVol} fill="none" stroke="#38BDF8" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
             <path d={overlayPaths.botVol} fill="none" stroke="#38BDF8" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
             <path d={overlayPaths.botVolBracket} fill="none" stroke="#38BDF8" strokeWidth="1.6" opacity="0.65" />
+            {overlayPaths.topVolBracket && (
+              <path d={overlayPaths.topVolBracket} fill="none" stroke="#38BDF8" strokeWidth="1.6" opacity="0.65" />
+            )}
+            <path
+              d={overlayPaths.topVol}
+              fill="none"
+              stroke="transparent"
+              strokeWidth="12"
+              className="pointer-events-auto cursor-crosshair"
+              onClick={(e) => handleAddDotOnLine('volume', 'out', e)}
+            />
+            <path
+              d={overlayPaths.botVol}
+              fill="none"
+              stroke="transparent"
+              strokeWidth="12"
+              className="pointer-events-auto cursor-crosshair"
+              onClick={(e) => handleAddDotOnLine('volume', 'in', e)}
+            />
 
             {/* Yellow EQ Curves */}
             {resolved.eqMode !== 'none' && (
               <>
                 <path d={overlayPaths.topEq} fill="none" stroke="#FACC15" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
                 <path d={overlayPaths.botEq} fill="none" stroke="#FACC15" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                <path
+                  d={overlayPaths.topEq}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth="12"
+                  className="pointer-events-auto cursor-crosshair"
+                  onClick={(e) => handleAddDotOnLine('eq', 'out', e)}
+                />
+                <path
+                  d={overlayPaths.botEq}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth="12"
+                  className="pointer-events-auto cursor-crosshair"
+                  onClick={(e) => handleAddDotOnLine('eq', 'in', e)}
+                />
               </>
             )}
 
             {/* Magenta Filter Curves */}
-            {overlayPaths.topFilt && (
-              <path d={overlayPaths.topFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-            )}
-            {overlayPaths.botFilt && (
-              <path d={overlayPaths.botFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+            {overlayPaths.topFilt && overlayPaths.botFilt && (
+              <>
+                <path d={overlayPaths.topFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                <path d={overlayPaths.botFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+                <path
+                  d={overlayPaths.topFilt}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth="12"
+                  className="pointer-events-auto cursor-crosshair"
+                  onClick={(e) => handleAddDotOnLine('filter', 'out', e)}
+                />
+                <path
+                  d={overlayPaths.botFilt}
+                  fill="none"
+                  stroke="transparent"
+                  strokeWidth="12"
+                  className="pointer-events-auto cursor-crosshair"
+                  onClick={(e) => handleAddDotOnLine('filter', 'in', e)}
+                />
+              </>
             )}
 
             {/* Bright green vertical playhead line */}
@@ -1053,37 +1546,10 @@ export function MixTransitionPanel({
               strokeWidth="2.4"
               strokeLinecap="round"
             />
+
+            {/* Draggable Custom Control Dots */}
+            {editableLayer && renderDotsForLayer(editableLayer)}
           </svg>
-
-          {/* Transparent drag hit-zone: Upper track (Track A outro offset) */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Drag outgoing track position"
-            aria-valuemin={Math.round(effectiveDurationSec)}
-            aria-valuemax={Math.round(maxTrackAOffset)}
-            aria-valuenow={Math.round(resolved.outOffsetSec)}
-            onPointerDown={(e) => startWaveformDrag('from', e)}
-            onPointerMove={(e) => moveWaveformDrag('from', e)}
-            onPointerUp={endWaveformDrag}
-            onPointerCancel={endWaveformDrag}
-            className="absolute inset-x-0 top-0 h-[84px] cursor-grab active:cursor-grabbing touch-none"
-          />
-
-          {/* Transparent drag hit-zone: Lower track (Track B intro offset) */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Drag incoming track position"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(maxTrackBOffset)}
-            aria-valuenow={Math.round(resolved.inOffsetSec)}
-            onPointerDown={(e) => startWaveformDrag('to', e)}
-            onPointerMove={(e) => moveWaveformDrag('to', e)}
-            onPointerUp={endWaveformDrag}
-            onPointerCancel={endWaveformDrag}
-            className="absolute inset-x-0 top-[114px] h-[84px] cursor-grab active:cursor-grabbing touch-none"
-          />
 
           {/* Centered Floating Play / Pause Preview Button */}
           <button
@@ -1103,18 +1569,23 @@ export function MixTransitionPanel({
 
           {/* Subtle status caption when waveforms aren't loaded yet */}
           {!bufA && !bufB && !loadingAudio && !previewError && (
-            <span className="pointer-events-none absolute left-1/2 top-[66px] -translate-x-1/2 text-[10px] text-zinc-400/90 whitespace-nowrap">
+            <span className="pointer-events-none absolute left-1/2 top-[66px] -translate-x-1/2 text-[10px] text-zinc-400/90 whitespace-nowrap z-[3]">
               Press play to load waveforms &amp; preview
             </span>
           )}
 
-          {/* Overlapping Bottom-Center Bars Pill */}
-          <div className="pointer-events-none absolute left-1/2 bottom-0 -translate-x-1/2 px-4 py-1.5 rounded-full bg-[#2A2A2A] border border-white/[0.06] text-[13px] font-semibold text-white shadow-md z-10 whitespace-nowrap">
+          {/* Clickable Bottom-Center Bars Pill (cycles 4 / 8 / 16 bars and adjusts transition period) */}
+          <button
+            type="button"
+            onClick={handleCycleBars}
+            title={`Transition length: ${resolved.durationSec}s (tap to switch 4 / 8 / 16 bars)`}
+            className="absolute left-1/2 bottom-0 -translate-x-1/2 px-4 py-1.5 rounded-full bg-[#2A2A2A] hover:bg-[#383838] active:scale-95 border border-white/[0.08] text-[13px] font-semibold text-white shadow-md z-20 whitespace-nowrap cursor-pointer transition-all"
+          >
             {barsLabel}
-          </div>
+          </button>
         </div>
 
-        {/* Preview Error Banner (only shown if preview fails to load) */}
+        {/* Preview Error Banner */}
         {previewError && (
           <p className="mx-4 text-[11px] text-red-400 text-center leading-snug">{previewError}</p>
         )}
@@ -1152,94 +1623,63 @@ export function MixTransitionPanel({
           })}
         </div>
 
-        {/* Accordion Controls: Volume / EQ / Filter */}
-        <div className="flex flex-col gap-2 px-4">
-          {/* Volume Accordion */}
-          <div className="rounded-xl bg-[#1A1A1A] border border-white/[0.04] overflow-hidden">
+        {/* Controls: Volume / EQ / Filter (with Spotify-style floating dropdown menus) + Beatmatching */}
+        <div ref={controlsAreaRef} className="relative flex flex-col gap-2 px-4">
+          {/* Volume Row + Floating Dropdown */}
+          <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenAccordion((v) => (v === 'volume' ? null : 'volume'))}
-              className="w-full px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.03] transition-colors"
+              onClick={() => setOpenMenu((m) => (m === 'volume' ? null : 'volume'))}
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
                 <span className="w-[3px] h-4 rounded-full bg-[#38BDF8]" />
                 <span className="text-[14px] font-semibold text-white">Volume</span>
               </div>
               <div className="flex items-center gap-1.5 text-[13px] text-zinc-400">
-                <span>
-                  {transition.preset === 'custom'
-                    ? 'Custom'
-                    : resolved.preset === 'hard_cut'
-                      ? 'Cut'
-                      : `${curveLabel(resolved.curve)} · ${resolved.durationSec}s`}
-                </span>
+                <span>{volumeLabel(resolved.volumeMode)}</span>
                 <ChevronDown
                   className={`w-4 h-4 transition-transform ${
-                    openAccordion === 'volume' ? 'rotate-180' : ''
+                    openMenu === 'volume' ? 'rotate-180' : ''
                   }`}
                 />
               </div>
             </button>
 
-            {openAccordion === 'volume' && (
-              <div className="px-3.5 pb-3.5 pt-1 flex flex-col gap-3 border-t border-white/[0.05]">
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="text-zinc-400">Overlap Length</span>
-                    <span className="font-mono tabular-nums text-white">
-                      {resolved.durationSec}s · {barsLabel}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={1}
-                    max={24}
-                    step={0.5}
-                    value={resolved.durationSec || 4}
-                    aria-label="Transition overlap duration"
-                    onChange={(e) => {
-                      const dur = Number(e.target.value);
-                      stopPreview(true);
-                      updateCustom({
-                        durationSec: dur,
-                        outOffsetSec: Math.max(dur, resolved.outOffsetSec),
-                      });
-                    }}
-                    className="w-full accent-[#38BDF8] cursor-pointer"
-                  />
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {CURVE_OPTIONS.map((opt) => {
-                    const active = resolved.curve === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          stopPreview(true);
-                          updateCustom({ curve: opt.id });
-                        }}
-                        className={`flex-1 py-1.5 rounded-lg text-[12px] font-medium transition-colors cursor-pointer ${
-                          active
-                            ? 'bg-[#38BDF8]/20 text-[#38BDF8] border border-[#38BDF8]/40'
-                            : 'bg-white/[0.05] text-zinc-300 border border-transparent hover:bg-white/10'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    );
-                  })}
-                </div>
+            {openMenu === 'volume' && (
+              <div
+                role="menu"
+                aria-label="Volume transition curve"
+                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+              >
+                {MIX_VOLUME_OPTIONS.map((opt) => {
+                  const active = resolved.volumeMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
+                      type="button"
+                      onClick={() => handleSelectVolumeMode(opt.id)}
+                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#1ED760]' : 'text-white'
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
 
-          {/* EQ Accordion */}
-          <div className="rounded-xl bg-[#1A1A1A] border border-white/[0.04] overflow-hidden">
+          {/* EQ Row + Floating Dropdown */}
+          <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenAccordion((v) => (v === 'eq' ? null : 'eq'))}
-              className="w-full px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.03] transition-colors"
+              onClick={() => setOpenMenu((m) => (m === 'eq' ? null : 'eq'))}
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
                 <span className="w-[3px] h-4 rounded-full bg-[#FACC15]" />
@@ -1249,31 +1689,33 @@ export function MixTransitionPanel({
                 <span>{eqLabel(resolved.eqMode)}</span>
                 <ChevronDown
                   className={`w-4 h-4 transition-transform ${
-                    openAccordion === 'eq' ? 'rotate-180' : ''
+                    openMenu === 'eq' ? 'rotate-180' : ''
                   }`}
                 />
               </div>
             </button>
 
-            {openAccordion === 'eq' && (
-              <div className="px-3.5 pb-3.5 pt-2 grid grid-cols-2 gap-1.5 border-t border-white/[0.05]">
+            {openMenu === 'eq' && (
+              <div
+                role="menu"
+                aria-label="EQ transition mode"
+                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+              >
                 {MIX_EQ_OPTIONS.map((opt) => {
                   const active = resolved.eqMode === opt.id;
                   return (
                     <button
                       key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
                       type="button"
-                      onClick={() => {
-                        stopPreview(true);
-                        updateCustom({ eqMode: opt.id as MixEqMode });
-                      }}
-                      className={`py-2 px-2.5 rounded-lg text-[12px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-[#FACC15]/20 text-[#FACC15] border border-[#FACC15]/40'
-                          : 'bg-white/[0.05] text-zinc-300 border border-transparent hover:bg-white/10'
+                      onClick={() => handleSelectEqMode(opt.id as MixEqMode)}
+                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#1ED760]' : 'text-white'
                       }`}
                     >
-                      {opt.label}
+                      <span>{opt.label}</span>
+                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
                     </button>
                   );
                 })}
@@ -1281,12 +1723,12 @@ export function MixTransitionPanel({
             )}
           </div>
 
-          {/* Filter Accordion */}
-          <div className="rounded-xl bg-[#1A1A1A] border border-white/[0.04] overflow-hidden">
+          {/* Filter Row + Floating Dropdown */}
+          <div className="relative">
             <button
               type="button"
-              onClick={() => setOpenAccordion((v) => (v === 'filter' ? null : 'filter'))}
-              className="w-full px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.03] transition-colors"
+              onClick={() => setOpenMenu((m) => (m === 'filter' ? null : 'filter'))}
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
                 <span className="w-[3px] h-4 rounded-full bg-[#E855A0]" />
@@ -1296,85 +1738,100 @@ export function MixTransitionPanel({
                 <span>{filterLabel(resolved.filterMode)}</span>
                 <ChevronDown
                   className={`w-4 h-4 transition-transform ${
-                    openAccordion === 'filter' ? 'rotate-180' : ''
+                    openMenu === 'filter' ? 'rotate-180' : ''
                   }`}
                 />
               </div>
             </button>
 
-            {openAccordion === 'filter' && (
-              <div className="px-3.5 pb-3.5 pt-2 flex flex-wrap gap-1.5 border-t border-white/[0.05]">
+            {openMenu === 'filter' && (
+              <div
+                role="menu"
+                aria-label="Filter transition mode"
+                className="absolute right-0 bottom-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+              >
                 {MIX_FILTER_OPTIONS.map((opt) => {
                   const active = resolved.filterMode === opt.id;
                   return (
                     <button
                       key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
                       type="button"
-                      onClick={() => {
-                        stopPreview(true);
-                        updateCustom({ filterMode: opt.id as MixFilterMode });
-                      }}
-                      className={`flex-1 min-w-[90px] py-2 px-2.5 rounded-lg text-[12px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-[#E855A0]/20 text-[#E855A0] border border-[#E855A0]/40'
-                          : 'bg-white/[0.05] text-zinc-300 border border-transparent hover:bg-white/10'
+                      onClick={() => handleSelectFilterMode(opt.id as MixFilterMode)}
+                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#1ED760]' : 'text-white'
                       }`}
                     >
-                      {opt.label}
+                      <span>{opt.label}</span>
+                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
                     </button>
                   );
                 })}
               </div>
             )}
           </div>
-        </div>
 
-        {/* Compact Footer Actions */}
-        <div className="flex items-center justify-between gap-2 px-4 pt-2 border-t border-white/[0.08]">
-          <div className="flex items-center gap-3">
+          {/* Beatmatching Toggle Row */}
+          <div className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="text-[14px] font-semibold text-white">Beatmatching</span>
+              {resolved.beatmatch && (
+                <span className="text-[11px] text-zinc-400 tabular-nums truncate">
+                  {hasBothBpms
+                    ? `${fromMeta!.bpm} → ${toMeta!.bpm} BPM`
+                    : 'Needs BPM'}
+                </span>
+              )}
+            </div>
             <button
               type="button"
+              role="switch"
+              aria-checked={resolved.beatmatch}
+              aria-label="Toggle beatmatching"
               onClick={() => {
                 stopPreview(true);
-                onChange({ ...DEFAULT_TRANSITION });
+                updateCustom({ beatmatch: !resolved.beatmatch });
               }}
-              className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+              className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                resolved.beatmatch ? 'bg-[#1ED760]' : 'bg-zinc-600/80'
+              }`}
             >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                stopPreview(false);
-                onClose();
-              }}
-              aria-label="Close transition editor"
-              className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              <X className="w-4 h-4" />
+              <span
+                className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition-transform ${
+                  resolved.beatmatch ? 'translate-x-[22px]' : 'translate-x-[3px]'
+                }`}
+              />
             </button>
           </div>
+        </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onApplyToAll(transition)}
-              className="h-8 px-3 rounded-lg bg-white/10 hover:bg-white/15 text-xs text-white transition-colors cursor-pointer"
-            >
-              Apply to all
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                stopPreview(false);
-                onClose();
-              }}
-              className="h-8 px-4 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-colors cursor-pointer"
-            >
-              Done
-            </button>
-          </div>
+        {/* Footer Actions: Reset (left) and Done (right) */}
+        <div className="flex items-center justify-between gap-2 px-4 pt-2 border-t border-white/[0.08]">
+          <button
+            type="button"
+            onClick={() => {
+              stopPreview(true);
+              setActiveCurveEdit(null);
+              setOpenMenu(null);
+              onChange({ ...DEFAULT_TRANSITION });
+            }}
+            className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Reset</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              stopPreview(false);
+              onClose();
+            }}
+            className="h-8 px-5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-colors cursor-pointer"
+          >
+            Done
+          </button>
         </div>
       </div>
     </div>

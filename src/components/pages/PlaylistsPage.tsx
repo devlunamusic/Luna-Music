@@ -617,9 +617,8 @@ export function PlaylistsPage({
             ) : (
               <div className="flex flex-col gap-0.5">
                 {isMixEnabled && (
-                  <div className="flex items-center justify-between px-3 pb-1.5 text-[11px] text-[#9E9E9E]">
-                    <span>Mix order · Click any transition to customize</span>
-                    <div className="hidden sm:flex items-center gap-5 pr-12 font-mono uppercase tracking-wider text-[10px] text-zinc-500">
+                  <div className="hidden sm:flex items-center justify-end px-3 pb-1.5 font-mono uppercase tracking-wider text-[10px] text-zinc-500">
+                    <div className="flex items-center gap-5 pr-12">
                       <span className="w-14 text-right">BPM</span>
                       <span className="w-14 text-right">Key</span>
                       <span className="w-10 text-right">Time</span>
@@ -904,9 +903,7 @@ export function PlaylistsPage({
                             {savedTransition.preset === 'auto' ? ' (Auto)' : ''}
                             {' · '}
                             <span className="font-mono tabular-nums">
-                              {resolvedTrans.preset === 'hard_cut'
-                                ? '0s'
-                                : `${resolvedTrans.durationSec}s`}
+                              {`${resolvedTrans.durationSec}s`}
                             </span>
                             {(keyComp?.status === 'exact' ||
                               keyComp?.status === 'harmonic' ||
