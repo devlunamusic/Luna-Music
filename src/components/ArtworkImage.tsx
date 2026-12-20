@@ -26,10 +26,21 @@ interface ArtworkImageProps {
 
 const YT_VIDEO_ID_RE = /^[a-zA-Z0-9_-]{11}$/;
 
+function inferArtworkSize(className: string): 'small' | 'medium' | 'large' {
+  if (/(?:^|\s)w-(?:6|7|8|9|10|11|12|14|16)(?:\s|$)|w-\[(?:[2-9]\d|1[0-1]\d)px\]/.test(className)) {
+    return 'small';
+  }
+  if (/(?:^|\s)w-(?:64|72|80|96|full)(?:\s|$)|w-\[(?:[3-9]\d\d)px\]/.test(className)) {
+    return 'large';
+  }
+  return 'medium';
+}
+
 function buildThumbnailCandidates(
   src?: string,
   trackId?: string,
-  variant: 'artwork' | 'avatar' = 'artwork'
+  variant: 'artwork' | 'avatar' = 'artwork',
+  size: 'small' | 'medium' | 'large' = 'medium'
 ): string[] {
   const candidates: string[] = [];
   const pushUnique = (url?: string) => {
@@ -56,19 +67,22 @@ function buildThumbnailCandidates(
     (trackId && YT_VIDEO_ID_RE.test(trackId) ? trackId : null);
 
   if (unwrapped && !isYtImgSrc) {
-    pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+    pushUnique(upgradeThumbnailUrl(unwrapped, trackId, size));
     pushUnique(unwrapped);
   }
 
   if (ytId) {
-    pushUnique(`https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`);
-    pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
-    pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
-    pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+    if (size === 'small') {
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
+    } else {
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+    }
   }
 
   if (unwrapped && isYtImgSrc) {
-    pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+    pushUnique(upgradeThumbnailUrl(unwrapped, trackId, size));
     pushUnique(unwrapped);
   }
 
@@ -85,6 +99,7 @@ export function ArtworkImage({
   variant = 'artwork',
 }: ArtworkImageProps) {
   const isAvatar = variant === 'avatar';
+  const sizeTier = useMemo(() => inferArtworkSize(className), [className]);
   const fallbackYtKey =
     !isAvatar && !src && trackId && YT_VIDEO_ID_RE.test(trackId) ? `yt_${trackId}` : '';
 
@@ -93,8 +108,8 @@ export function ArtworkImage({
     [cacheKey, fallbackYtKey, src]
   );
   const candidates = useMemo(
-    () => buildThumbnailCandidates(src, trackId, variant),
-    [src, trackId, variant]
+    () => buildThumbnailCandidates(src, trackId, variant, sizeTier),
+    [src, trackId, variant, sizeTier]
   );
   const [isOfflineMode, setIsOfflineMode] = useState<boolean>(() => isEffectiveOfflineState());
 

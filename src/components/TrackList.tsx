@@ -9,7 +9,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useRef, useState } from 'react';
-import { prewarmStreamInfo, scheduleHoverPrewarmStreamInfo } from '../lib/apiClient';
+import { prewarmStreamInfo } from '../lib/apiClient';
 import type { LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
@@ -95,9 +95,6 @@ export function TrackList({
               <div className="flex items-center justify-center">
                 <button
                   type="button"
-                  onMouseEnter={() => {
-                    if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                  }}
                   onPointerDown={() => {
                     if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
@@ -123,9 +120,6 @@ export function TrackList({
               {/* Cover + Title + Artist */}
               <div
                 className="flex items-center gap-3 min-w-0 cursor-pointer"
-                onMouseEnter={() => {
-                  if (!isCurrent) scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                }}
                 onPointerDown={() => {
                   if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
                 }}

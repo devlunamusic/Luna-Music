@@ -72,7 +72,6 @@ interface FullPlayerProps {
   shuffle: boolean;
   repeat: 'off' | 'all' | 'one';
   isLiked: boolean;
-  autoMixEnabled?: boolean;
   downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
   onClose: () => void;
@@ -84,7 +83,6 @@ interface FullPlayerProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onToggleLike: (track: Track) => void;
-  onToggleAutoMix?: () => void;
   onDownloadTrack?: (track: Track) => void;
   onOpenArtist?: (artistName: string) => void;
 }
@@ -136,24 +134,6 @@ function LyricsIcon() {
   );
 }
 
-function MixIcon({ className = 'w-4 h-4' }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M3 7c4.5 0 5.5 10 9 10s4.5-10 9-10" />
-      <path d="M3 17c4.5 0 5.5-10 9-10s4.5 10 9 10" opacity="0.5" />
-    </svg>
-  );
-}
-
 export function FullPlayer({
   isOpen,
   currentTrack,
@@ -166,7 +146,6 @@ export function FullPlayer({
   shuffle,
   repeat,
   isLiked,
-  autoMixEnabled = false,
   downloadEntry,
   monochromeArtwork,
   onClose,
@@ -178,7 +157,6 @@ export function FullPlayer({
   onToggleShuffle,
   onCycleRepeat,
   onToggleLike,
-  onToggleAutoMix,
   onDownloadTrack,
   onOpenArtist,
 }: FullPlayerProps) {
@@ -310,17 +288,15 @@ export function FullPlayer({
       (trackId && /^[a-zA-Z0-9_-]{11}$/.test(trackId) ? trackId : null);
 
     if (unwrapped && !isYtImg) {
-      pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+      pushUnique(upgradeThumbnailUrl(unwrapped, trackId, 'small'));
       pushUnique(unwrapped);
     }
     if (ytId) {
-      pushUnique(`https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`);
-      pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
-      pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
       pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
     }
     if (unwrapped && isYtImg) {
-      pushUnique(upgradeThumbnailUrl(unwrapped, trackId));
+      pushUnique(upgradeThumbnailUrl(unwrapped, trackId, 'small'));
       pushUnique(unwrapped);
     }
     return out;
@@ -727,27 +703,6 @@ export function FullPlayer({
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                {onToggleAutoMix && (
-                  <button
-                    type="button"
-                    onClick={onToggleAutoMix}
-                    title={
-                      autoMixEnabled
-                        ? 'Auto Mix is on (preset transitions active)'
-                        : 'Enable Auto Mix preset transitions'
-                    }
-                    aria-label={autoMixEnabled ? 'Disable Auto Mix' : 'Enable Auto Mix'}
-                    aria-pressed={autoMixEnabled}
-                    className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-all cursor-pointer ${
-                      autoMixEnabled
-                        ? 'bg-[#E4F0CC]/20 text-[#E4F0CC] hover:bg-[#E4F0CC]/30'
-                        : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'
-                    }`}
-                  >
-                    <MixIcon className="w-[18px] h-[18px]" />
-                  </button>
-                )}
-
                 {(() => {
                   const isFullyDownloaded = isTrackFullyDownloaded(downloadEntry);
                   const isDownloading = Boolean(

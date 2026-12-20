@@ -1118,7 +1118,7 @@ export async function getArtistImage(
 async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   try {
     const resp = await fetch(url, {
-      headers: { Range: 'bytes=0-32767' },
+      headers: { Range: 'bytes=0-4095' },
       signal: AbortSignal.timeout(950),
     });
     if (!resp.ok && resp.status !== 206) {
@@ -1242,35 +1242,26 @@ export async function getStreamInfo(
     }
 
     let serverEmbedFallback: StreamInfoResult | null = null;
-    let notifyServerEmbed!: () => void;
-    const serverEmbedDone = new Promise<null>((resolve) => {
-      notifyServerEmbed = () => {
-        window.setTimeout(() => resolve(null), 400);
-      };
-    });
 
-    const serverTask = safeFetchJson<StreamInfoResult>(
-      `/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`,
-      { signal: AbortSignal.timeout(forceFallback ? 3200 : 1500) }
-    ).then((result) => {
-      if (result.ok && result.data) {
-        if (result.data.playbackMode === 'direct' && result.data.streamProxyUrl) {
-          return result.data;
-        }
-        if (result.data.playbackMode === 'embed') {
-          serverEmbedFallback = {
-            playbackMode: 'embed',
-            streamProxyUrl: null,
-            durationSeconds: result.data.durationSeconds || 180,
-            provider: result.data.provider,
-          };
-          notifyServerEmbed();
-        }
+    const serverResult = await safeFetchJson<StreamInfoResult>(
+      `/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}&quality=${encodeURIComponent(audioQuality)}${forceFallback ? '&fallback=1' : ''}`,
+      { signal: AbortSignal.timeout(forceFallback ? 4200 : 3000) }
+    );
+    if (serverResult.ok && serverResult.data) {
+      if (serverResult.data.playbackMode === 'direct' && serverResult.data.streamProxyUrl) {
+        return serverResult.data;
       }
-      throw new Error('Server did not return direct stream');
-    });
+      if (serverResult.data.playbackMode === 'embed') {
+        serverEmbedFallback = {
+          playbackMode: 'embed',
+          streamProxyUrl: null,
+          durationSeconds: serverResult.data.durationSeconds || 180,
+          provider: serverResult.data.provider,
+        };
+      }
+    }
 
-    // Browser direct Piped / Invidious mirror fallback (raced in parallel with serverTask)
+    // Only hit public Piped / Invidious mirrors from the client if the server could not return a direct stream
     const pipedMirrors = [
       ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
       'https://api.piped.private.coffee',
@@ -1281,13 +1272,12 @@ export async function getStreamInfo(
       ? ['https://invidious.nerdvpn.de', 'https://inv.nadeko.net']
       : [];
 
-    const mirrorTimeoutMs = forceFallback ? 1800 : 1100;
-    const raceBudgetMs = forceFallback ? 2400 : 1400;
+    const mirrorTimeoutMs = forceFallback ? 2000 : 1400;
+    const raceBudgetMs = forceFallback ? 2400 : 1800;
 
     try {
       const directWinner = await Promise.race([
         Promise.any([
-          serverTask,
           ...pipedMirrors.map(async (mirror) => {
             const resp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
               headers: { Accept: 'application/json' },
@@ -1317,8 +1307,16 @@ export async function getStreamInfo(
                 }
                 return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
               })
-              .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-            for (const cand of streams.slice(0, 2)) {
+              .sort((a, b) => {
+                const ab = a.bitrate || 0;
+                const bb = b.bitrate || 0;
+                if (audioQuality === 'saver') return ab - bb;
+                if (audioQuality === 'balanced') {
+                  return Math.abs(ab - 112_000) - Math.abs(bb - 112_000);
+                }
+                return bb - ab;
+              });
+            for (const cand of streams.slice(0, 1)) {
               if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
                 return {
                   playbackMode: 'direct' as const,
@@ -1342,7 +1340,6 @@ export async function getStreamInfo(
             throw new Error('Invidious local proxy unavailable');
           }),
         ]),
-        serverEmbedDone,
         new Promise<null>((resolve) => setTimeout(() => resolve(null), raceBudgetMs)),
       ]);
       if (directWinner) return directWinner;

@@ -107,17 +107,28 @@ function upgradeGoogleCdnUrl(rawUrl: string, eqToken: string): string {
   }
 }
 
-export function upgradeThumbnailUrl(url?: string, fallbackVideoId?: string): string {
+export function upgradeThumbnailUrl(
+  url?: string,
+  fallbackVideoId?: string,
+  size: 'small' | 'medium' | 'large' = 'medium'
+): string {
   const unwrapped = unwrapImageProxyUrl(url);
   if (!unwrapped) {
     if (fallbackVideoId && /^[a-zA-Z0-9_-]{11}$/.test(fallbackVideoId)) {
-      return `https://i.ytimg.com/vi/${fallbackVideoId}/hqdefault.jpg`;
+      const ytPreset = size === 'small' ? 'mqdefault.jpg' : 'hqdefault.jpg';
+      return `https://i.ytimg.com/vi/${fallbackVideoId}/${ytPreset}`;
     }
     return '';
   }
 
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 'w1080-h1080-l90-rj');
+    const token =
+      size === 'small'
+        ? 'w240-h240-l80-rj'
+        : size === 'large'
+          ? 'w720-h720-l85-rj'
+          : 'w480-h480-l82-rj';
+    return upgradeGoogleCdnUrl(unwrapped, token);
   }
 
   const ytId =
@@ -128,11 +139,8 @@ export function upgradeThumbnailUrl(url?: string, fallbackVideoId?: string): str
     ytId &&
     (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))
   ) {
-    if (/\/maxresdefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
-      return `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`;
-    }
-    if (/\/sddefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
-      return `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`;
+    if (size === 'small') {
+      return `https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`;
     }
     return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   }

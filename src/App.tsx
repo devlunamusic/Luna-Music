@@ -105,7 +105,6 @@ import {
   getSuggestedQueueForTrack,
   parseYouTubePlaylistId,
   prefetchLyricsForTrack,
-  prewarmStreamInfo,
 } from './lib/apiClient';
 import { cleanArtistLookupName, stripTopicSuffix, upgradeThumbnailUrl } from './utils/format';
 import {
@@ -1730,24 +1729,10 @@ export default function App() {
                 ];
           const finalTracks = rotateFreshTopTracks(mergedTracks);
           setHomeTracks(finalTracks);
-          if (!effectiveOffline && finalTracks[0]?.id) {
-            prewarmStreamInfo(finalTracks[0].id, settings.instancePreset, settings.audioQuality || 'best', {
-              title: finalTracks[0].title,
-              artist: finalTracks[0].artist,
-              isAudio: finalTracks[0].isAudio,
-            });
-          }
         } else if (nextChartTracks.length > 0) {
           personalizedSignatureRef.current = null;
           const finalTracks = rotateFreshTopTracks(nextChartTracks);
           setHomeTracks(finalTracks);
-          if (!effectiveOffline && finalTracks[0]?.id) {
-            prewarmStreamInfo(finalTracks[0].id, settings.instancePreset, settings.audioQuality || 'best', {
-              title: finalTracks[0].title,
-              artist: finalTracks[0].artist,
-              isAudio: finalTracks[0].isAudio,
-            });
-          }
         }
         if (hasCollections) {
           setHomePlaylistRows(nextRows);
@@ -3834,7 +3819,6 @@ export default function App() {
         shuffle={player.shuffle}
         repeat={player.repeat}
         isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
-        autoMixEnabled={Boolean(settings.autoMix)}
         downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
         monochromeArtwork={settings.monochromeArtwork}
         onClose={() => setNowPlayingOpen(false)}
@@ -3848,9 +3832,6 @@ export default function App() {
           player.setRepeat((r) => (r === 'off' ? 'all' : r === 'all' ? 'one' : 'off'))
         }
         onToggleLike={handleToggleLike}
-        onToggleAutoMix={() =>
-          setSettings((prev) => ({ ...prev, autoMix: !(prev.autoMix ?? false) }))
-        }
         onDownloadTrack={handleDownloadTrack}
         onOpenArtist={(artistName) => void handleOpenArtist({ name: artistName })}
       />

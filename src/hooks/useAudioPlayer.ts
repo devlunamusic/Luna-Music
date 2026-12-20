@@ -316,7 +316,7 @@ async function detectLeadingSilenceSeconds(
       const timeoutId = window.setTimeout(() => controller.abort(), 1800);
       try {
         const resp = await fetch(source, {
-          headers: { Range: 'bytes=0-655359' },
+          headers: { Range: 'bytes=0-262143' },
           signal: controller.signal,
         });
         if (resp.ok || resp.status === 206) {
@@ -411,8 +411,12 @@ function shouldAttachCorsAttribute(url: string): boolean {
   }
 }
 
-function assignAudioSource(audio: HTMLAudioElement, url: string) {
-  audio.preload = 'auto';
+function assignAudioSource(
+  audio: HTMLAudioElement,
+  url: string,
+  preloadMode: 'auto' | 'metadata' = 'auto'
+) {
+  audio.preload = preloadMode;
   if (shouldAttachCorsAttribute(url)) {
     audio.crossOrigin = 'anonymous';
   } else {
@@ -915,11 +919,7 @@ export function useAudioPlayer(
     };
   }, []);
 
-  useEffect(() => {
-    if (!isTauriRuntime() && !isOffline) {
-      void ensureYouTubeIframeApi().catch(() => {});
-    }
-  }, [isOffline]);
+  // YouTube IFrame API is lazy-loaded inside loadYtAndPlay only when direct HTML5 streaming fails.
 
   const ensureAudioGraph = useCallback(
     (gains: number[], forceConnect: boolean = false) => {
@@ -1454,7 +1454,7 @@ export function useAudioPlayer(
 
       // Online preload: try direct stream first, fall back to full audio blob (with fallback mirror retry)
       const loadBlobFallbackOnStandby = async (audioTrackId: string): Promise<boolean> => {
-        for (const forceFallback of [false, true]) {
+        for (const forceFallback of [false]) {
           try {
             const blobRes = await getStreamAudioBlob(
               audioTrackId,
@@ -2499,42 +2499,9 @@ export function useAudioPlayer(
         }
       };
 
-      const prewarmQueueAhead = (playingTrackId: string) => {
-        const q = queueRef.current;
-        const idx = currentIndexRef.current;
-        if (!isOfflineRef.current) {
-          const candidates = [
-            q[idx + 1] ?? (repeatRef.current === 'all' && q.length > 1 ? q[0] : undefined),
-            q[idx + 2],
-          ].filter((t): t is Track => Boolean(t?.id && t.id !== playingTrackId));
-          for (const t of candidates) {
-            prewarmStreamInfo(
-              t.id,
-              settingsRef.current.instancePreset,
-              settingsRef.current.audioQuality || 'best',
-              {
-                title: t.title,
-                artist: t.artist,
-                isAudio: t.isAudio,
-              }
-            );
-          }
-        }
-        if (sleepTimerModeRef.current !== 'end_of_track' && !shuffleRef.current) {
-          const nextIdx =
-            idx + 1 < q.length ? idx + 1 : repeatRef.current === 'all' && q.length > 1 ? 0 : -1;
-          if (nextIdx >= 0 && nextIdx !== idx) {
-            window.setTimeout(() => {
-              if (
-                seq === playSeqRef.current &&
-                currentIndexRef.current === idx &&
-                !crossfadeInProgressRef.current
-              ) {
-                void preloadNextTrackRef.current(nextIdx, idx, seq);
-              }
-            }, 150);
-          }
-        }
+      const prewarmQueueAhead = (_playingTrackId: string) => {
+        // Deferred: avoid downloading next-track metadata/audio immediately at song start.
+        // The timeupdate handler preloads the next track cleanly in the final playback window.
       };
 
       const tryPlayVaultId = async (vaultTrackId: string): Promise<boolean> => {
@@ -2670,9 +2637,7 @@ export function useAudioPlayer(
         return;
       }
 
-      if (!isTauriRuntime()) {
-        void ensureYouTubeIframeApi().catch(() => {});
-      }
+      // Direct HTML5 audio is primary; YouTube IFrame API loads only if embed fallback is needed.
 
       // On Web when online and track is NOT cached, resolve official audio ID & stream concurrently
       const earlyWebOnlinePromise =
@@ -3059,17 +3024,6 @@ export function useAudioPlayer(
               resetDeckFilters(incomingId);
               setDeckLevel(incomingId, 1);
               crossfadeInProgressRef.current = false;
-              // Immediately begin preloading the following track once the outgoing deck is free
-              if (sleepTimerModeRef.current !== 'end_of_track' && !shuffleRef.current) {
-                const upcomingIdx = pickNextIndexRef.current();
-                if (upcomingIdx !== null && upcomingIdx !== currentIndexRef.current) {
-                  void preloadNextTrackRef.current(
-                    upcomingIdx,
-                    currentIndexRef.current,
-                    playSeqRef.current
-                  );
-                }
-              }
             }
           }, 25);
           return;
@@ -3103,16 +3057,6 @@ export function useAudioPlayer(
           () => {
             clearDeckAudio(outgoingId);
             crossfadeInProgressRef.current = false;
-            if (sleepTimerModeRef.current !== 'end_of_track' && !shuffleRef.current) {
-              const upcomingIdx = pickNextIndexRef.current();
-              if (upcomingIdx !== null && upcomingIdx !== currentIndexRef.current) {
-                void preloadNextTrackRef.current(
-                  upcomingIdx,
-                  currentIndexRef.current,
-                  playSeqRef.current
-                );
-              }
-            }
           },
           activeCurve,
           resolvedTransition
@@ -3176,61 +3120,13 @@ export function useAudioPlayer(
   const pickNextIndexRef = useRef(pickNextIndex);
   pickNextIndexRef.current = pickNextIndex;
 
-  // Automatically prewarm stream metadata and preload the next track in the queue
-  // onto the standby deck every time playback starts or the queue order changes.
-  useEffect(() => {
-    if (!isPlaying || isBuffering) return;
-    if (sleepTimerMode === 'end_of_track') return;
-    if (currentIndex < 0 || queue.length <= 1) return;
-    if (repeat === 'one' || shuffle) return;
-
-    const nextIdx = currentIndex + 1 < queue.length ? currentIndex + 1 : repeat === 'all' ? 0 : -1;
-    if (nextIdx < 0 || nextIdx === currentIndex) return;
-    const nextTrackObj = queue[nextIdx];
-    if (!nextTrackObj) return;
-
-    const expectedSeq = playSeqRef.current;
-    const expectedCurrentIdx = currentIndex;
-    const timer = window.setTimeout(() => {
-      if (playSeqRef.current !== expectedSeq || currentIndexRef.current !== expectedCurrentIdx) {
-        return;
-      }
-      if (!isOffline && !isTauriRuntime()) {
-        prewarmStreamInfo(
-          nextTrackObj.id,
-          settingsRef.current.instancePreset,
-          settingsRef.current.audioQuality,
-          {
-            title: nextTrackObj.title,
-            artist: nextTrackObj.artist,
-            isAudio: nextTrackObj.isAudio,
-          }
-        );
-      }
-      void preloadNextTrackRef.current(nextIdx, expectedCurrentIdx, expectedSeq);
-    }, 250);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    currentIndex,
-    isBuffering,
-    isOffline,
-    isPlaying,
-    queue,
-    repeat,
-    settings.audioQuality,
-    settings.instancePreset,
-    shuffle,
-    sleepTimerMode,
-  ]);
+  // Next-track preloading is triggered inside the final playback window (timeupdate)
+  // rather than right when a song starts, keeping startup data usage minimal.
 
   useEffect(() => {
-    if (!isTauriRuntime()) {
-      void ensureYouTubeIframeApi().catch(() => {});
-    }
     const createDeck = (id: DeckId): DeckNodes => {
       const audio = new Audio();
-      audio.preload = 'auto';
+      audio.preload = 'metadata';
       audio.volume = volumeRef.current;
       audio.playbackRate = playbackRateRef.current;
       return {
@@ -3366,22 +3262,31 @@ export function useAudioPlayer(
           }
         }
 
-        // Always keep the upcoming track preloaded & retried in the background while the current song plays
-        if (sleepTimerModeRef.current !== 'end_of_track' && !shuffleRef.current) {
-          const bgNextIdx = pickNextIndexRef.current();
-          if (bgNextIdx !== null) {
+        // Preload the next track only during the final playback window so we avoid
+        // downloading two full songs simultaneously at song start or on skips.
+        const nextIdx = pickNextIndexRef.current();
+        if (
+          nextIdx !== null &&
+          dur > 0 &&
+          sleepTimerModeRef.current !== 'end_of_track' &&
+          !shuffleRef.current
+        ) {
+          const preloadLeadSec = autoMixOn
+            ? Math.max(28, fadeSec + 12)
+            : 25;
+          if (dur <= 35 || dur - cur <= preloadLeadSec) {
             const bgPre = preloadedRef.current;
-            const bgNextTrack = queueRef.current[bgNextIdx];
+            const bgNextTrack = queueRef.current[nextIdx];
             const bgReady = Boolean(
               bgPre &&
                 bgPre.ready &&
-                bgPre.nextIndex === bgNextIdx &&
+                bgPre.nextIndex === nextIdx &&
                 bgNextTrack &&
                 bgPre.track.id === bgNextTrack.id
             );
             if (!bgReady) {
               void preloadNextTrackRef.current(
-                bgNextIdx,
+                nextIdx,
                 currentIndexRef.current,
                 playSeqRef.current
               );
@@ -3390,16 +3295,7 @@ export function useAudioPlayer(
         }
 
         if (!autoMixOn || dur <= fadeSec + 4 || sleepTimerModeRef.current === 'end_of_track') return;
-
-        const nextIdx = pickNextIndexRef.current();
         if (nextIdx === null) return;
-
-        const preloadLeadSec = skipSilenceOn
-          ? Math.max(18, fadeSec + 14)
-          : Math.max(12, fadeSec + 8);
-        if (dur - cur <= preloadLeadSec) {
-          void preloadNextTrackRef.current(nextIdx, currentIndexRef.current, playSeqRef.current);
-        }
 
         if (crossfadeTriggeredRef.current || crossfadeInProgressRef.current) return;
 
@@ -4283,156 +4179,7 @@ export function useAudioPlayer(
     [ensureAudioGraph, unlockAudioContext]
   );
 
-  useEffect(() => {
-    if (!isOffline && !isTauriRuntime()) {
-      void ensureYouTubeIframeApi()
-        .then(() => {
-          if (
-            typeof window !== 'undefined' &&
-            window.YT?.Player &&
-            ytContainerRef.current &&
-            !ytPlayerRef.current
-          ) {
-            const mountEl = document.createElement('div');
-            ytContainerRef.current.replaceChildren(mountEl);
-            const embedHost =
-              ytHostModeRef.current === 'standard'
-                ? 'https://www.youtube.com'
-                : 'https://www.youtube-nocookie.com';
-            const allowOriginParam =
-              !isTauriRuntime() &&
-              (window.location.protocol === 'https:' || window.location.protocol === 'http:');
-
-            ytPlayerRef.current = new window.YT.Player(mountEl, {
-              host: embedHost,
-              height: '100%',
-              width: '100%',
-              videoId: '',
-              playerVars: {
-                autoplay: 0,
-                controls: 0,
-                disablekb: 1,
-                fs: 0,
-                modestbranding: 1,
-                rel: 0,
-                playsinline: 1,
-                enablejsapi: 1,
-                ...(allowOriginParam
-                  ? { origin: window.location.origin, widget_referrer: window.location.href }
-                  : {}),
-              },
-              events: {
-                onReady: () => {
-                  ytReadyRef.current = true;
-                },
-                onStateChange: (ev: { data: number }) => {
-                  const st = window.YT?.PlayerState;
-                  if (!st) return;
-                  if (activeEngineRef.current !== 'yt') {
-                    if (ev.data === st.PLAYING || ev.data === st.BUFFERING) {
-                      try {
-                        ytPlayerRef.current?.pauseVideo?.();
-                        ytPlayerRef.current?.stopVideo?.();
-                      } catch {
-                        // ignore
-                      }
-                    }
-                    return;
-                  }
-                  if (ev.data === st.PLAYING) {
-                    if (ytWatchdogTimerRef.current) {
-                      window.clearTimeout(ytWatchdogTimerRef.current);
-                      ytWatchdogTimerRef.current = null;
-                    }
-                    ytBufferingSinceRef.current = null;
-                    ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
-                    if (pendingYtSeekRef.current > 0) {
-                      const seekSec = pendingYtSeekRef.current;
-                      pendingYtSeekRef.current = 0;
-                      ytPlayerRef.current?.seekTo?.(seekSec, true);
-                    }
-                    ytLastProgressRef.current = {
-                      t: ytPlayerRef.current?.getCurrentTime?.() || 0,
-                      at: Date.now(),
-                    };
-                    setPlaybackError(null);
-                    setIsPlaying(true);
-                    setIsBuffering(false);
-                  } else if (ev.data === st.PAUSED) {
-                    if (ytWatchdogTimerRef.current) {
-                      window.clearTimeout(ytWatchdogTimerRef.current);
-                      ytWatchdogTimerRef.current = null;
-                    }
-                    ytBufferingSinceRef.current = null;
-                    setIsPlaying(false);
-                  } else if (ev.data === st.BUFFERING) {
-                    if (!ytBufferingSinceRef.current) {
-                      ytBufferingSinceRef.current = Date.now();
-                    }
-                    setIsBuffering(true);
-                    if (!ytWatchdogTimerRef.current) {
-                      const stalledSeq = playSeqRef.current;
-                      ytWatchdogTimerRef.current = window.setTimeout(() => {
-                        ytWatchdogTimerRef.current = null;
-                        if (stalledSeq !== playSeqRef.current || activeEngineRef.current !== 'yt') return;
-                        lastPlaybackErrorDetailRef.current =
-                          lastPlaybackErrorDetailRef.current || 'YouTube player timed out buffering';
-                        void (async () => {
-                          const recovered = await recoveryFnRef.current('yt_embed');
-                          if (!recovered && stalledSeq === playSeqRef.current && activeEngineRef.current === 'yt') {
-                            setIsBuffering(false);
-                            setIsPlaying(false);
-                            setPlaybackError(
-                              lastPlaybackErrorDetailRef.current || 'Unable to play this track.'
-                            );
-                          }
-                        })();
-                      }, 4500);
-                    }
-                  } else if (ev.data === st.ENDED) {
-                    if (ytWatchdogTimerRef.current) {
-                      window.clearTimeout(ytWatchdogTimerRef.current);
-                      ytWatchdogTimerRef.current = null;
-                    }
-                    ytBufferingSinceRef.current = null;
-                    handleEndedRef.current();
-                  }
-                },
-                onError: (ev?: { data?: number }) => {
-                  if (ytWatchdogTimerRef.current) {
-                    window.clearTimeout(ytWatchdogTimerRef.current);
-                    ytWatchdogTimerRef.current = null;
-                  }
-                  if (ev?.data) {
-                    lastPlaybackErrorDetailRef.current =
-                      ev.data === 150 || ev.data === 101
-                        ? `YouTube blocked embedded playback (${ev.data}) and direct audio streams could not be reached`
-                        : `YouTube embed error (${ev.data})`;
-                  }
-                  if (activeEngineRef.current === 'yt') {
-                    void (async () => {
-                      const recovered = await recoveryFnRef.current('yt_embed');
-                      if (!recovered && activeEngineRef.current === 'yt') {
-                        setIsBuffering(false);
-                        setIsPlaying(false);
-                        setPlaybackError(
-                          lastPlaybackErrorDetailRef.current || 'Unable to play this track.'
-                        );
-                      }
-                    })();
-                  }
-                },
-              },
-            });
-            const spawnedIframe = ytContainerRef.current?.querySelector('iframe');
-            if (spawnedIframe) {
-              spawnedIframe.referrerPolicy = 'strict-origin-when-cross-origin';
-            }
-          }
-        })
-        .catch(() => {});
-    }
-  }, [isOffline]);
+  // YouTube embed player initializes lazily inside loadYtAndPlay only when direct streaming fails.
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;

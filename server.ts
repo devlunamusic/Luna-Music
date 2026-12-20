@@ -1317,12 +1317,46 @@ async function resolveViaServerYtdlp(
   return null;
 }
 
+type StreamQualityMode = 'best' | 'balanced' | 'saver';
+
+function normalizeStreamQuality(raw: unknown): StreamQualityMode {
+  if (raw === 'balanced' || raw === 'saver') return raw;
+  return 'best';
+}
+
+function compareStreamBitrateByQuality(
+  aBitrate: number,
+  bBitrate: number,
+  quality: StreamQualityMode,
+  aBonus = 0,
+  bBonus = 0
+): number {
+  const a = aBitrate || 0;
+  const b = bBitrate || 0;
+  if (quality === 'saver') {
+    const aScore = a > 0 ? a : Number.MAX_SAFE_INTEGER;
+    const bScore = b > 0 ? b : Number.MAX_SAFE_INTEGER;
+    if (aScore !== bScore) return aScore - bScore;
+    return bBonus - aBonus;
+  }
+  if (quality === 'balanced') {
+    const target = 112_000;
+    const aDist = a > 0 ? Math.abs(a - target) : Number.MAX_SAFE_INTEGER;
+    const bDist = b > 0 ? Math.abs(b - target) : Number.MAX_SAFE_INTEGER;
+    if (aDist !== bDist) return aDist - bDist;
+    return bBonus - aBonus;
+  }
+  return (b + bBonus) - (a + aBonus);
+}
+
 async function resolveNewpipeStream(
   videoId: string,
   preset = 'auto',
-  forceFallback = false
+  forceFallback = false,
+  rawQuality: unknown = 'best'
 ): Promise<ResolvedStreamInfo> {
-  const cacheKey = `${videoId}:${preset}`;
+  const quality = normalizeStreamQuality(rawQuality);
+  const cacheKey = `${videoId}:${preset}:${quality}`;
   if (!forceFallback) {
     const cached = RESOLVED_STREAM_CACHE.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -1337,7 +1371,7 @@ async function resolveNewpipeStream(
   }
 
   const task = (async () => {
-    const info = await resolveNewpipeStreamUncached(videoId, preset, forceFallback);
+    const info = await resolveNewpipeStreamUncached(videoId, preset, forceFallback, quality);
     if (RESOLVED_STREAM_CACHE.size >= 150) {
       const firstKey = RESOLVED_STREAM_CACHE.keys().next().value;
       if (firstKey) RESOLVED_STREAM_CACHE.delete(firstKey);
@@ -1364,7 +1398,7 @@ async function probeUpstreamAudioCandidate(
   try {
     const headers: Record<string, string> = {
       Accept: '*/*',
-      Range: 'bytes=0-196607',
+      Range: 'bytes=0-65535',
       'User-Agent': userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
     };
     if (attachWebOrigin) {
@@ -1411,7 +1445,8 @@ async function probeUpstreamAudioCandidate(
 async function resolveNewpipeStreamUncached(
   videoId: string,
   preset = 'auto',
-  forceFallback = false
+  forceFallback = false,
+  quality: StreamQualityMode = 'best'
 ): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
   const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
@@ -1482,7 +1517,13 @@ async function resolveNewpipeStreamUncached(
       .sort((a, b) => {
         const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
         const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-        return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+        return compareStreamBitrateByQuality(
+          a.bitrate || 0,
+          b.bitrate || 0,
+          quality,
+          isWebmA ? 25000 : 0,
+          isWebmB ? 25000 : 0
+        );
       });
 
     const best = streams[0];
@@ -1727,8 +1768,14 @@ async function resolveNewpipeStreamUncached(
             if (rankDiff !== 0) return rankDiff;
             const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
             const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
-            if (isMp4A !== isMp4B) return isMp4B ? 1 : -1;
-            return (b.bitrate || 0) - (a.bitrate || 0);
+            if (quality === 'best' && isMp4A !== isMp4B) return isMp4B ? 1 : -1;
+            return compareStreamBitrateByQuality(
+              a.bitrate || 0,
+              b.bitrate || 0,
+              quality,
+              isMp4A ? 5000 : 0,
+              isMp4B ? 5000 : 0
+            );
           });
 
         for (const cand of audio.slice(0, 2)) {
@@ -1800,7 +1847,13 @@ async function resolveNewpipeStreamUncached(
       .sort((a, b) => {
         const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
         const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-        return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
+        return compareStreamBitrateByQuality(
+          a.bitrate || 0,
+          b.bitrate || 0,
+          quality,
+          isWebmA ? 25000 : 0,
+          isWebmB ? 25000 : 0
+        );
       });
     for (const cand of streams.slice(0, 2)) {
       const probedSlice = cand.url
@@ -1874,7 +1927,9 @@ async function resolveNewpipeStreamUncached(
               isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
             );
           })
-          .sort((a, b) => Number(b.bitrate || 0) - Number(a.bitrate || 0));
+          .sort((a, b) =>
+            compareStreamBitrateByQuality(Number(a.bitrate || 0), Number(b.bitrate || 0), quality)
+          );
         for (const rf of rawFormats.slice(0, 2)) {
           if (rf.url) {
             streams.push({
@@ -4255,11 +4310,12 @@ async function createApp() {
   app.get('/api/newpipe/streams/:videoId', async (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const quality = normalizeStreamQuality(req.query.quality);
     const forceFallback = req.query.fallback === '1' || req.query.fallback === 'true';
     if (!VIDEO_ID_RE.test(videoId)) {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
-    const info = await resolveNewpipeStream(videoId, preset, forceFallback);
+    const info = await resolveNewpipeStream(videoId, preset, forceFallback, quality);
     res.json({
       videoId: info.videoId,
       title: info.title,
@@ -4271,7 +4327,7 @@ async function createApp() {
       playbackMode: info.playbackMode,
       provider: info.provider,
       streamProxyUrl: info.audioUrl
-        ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}`
+        ? `/api/newpipe/stream-audio/${videoId}?preset=${encodeURIComponent(preset)}&quality=${encodeURIComponent(quality)}${forceFallback ? '&fallback=1' : ''}`
         : null,
     });
   });
@@ -4279,16 +4335,18 @@ async function createApp() {
   app.get('/api/newpipe/prewarm/:videoId', (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const quality = normalizeStreamQuality(req.query.quality);
     if (!VIDEO_ID_RE.test(videoId)) {
       return res.status(400).json({ error: 'Invalid video ID' });
     }
-    void resolveNewpipeStream(videoId, preset, false).catch(() => {});
+    void resolveNewpipeStream(videoId, preset, false, quality).catch(() => {});
     return res.status(204).end();
   });
 
   app.get('/api/newpipe/stream-audio/:videoId', async (req, res) => {
     const videoId = req.params.videoId?.trim() || '';
     const preset = typeof req.query.preset === 'string' ? req.query.preset : 'auto';
+    const quality = normalizeStreamQuality(req.query.quality);
     const forceFallback = req.query.fallback === '1' || req.query.fallback === 'true';
     const isDownloadMode = req.query.download === '1';
     if (!VIDEO_ID_RE.test(videoId)) {
@@ -4331,7 +4389,7 @@ async function createApp() {
       return serveBufferedAudio(cachedBufEarly.buffer, cachedBufEarly.mimeType);
     }
 
-    const info = await resolveNewpipeStream(videoId, preset, forceFallback);
+    const info = await resolveNewpipeStream(videoId, preset, forceFallback, quality);
     if (!info.audioUrl) {
       const ytdlpFallback = await resolveViaServerYtdlp(videoId, true);
       if (ytdlpFallback?.audioUrl?.startsWith('buffer://')) {
@@ -4499,7 +4557,12 @@ async function createApp() {
 
         if (firstChunk.rangeMeta && firstChunk.rangeMeta.start === reqStart) {
           const total = firstChunk.rangeMeta.total;
-          const finalEnd = reqEnd !== null ? Math.min(reqEnd, total - 1) : total - 1;
+          const STREAM_WINDOW_BYTES = 524_288; // 512 KB progressive playback window (~32–65s of audio)
+          const rawEnd = reqEnd !== null ? Math.min(reqEnd, total - 1) : total - 1;
+          const finalEnd =
+            !isDownloadMode && rawEnd - reqStart + 1 > STREAM_WINDOW_BYTES
+              ? Math.min(reqStart + STREAM_WINDOW_BYTES - 1, total - 1)
+              : rawEnd;
           if (reqStart >= total || finalEnd < reqStart) {
             res.status(416);
             res.setHeader('Content-Range', `bytes */${total}`);
@@ -4507,7 +4570,8 @@ async function createApp() {
             return true;
           }
 
-          res.status(isPartialResponse ? 206 : 200);
+          const sendPartial = isPartialResponse || finalEnd < total - 1;
+          res.status(sendPartial ? 206 : 200);
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.setHeader('Access-Control-Allow-Private-Network', 'true');
           res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
@@ -4515,7 +4579,7 @@ async function createApp() {
           res.setHeader('Accept-Ranges', 'bytes');
           const totalToSend = finalEnd - reqStart + 1;
           res.setHeader('Content-Length', String(totalToSend));
-          if (isPartialResponse) {
+          if (sendPartial) {
             res.setHeader('Content-Range', `bytes ${reqStart}-${finalEnd}/${total}`);
           }
           res.flushHeaders?.();
@@ -4543,7 +4607,7 @@ async function createApp() {
               windows.push({ s: off, e: Math.min(off + CHUNK_BYTES - 1, finalEnd) });
             }
 
-            const CONCURRENCY = isDownloadMode ? 5 : 4;
+            const CONCURRENCY = isDownloadMode ? 4 : 2;
             const fetchedByIdx = new Map<number, Buffer | null>();
             let nextDispatch = 0;
             let nextFlush = 0;

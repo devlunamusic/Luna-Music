@@ -1,6 +1,6 @@
 import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo, scheduleHoverPrewarmStreamInfo, searchMusic } from '../lib/apiClient';
+import { prewarmStreamInfo, searchMusic } from '../lib/apiClient';
 import type { ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
@@ -93,15 +93,6 @@ export function SearchOverlay({
          setTracks(foundTracks);
          setPlaylists(data.playlists || []);
          setArtists(data.artists || []);
-         if (!isOffline && foundTracks.length > 0) {
-           for (const t of foundTracks.slice(0, 2)) {
-             prewarmStreamInfo(t.id, 'auto', 'best', {
-               title: t.title,
-               artist: t.artist,
-               isAudio: t.isAudio,
-             });
-           }
-         }
        } catch (err) {
          if ((err as Error).name !== 'AbortError') {
            setError('Unable to reach music search');
@@ -249,7 +240,6 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onMouseEnter={() => scheduleHoverPrewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onPointerDown={() => prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio })}
                   onClick={() => {
                     onAddRecentSearch(track);
