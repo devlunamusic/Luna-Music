@@ -2116,15 +2116,20 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
         candidates.push((rank_score, url, mime_type));
     }
 
-    candidates.sort_by(|a, b| match quality {
-        "saver" => a.0.cmp(&b.0),
-        "balanced" => {
-            let da = (a.0 - 135000).abs();
-            let db = (b.0 - 135000).abs();
-            da.cmp(&db)
+    let score_for_quality = |br: i64| -> i64 {
+        match quality {
+            "saver" => br,
+            "balanced" => {
+                let over_cap = if br > 132_000 { 10_000_000 } else { 0 };
+                over_cap + (br - 80_000).abs()
+            }
+            _ => {
+                let over_cap = if br > 165_000 { 10_000_000 } else { 0 };
+                over_cap - br
+            }
         }
-        _ => b.0.cmp(&a.0),
-    });
+    };
+    candidates.sort_by(|a, b| score_for_quality(a.0).cmp(&score_for_quality(b.0)));
 
     candidates.into_iter().map(|c| (c.1, c.2)).collect()
 }
@@ -2206,30 +2211,59 @@ async fn probe_invidious_node(
                         let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
                         candidates.push((rank_score, url, mime_type));
                     }
-                    candidates.sort_by(|a, b| match quality {
-                        "saver" => a.0.cmp(&b.0),
-                        "balanced" => {
-                            let da = (a.0 - 135000).abs();
-                            let db = (b.0 - 135000).abs();
-                            da.cmp(&db)
+                    let score_for_quality = |br: i64| -> i64 {
+                        match quality {
+                            "saver" => br,
+                            "balanced" => {
+                                let over_cap = if br > 132_000 { 10_000_000 } else { 0 };
+                                over_cap + (br - 80_000).abs()
+                            }
+                            _ => {
+                                let over_cap = if br > 165_000 { 10_000_000 } else { 0 };
+                                over_cap - br
+                            }
                         }
-                        _ => b.0.cmp(&a.0),
-                    });
+                    };
+                    candidates.sort_by(|a, b| score_for_quality(a.0).cmp(&score_for_quality(b.0)));
                     list.extend(candidates.into_iter().take(2).map(|c| (c.1, c.2)));
                 }
             }
         }
     }
 
-    // Always append Invidious ?local=true server-proxied endpoints to bypass VPN/IP-locked CDN 403s
-    list.push((
-        format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
-        "audio/mp4".to_string(),
-    ));
-    list.push((
-        format!("{node}/latest_version?id={track_id}&itag=251&local=true"),
-        "audio/webm".to_string(),
-    ));
+    // Always append Invidious ?local=true server-proxied audio-only endpoints matching the selected quality tier
+    match quality {
+        "saver" => {
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=249&local=true"),
+                "audio/webm".to_string(),
+            ));
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=139&local=true"),
+                "audio/mp4".to_string(),
+            ));
+        }
+        "balanced" => {
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=250&local=true"),
+                "audio/webm".to_string(),
+            ));
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
+                "audio/mp4".to_string(),
+            ));
+        }
+        _ => {
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
+                "audio/mp4".to_string(),
+            ));
+            list.push((
+                format!("{node}/latest_version?id={track_id}&itag=251&local=true"),
+                "audio/webm".to_string(),
+            ));
+        }
+    }
     Some((node, list))
 }
 
@@ -2353,11 +2387,15 @@ fn pick_innertube_audio_candidates(
             a.0.cmp(&b.0).then_with(|| match quality {
                 "saver" => a.1.cmp(&b.1),
                 "balanced" => {
-                    let da = (a.1 - 130_000).abs();
-                    let db = (b.1 - 130_000).abs();
-                    da.cmp(&db)
+                    let sa = (if a.1 > 132_000 { 10_000_000 } else { 0 }) + (a.1 - 80_000).abs();
+                    let sb = (if b.1 > 132_000 { 10_000_000 } else { 0 }) + (b.1 - 80_000).abs();
+                    sa.cmp(&sb)
                 }
-                _ => b.1.cmp(&a.1),
+                _ => {
+                    let sa = (if a.1 > 165_000 { 10_000_000 } else { 0 }) - a.1;
+                    let sb = (if b.1 > 165_000 { 10_000_000 } else { 0 }) - b.1;
+                    sa.cmp(&sb)
+                }
             })
         });
     };
@@ -3439,9 +3477,9 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=96]/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=96]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=96]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=96]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
-        "balanced" => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http][abr<=160]/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=160]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls][abr<=160]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
-        _ => "bestaudio[vcodec=none][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=webm][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][acodec^=mp4a][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][ext=webm][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][acodec!*=ec-3][acodec!*=ac-3][protocol!*=m3u8][protocol!*=hls]/bestaudio[vcodec=none][protocol!*=m3u8][protocol!*=hls]",
+        "saver" => "worstaudio[vcodec=none][ext=webm][protocol^=http]/worstaudio[vcodec=none][ext=m4a][protocol^=http]/bestaudio[vcodec=none][abr<=64][protocol^=http]/bestaudio[vcodec=none][abr<=64]/worstaudio[vcodec=none]",
+        "balanced" => "bestaudio[vcodec=none][abr<=96][protocol^=http]/bestaudio[vcodec=none][abr<=128][protocol^=http]/bestaudio[vcodec=none][abr<=128]/worstaudio[vcodec=none]",
+        _ => "bestaudio[vcodec=none][abr<=160][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][abr<=160][protocol^=http]/bestaudio[vcodec=none][abr<=160]/worstaudio[vcodec=none]",
     }
 }
 

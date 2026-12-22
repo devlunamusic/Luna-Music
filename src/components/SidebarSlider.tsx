@@ -108,15 +108,12 @@ export function SidebarSlider({
     >
       {/* Top App Icon + Nav Rail */}
       <div className="flex flex-col items-center gap-2.5 w-full">
-        <button
-          type="button"
-          onClick={() => onSelectPage('home')}
+        <div
           title="Luna Music"
-          aria-label="Luna Music Home"
-          className="w-9 h-8 rounded-lg flex items-center justify-center hover:bg-[#1F1F1F] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+          className="w-9 h-8 rounded-lg flex items-center justify-center"
         >
           <img src="/luna-icon.ico" alt="Luna Music" className="w-7 h-7 object-contain" />
-        </button>
+        </div>
 
         <nav className="w-full flex flex-col items-center gap-1.5">
           {NAV_ITEMS.map((item) => {

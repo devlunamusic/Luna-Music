@@ -87,14 +87,14 @@ export function ArtistAvatar({
     const usableExisting =
       existing && (isOfflineMode || !existing.url.startsWith('data:')) ? existing : undefined;
 
-    if (usableExisting?.url && usableExisting.authoritative) {
+    if (normalizedPreferred) {
+      if (!usableExisting || usableExisting.url !== normalizedPreferred || !usableExisting.authoritative) {
+        artistCache.set(cacheIdentity, { url: normalizedPreferred, authoritative: true });
+      }
+      setAvatarUrl(normalizedPreferred);
+    } else if (usableExisting?.url && usableExisting.authoritative) {
       setAvatarUrl(usableExisting.url);
       return;
-    }
-
-    if (normalizedPreferred) {
-      artistCache.set(cacheIdentity, { url: normalizedPreferred, authoritative: true });
-      setAvatarUrl(normalizedPreferred);
     } else if (usableExisting?.url) {
       setAvatarUrl(usableExisting.url);
     } else {

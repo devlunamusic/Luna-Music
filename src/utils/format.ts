@@ -176,7 +176,20 @@ const SINGLE_ARTIST_NAME_PATTERNS: RegExp[] = [
   /^hootie\s+&\s+the\s+blowfish$/i,
   /^peter,\s*paul\s+and\s+mary$/i,
   /^florence\s+\+\s+the\s+machine$/i,
+  /^dan\s+\+\s+shay$/i,
+  /^crosby,\s*stills\s*&\s*nash$/i,
 ];
+
+export function normalizeArtistMatchKey(raw?: string | null): string {
+  const stripped = stripTopicSuffix(raw);
+  if (!stripped) return '';
+  return stripped
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
 
 export function cleanArtistLookupName(raw?: string | null): string {
   const stripped = stripTopicSuffix(raw);
@@ -184,10 +197,30 @@ export function cleanArtistLookupName(raw?: string | null): string {
   if (SINGLE_ARTIST_NAME_PATTERNS.some((re) => re.test(stripped))) {
     return stripped;
   }
+  const lower = stripped.toLowerCase();
+  const protectedLead = [
+    'tyler, the creator',
+    'earth, wind & fire',
+    'peter, paul and mary',
+    'crosby, stills & nash',
+    'above & beyond',
+    'simon & garfunkel',
+    'hall & oates',
+    'mumford & sons',
+    'chase & status',
+    'tegan & sara',
+    'brooks & dunn',
+    'angus & julia stone',
+    'hootie & the blowfish',
+    'florence + the machine',
+    'dan + shay',
+  ].find((name) => lower === name || lower.startsWith(`${name},`) || lower.startsWith(`${name} `) || lower.startsWith(`${name}(`));
+  if (protectedLead) {
+    return stripped.slice(0, protectedLead.length).trim();
+  }
   return (
     stripped
-      .split(/[,&]/)[0]
-      .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+      .split(/\s*,\s*|\s*&\s*|\s+(?:feat\.?|ft\.?|featuring|with|x|vs\.?)\s+|\s*\/\s*|\s*\(\s*(?:feat\.?|ft\.?|featuring|with)\s+/i)[0]
       .trim() || stripped
   );
 }

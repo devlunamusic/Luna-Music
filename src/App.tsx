@@ -69,7 +69,6 @@ import {
   loadCachedTrackLyrics,
   loadEncryptedState,
   purgeAllEncryptedCache,
-  removeEncryptedAudio,
   removeTrackArtistImageOnly,
   removeTrackAudioOnly,
   removeTrackArtworkOnly,
@@ -138,7 +137,7 @@ import {
 
 const DEFAULT_SETTINGS: AppSettings = {
   offlineMode: false,
-  audioQuality: 'best',
+  audioQuality: 'balanced',
   downloadQuality: 'best',
   autoMix: false,
   crossfadeSeconds: 4,
@@ -3039,20 +3038,8 @@ export default function App() {
   }, [cloudUid, refreshVaultStats, storageScope]);
 
   const handleRemoveDownloads = useCallback(async () => {
-    const currentDownloads = downloadedEntriesRef.current;
-    downloadedEntriesRef.current = [];
-    setDownloadedEntries([]);
-    await saveEncryptedState('download_entries_v1', []).catch(() => {});
-
-    for (const entry of currentDownloads) {
-      await removeTrackCacheAssets(entry.track).catch(() => {});
-    }
-    const cached = await listCachedAudioTracks();
-    for (const trackId of cached.keys()) {
-      await removeEncryptedAudio(trackId).catch(() => {});
-    }
-    await refreshVaultStats();
-  }, [refreshVaultStats]);
+    await handlePurgeCache();
+  }, [handlePurgeCache]);
 
   const handleSignOut = useCallback(async () => {
     setCanonicalUid(null);
@@ -3230,9 +3217,9 @@ export default function App() {
       {/* Hidden YouTube Audio Bridge */}
       <div
         aria-hidden="true"
-        className="fixed left-0 top-0 w-48 h-48 opacity-[0.001] pointer-events-none -z-50 overflow-hidden"
+        className="fixed left-0 top-0 w-2 h-2 opacity-[0.001] pointer-events-none -z-50 overflow-hidden"
       >
-        <div ref={player.ytContainerRef} />
+        <div ref={player.ytContainerRef} className="w-2 h-2" />
       </div>
 
       {/* Floating Search Overlay */}

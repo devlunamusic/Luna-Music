@@ -11,6 +11,7 @@ import type {
 } from '../types/music';
 import {
   cleanArtistLookupName,
+  normalizeArtistMatchKey,
   stripTopicSuffix,
   upgradeAvatarUrl,
   upgradeThumbnailUrl,
@@ -1055,13 +1056,37 @@ export async function getArtistImage(
       });
       if (resp.ok) {
         const json = (await resp.json()) as {
-          items?: Array<{ name?: string; verified?: boolean; thumbnail?: string; avatarUrl?: string }>;
+          items?: Array<{ name?: string; verified?: boolean; subscribers?: number; thumbnail?: string; avatarUrl?: string }>;
         };
         const items = json.items || [];
-        const best =
-          items.find((it) => stripTopicSuffix(it.name).toLowerCase() === clean.toLowerCase()) ||
-          items.find((it) => it.verified) ||
-          items[0];
+        const targetKey = normalizeArtistMatchKey(clean);
+        const scored = items
+          .map((it) => {
+            const rawName = (it.name || '').trim();
+            const isTopic = /\s*[-–—]\s*Topic$/i.test(rawName);
+            const isVevo = /vevo$/i.test(rawName);
+            const key = normalizeArtistMatchKey(rawName);
+            const compactKey = key.replace(/[^a-z0-9]/g, '');
+            const compactTarget = targetKey.replace(/[^a-z0-9]/g, '');
+            const subs = typeof it.subscribers === 'number' && it.subscribers > 0 ? it.subscribers : 0;
+            const hasImg = Boolean((it.avatarUrl || it.thumbnail || '').startsWith('http'));
+            if (!hasImg || !key) return { it, score: -1 };
+            let score = 0;
+            if (key === targetKey) score += 1000;
+            else if (compactTarget && compactKey === compactTarget) score += 880;
+            else if (compactTarget && compactKey === `${compactTarget}vevo`) score += 700;
+            else if (targetKey && key.startsWith(`${targetKey} `)) score += 180;
+            else if (targetKey && key.includes(targetKey)) score += 80;
+            else return { it, score: -1 };
+            if (it.verified) score += 260;
+            if (isTopic) score -= 220;
+            if (isVevo) score -= 120;
+            if (subs > 0) score += Math.min(350, Math.log10(subs) * 45);
+            return { it, score };
+          })
+          .filter((entry) => entry.score >= 500)
+          .sort((a, b) => b.score - a.score);
+        const best = scored[0]?.it;
         const raw = best?.avatarUrl || best?.thumbnail;
         if (raw) {
           return { url: upgradeAvatarUrl(raw), authoritative: true };
@@ -1118,7 +1143,7 @@ export async function getArtistImage(
 async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
   try {
     const resp = await fetch(url, {
-      headers: { Range: 'bytes=0-4095' },
+      headers: { Range: 'bytes=0-1023' },
       signal: AbortSignal.timeout(950),
     });
     if (!resp.ok && resp.status !== 206) {
@@ -1141,11 +1166,16 @@ export async function resolveBrowserAudioSongId(track: Track): Promise<string> {
   return track?.id || '';
 }
 
+let clientMirrorsBlockedUntil = 0;
+const CLIENT_MIRROR_COOLDOWN_MS = 5 * 60 * 1000;
+
 export interface StreamInfoResult {
   playbackMode: 'direct' | 'embed';
   streamProxyUrl: string | null;
   durationSeconds?: number;
   provider?: string;
+  mimeType?: string;
+  bitrate?: number;
 }
 
 const STREAM_INFO_CACHE = new Map<string, { data: StreamInfoResult; expiresAt: number }>();
@@ -1156,7 +1186,7 @@ let hoverPrewarmTimer: number | null = null;
 export function scheduleHoverPrewarmStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): void {
   const cleanId = videoId?.trim();
@@ -1173,7 +1203,7 @@ export function scheduleHoverPrewarmStreamInfo(
 export function prewarmStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): void {
   const cleanId = videoId?.trim();
@@ -1206,7 +1236,7 @@ export function prewarmStreamInfo(
 export async function getStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   forceFallback = false,
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<StreamInfoResult> {
@@ -1245,7 +1275,7 @@ export async function getStreamInfo(
 
     const serverResult = await safeFetchJson<StreamInfoResult>(
       `/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}&quality=${encodeURIComponent(audioQuality)}${forceFallback ? '&fallback=1' : ''}`,
-      { signal: AbortSignal.timeout(forceFallback ? 4200 : 3000) }
+      { signal: AbortSignal.timeout(forceFallback ? 5000 : 4200) }
     );
     if (serverResult.ok && serverResult.data) {
       if (serverResult.data.playbackMode === 'direct' && serverResult.data.streamProxyUrl) {
@@ -1261,15 +1291,26 @@ export async function getStreamInfo(
       }
     }
 
-    // Only hit public Piped / Invidious mirrors from the client if the server could not return a direct stream
-    const pipedMirrors = [
-      ...(preset === 'piped_kavin' ? ['https://pipedapi.kavin.rocks'] : []),
-      'https://api.piped.private.coffee',
-      'https://pipedapi.ducks.party',
-    ].filter((v, i, a) => a.indexOf(v) === i);
+    // Skip repeatedly hitting blocked public mirrors from the browser on every song start
+    if (Date.now() < clientMirrorsBlockedUntil && !forceFallback) {
+      return (
+        serverEmbedFallback || {
+          playbackMode: 'embed',
+          streamProxyUrl: null,
+          durationSeconds: 180,
+        }
+      );
+    }
 
-    const invidiousNodes = forceFallback
-      ? ['https://invidious.nerdvpn.de', 'https://inv.nadeko.net']
+    // Only hit a single public Piped mirror from the client if the server could not return a direct stream
+    const pipedMirrors = (
+      preset === 'piped_kavin'
+        ? ['https://pipedapi.kavin.rocks']
+        : ['https://api.piped.private.coffee']
+    );
+
+    const invidiousNodes = forceFallback && Date.now() >= clientMirrorsBlockedUntil
+      ? ['https://invidious.nerdvpn.de']
       : [];
 
     const mirrorTimeoutMs = forceFallback ? 2000 : 1400;
@@ -1305,19 +1346,20 @@ export async function getStreamInfo(
                 ) {
                   return false;
                 }
-                return m.startsWith('audio/') || m.includes('webm') || m.includes('mp4');
+                return m.startsWith('audio/') && !m.startsWith('video/');
               })
               .sort((a, b) => {
                 const ab = a.bitrate || 0;
                 const bb = b.bitrate || 0;
                 if (audioQuality === 'saver') return ab - bb;
                 if (audioQuality === 'balanced') {
-                  return Math.abs(ab - 112_000) - Math.abs(bb - 112_000);
+                  return Math.abs(ab - 80_000) - Math.abs(bb - 80_000);
                 }
                 return bb - ab;
               });
             for (const cand of streams.slice(0, 1)) {
               if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
+                clientMirrorsBlockedUntil = 0;
                 return {
                   playbackMode: 'direct' as const,
                   streamProxyUrl: cand.url,
@@ -1331,6 +1373,7 @@ export async function getStreamInfo(
           ...invidiousNodes.map(async (nodeUrl) => {
             const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
             if (await probeBrowserAudioStreamUrl(proxyUrl)) {
+              clientMirrorsBlockedUntil = 0;
               return {
                 playbackMode: 'direct' as const,
                 streamProxyUrl: proxyUrl,
@@ -1347,6 +1390,7 @@ export async function getStreamInfo(
       // final fallback to embed player
     }
 
+    clientMirrorsBlockedUntil = Date.now() + CLIENT_MIRROR_COOLDOWN_MS;
     return (
       serverEmbedFallback || {
         playbackMode: 'embed',
@@ -1419,13 +1463,43 @@ export async function prefetchLyricsForTrack(
 /**
  * Fetches stream audio binary for offline encryption vault (web browser fallback)
  */
+export async function romanizeLyricsLines(
+  lines: string[],
+  trackHint?: string,
+  signal?: AbortSignal
+): Promise<string[] | null> {
+  if (isTauriRuntime() || lines.length === 0) return null;
+  try {
+    const resp = await fetch('/api/lyrics/romanize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ lines, trackHint: trackHint || '' }),
+      signal: signal || AbortSignal.timeout(15000),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as { available?: boolean; lines?: unknown };
+    if (
+      data.available &&
+      Array.isArray(data.lines) &&
+      data.lines.length === lines.length &&
+      data.lines.every((l) => typeof l === 'string')
+    ) {
+      return data.lines as string[];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getStreamAudioBlob(
   videoId: string,
   preset: string = 'auto',
-  forceFallback = false
+  forceFallback = false,
+  audioQuality: AppSettings['audioQuality'] = 'balanced'
 ): Promise<{ ok: boolean; buffer?: ArrayBuffer; mimeType?: string; error?: string }> {
   if (!isTauriRuntime()) {
-    const targetUrl = `/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}${forceFallback ? '&fallback=1' : ''}&download=1`;
+    const targetUrl = `/api/newpipe/stream-audio/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}&quality=${encodeURIComponent(audioQuality)}${forceFallback ? '&fallback=1' : ''}&download=1`;
     try {
       const resp = await fetch(targetUrl, {
         signal: AbortSignal.timeout(35000),
@@ -1444,7 +1518,7 @@ export async function getStreamAudioBlob(
         }
       }
     } catch {
-      // continue to Piped / Invidious browser fallback
+      // continue to sequential single-mirror fallback below
     }
   }
 
@@ -1452,90 +1526,87 @@ export async function getStreamAudioBlob(
     'https://api.piped.private.coffee',
     'https://pipedapi.ducks.party',
     'https://pipedapi.kavin.rocks',
-    'https://pipedapi-libre.kavin.rocks',
   ];
 
-  const invidiousNodes = [
-    'https://inv.nadeko.net',
-    'https://invidious.nerdvpn.de',
-    'https://yewtu.be',
-  ];
-
-  try {
-    const fallbackBlob = await Promise.race([
-      Promise.any([
-        ...mirrors.map(async (mirror) => {
-          const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
-            headers: { Accept: 'application/json' },
-            signal: AbortSignal.timeout(2500),
-          });
-          if (!streamResp.ok) throw new Error('Mirror failed');
-          const json = (await streamResp.json()) as {
-            audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
-          };
-          const audioStreams = (json.audioStreams || []).filter((s) => {
-            if (!s.url || s.url.includes('sabr=1')) return false;
-            const mime = (s.mimeType || '').toLowerCase();
-            return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
-          });
-          audioStreams.sort((a, b) => {
-            const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-            const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-            return ((b.bitrate || 0) + (isWebmB ? 25000 : 0)) - ((a.bitrate || 0) + (isWebmA ? 25000 : 0));
-          });
-          for (const candidate of audioStreams.slice(0, 2)) {
-            if (!candidate.url) continue;
-            const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(7000) });
-            if (!audioResp.ok) continue;
-            const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-            if (
-              ct.includes('text/html') ||
-              ct.includes('application/json') ||
-              ct.includes('text/plain') ||
-              ct.includes('application/xml')
-            ) {
-              continue;
-            }
-            const expectedLen = Number(audioResp.headers.get('content-length') || 0);
-            const buffer = await audioResp.arrayBuffer();
-            const u8 = new Uint8Array(buffer);
-            if (
-              isValidAudioPayload(u8) &&
-              (expectedLen <= 0 || u8.byteLength === expectedLen)
-            ) {
-              const mime = sniffAudioMime(u8, ct || 'audio/webm');
-              return { ok: true as const, buffer, mimeType: mime };
-            }
-          }
-          throw new Error('No playable audio stream candidate');
-        }),
-        ...invidiousNodes.map(async (nodeUrl) => {
-          for (const itag of ['140', '251']) {
-            const audioResp = await fetch(
-              `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
-              { signal: AbortSignal.timeout(7000) }
-            );
-            if (!audioResp.ok) continue;
-            const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-            if (ct.includes('text/html') || ct.includes('application/json')) continue;
-            const expectedLen = Number(audioResp.headers.get('content-length') || 0);
-            const buffer = await audioResp.arrayBuffer();
-            const u8 = new Uint8Array(buffer);
-            if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
-              const mime = sniffAudioMime(u8, ct || (itag === '251' ? 'audio/webm' : 'audio/mp4'));
-              return { ok: true as const, buffer, mimeType: mime };
-            }
-          }
-          throw new Error('Invidious blob unavailable');
-        }),
-      ]),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 6500)),
-    ]);
-    if (fallbackBlob) return fallbackBlob;
-    return { ok: false, error: 'Audio stream unavailable in current browser environment' };
-  } catch {
-    return { ok: false, error: 'Audio stream unavailable in current browser environment' };
+  // Try ONE mirror sequentially to avoid downloading multiple full tracks in parallel
+  for (const mirror of mirrors) {
+    try {
+      const streamResp = await fetch(`${mirror}/streams/${encodeURIComponent(videoId)}`, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!streamResp.ok) continue;
+      const json = (await streamResp.json()) as {
+        audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
+      };
+      const audioStreams = (json.audioStreams || []).filter((s) => {
+        if (!s.url || s.url.includes('sabr=1')) return false;
+        const mime = (s.mimeType || '').toLowerCase();
+        return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
+      });
+      audioStreams.sort((a, b) => {
+        const ab = a.bitrate || 0;
+        const bb = b.bitrate || 0;
+        if (audioQuality === 'saver') return ab - bb;
+        if (audioQuality === 'balanced') {
+          return Math.abs(ab - 112_000) - Math.abs(bb - 112_000);
+        }
+        const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
+        const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
+        return (bb + (isWebmB ? 25000 : 0)) - (ab + (isWebmA ? 25000 : 0));
+      });
+      const candidate = audioStreams[0];
+      if (!candidate?.url) continue;
+      const audioResp = await fetch(candidate.url, { signal: AbortSignal.timeout(9000) });
+      if (!audioResp.ok) continue;
+      const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+      if (
+        ct.includes('text/html') ||
+        ct.includes('application/json') ||
+        ct.includes('text/plain') ||
+        ct.includes('application/xml')
+      ) {
+        continue;
+      }
+      const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+      const buffer = await audioResp.arrayBuffer();
+      const u8 = new Uint8Array(buffer);
+      if (
+        isValidAudioPayload(u8) &&
+        (expectedLen <= 0 || u8.byteLength === expectedLen)
+      ) {
+        const mime = sniffAudioMime(u8, ct || 'audio/webm');
+        return { ok: true as const, buffer, mimeType: mime };
+      }
+    } catch {
+      // try next mirror
+    }
   }
+
+  // Last-resort single Invidious attempt
+  try {
+    const itag = audioQuality === 'saver' ? '249' : '140';
+    const audioResp = await fetch(
+      `https://inv.nadeko.net/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
+      { signal: AbortSignal.timeout(9000) }
+    );
+    if (audioResp.ok) {
+      const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('text/html') && !ct.includes('application/json')) {
+        const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+        const buffer = await audioResp.arrayBuffer();
+        const u8 = new Uint8Array(buffer);
+        if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
+          const mime = sniffAudioMime(u8, ct || (itag === '249' ? 'audio/webm' : 'audio/mp4'));
+          return { ok: true as const, buffer, mimeType: mime };
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return { ok: false, error: 'Audio stream unavailable in current browser environment' };
 }
 
 /**

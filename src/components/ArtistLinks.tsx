@@ -6,6 +6,7 @@ interface ArtistSegment {
 }
 
 const SINGLE_BAND_PATTERNS: RegExp[] = [
+  /^tyler,\s*the\s+creator$/i,
   /^above\s+&\s+beyond$/i,
   /^simon\s+&\s+garfunkel$/i,
   /^hall\s+&\s+oates$/i,
@@ -18,6 +19,28 @@ const SINGLE_BAND_PATTERNS: RegExp[] = [
   /^hootie\s+&\s+the\s+blowfish$/i,
   /^peter,\s*paul\s+and\s+mary$/i,
   /^florence\s+\+\s+the\s+machine$/i,
+  /^dan\s+\+\s+shay$/i,
+  /^crosby,\s*stills\s*&\s*nash$/i,
+  /^foster\s+the\s+people$/i,
+  /^of\s+monsters\s+and\s+men$/i,
+];
+
+const PROTECTED_ARTIST_NAMES: string[] = [
+  'Tyler, The Creator',
+  'Earth, Wind & Fire',
+  'Peter, Paul and Mary',
+  'Crosby, Stills & Nash',
+  'Above & Beyond',
+  'Simon & Garfunkel',
+  'Hall & Oates',
+  'Mumford & Sons',
+  'Chase & Status',
+  'Tegan & Sara',
+  'Brooks & Dunn',
+  'Angus & Julia Stone',
+  'Hootie & the Blowfish',
+  'Florence + the Machine',
+  'Dan + Shay',
 ];
 
 export function parseArtistSegments(rawArtist: string): ArtistSegment[] {
@@ -28,11 +51,25 @@ export function parseArtistSegments(rawArtist: string): ArtistSegment[] {
     return [{ type: 'artist', value: input }];
   }
 
+  // Temporarily mask known artist names containing commas or "&" before splitting
+  const placeholders: Array<{ token: string; original: string }> = [];
+  let working = input;
+  for (let i = 0; i < PROTECTED_ARTIST_NAMES.length; i += 1) {
+    const name = PROTECTED_ARTIST_NAMES[i];
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'gi');
+    working = working.replace(re, (match) => {
+      const token = `__LUNA_ARTIST_${placeholders.length}__`;
+      placeholders.push({ token, original: match });
+      return token;
+    });
+  }
+
   // Split common multi-artist separators while preserving display text
   const delimiterRe =
     /(\s*\(\s*(?:feat\.?|ft\.?|featuring|with)\s+|\s*,\s*|\s+(?:&|feat\.?|ft\.?|featuring|with|x|vs\.?)\s+|\s*\/\s*|\s*\))/gi;
 
-  const rawTokens = input.split(delimiterRe).filter((t) => t.length > 0);
+  const rawTokens = working.split(delimiterRe).filter((t) => t.length > 0);
   const segments: ArtistSegment[] = [];
 
   for (const token of rawTokens) {
@@ -47,10 +84,15 @@ export function parseArtistSegments(rawArtist: string): ArtistSegment[] {
     }
     delimiterRe.lastIndex = 0;
 
-    const cleaned = token.trim();
+    let cleaned = token.trim();
     if (!cleaned) continue;
 
-    // Preserve single-band segments if an "&" chunk inside a comma list didn't split
+    for (const p of placeholders) {
+      if (cleaned.includes(p.token)) {
+        cleaned = cleaned.replace(p.token, p.original);
+      }
+    }
+
     segments.push({ type: 'artist', value: cleaned });
   }
 

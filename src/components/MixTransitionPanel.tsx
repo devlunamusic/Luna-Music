@@ -233,10 +233,10 @@ function eqLabel(mode: MixEqMode): string {
 }
 
 function filterLabel(mode: MixFilterMode): string {
-  if (mode === 'rise_sweep') return 'Rise sweep';
-  if (mode === 'wave_sweep') return 'Wave sweep';
-  if (mode === 'melt_sweep') return 'Melt sweep';
-  if (mode === 'dissolve_sweep') return 'Dissolve lift';
+  if (mode === 'rise_sweep') return 'Vocal rise';
+  if (mode === 'wave_sweep') return 'Vocal / music swap';
+  if (mode === 'melt_sweep') return 'Vocal melt';
+  if (mode === 'dissolve_sweep') return 'Vocal lift';
   return MIX_FILTER_OPTIONS.find((o) => o.id === mode)?.label ?? 'None';
 }
 
@@ -603,7 +603,7 @@ export function MixTransitionPanel({
       master.gain.setValueAtTime(0.92, now);
       master.connect(ctx.destination);
 
-      // Graph A: srcA -> lowA -> hpA -> lpA -> gainA -> master (cascaded HP+LP supports bipolar filter sweeps smoothly)
+      // Graph A: srcA -> lowA -> hpA -> lpA -> vocalCutA -> gainA -> master (clean vocal isolation + music-only vocal dip)
       const srcA = ctx.createBufferSource();
       srcA.buffer = a;
       const lowA = ctx.createBiquadFilter();
@@ -616,15 +616,21 @@ export function MixTransitionPanel({
       const lpA = ctx.createBiquadFilter();
       lpA.type = 'lowpass';
       lpA.frequency.setValueAtTime(20000, now);
+      const vocalCutA = ctx.createBiquadFilter();
+      vocalCutA.type = 'peaking';
+      vocalCutA.frequency.setValueAtTime(1250, now);
+      vocalCutA.Q.setValueAtTime(0.85, now);
+      vocalCutA.gain.setValueAtTime(0, now);
       const gainA = ctx.createGain();
       gainA.gain.setValueAtTime(1, now);
       srcA.connect(lowA);
       lowA.connect(hpA);
       hpA.connect(lpA);
-      lpA.connect(gainA);
+      lpA.connect(vocalCutA);
+      vocalCutA.connect(gainA);
       gainA.connect(master);
 
-      // Graph B: srcB -> lowB -> hpB -> lpB -> gainB -> master
+      // Graph B: srcB -> lowB -> hpB -> lpB -> vocalCutB -> gainB -> master
       const srcB = ctx.createBufferSource();
       srcB.buffer = b;
       const lowB = ctx.createBiquadFilter();
@@ -636,12 +642,18 @@ export function MixTransitionPanel({
       const lpB = ctx.createBiquadFilter();
       lpB.type = 'lowpass';
       lpB.frequency.setValueAtTime(20000, now);
+      const vocalCutB = ctx.createBiquadFilter();
+      vocalCutB.type = 'peaking';
+      vocalCutB.frequency.setValueAtTime(1250, now);
+      vocalCutB.Q.setValueAtTime(0.85, now);
+      vocalCutB.gain.setValueAtTime(0, now);
       const gainB = ctx.createGain();
       gainB.gain.setValueAtTime(0, now);
       srcB.connect(lowB);
       lowB.connect(hpB);
       hpB.connect(lpB);
-      lpB.connect(gainB);
+      lpB.connect(vocalCutB);
+      vocalCutB.connect(gainB);
       gainB.connect(master);
 
       // Beatmatching playbackRate ramp on incoming track B
@@ -704,21 +716,28 @@ export function MixTransitionPanel({
         if (resolved.filterMode !== 'none') {
           const fOutNorm = evalMixFilterNorm(p, 'outgoing', resolved.filterMode, resolved.filterOutPoints);
           const fInNorm = evalMixFilterNorm(p, 'incoming', resolved.filterMode, resolved.filterInPoints);
+          const outT = fOutNorm > 0.52 ? (fOutNorm - 0.5) / 0.5 : 0;
+          const inT = fInNorm > 0.52 ? (fInNorm - 0.5) / 0.5 : 0;
+          // Above 0.5: narrow HP+LP passband isolates vocal presence while cutting bass & highs
+          hpA.frequency.linearRampToValueAtTime(outT > 0 ? 220 + outT * 240 : 20, t);
+          lpA.frequency.linearRampToValueAtTime(outT > 0 ? 4800 - outT * 1500 : 20000, t);
+          hpB.frequency.linearRampToValueAtTime(inT > 0 ? 220 + inT * 240 : 20, t);
+          lpB.frequency.linearRampToValueAtTime(inT > 0 ? 4800 - inT * 1500 : 20000, t);
+          // Below 0.5: peaking mid-cut dips vocal band leaving backing music intact
           const mapOut = mixFilterNormToBiquad(fOutNorm);
           const mapIn = mixFilterNormToBiquad(fInNorm);
-          hpA.frequency.linearRampToValueAtTime(mapOut.type === 'highpass' ? mapOut.freqHz : 20, t);
-          lpA.frequency.linearRampToValueAtTime(mapOut.type === 'lowpass' ? mapOut.freqHz : 20000, t);
-          hpB.frequency.linearRampToValueAtTime(mapIn.type === 'highpass' ? mapIn.freqHz : 20, t);
-          lpB.frequency.linearRampToValueAtTime(mapIn.type === 'lowpass' ? mapIn.freqHz : 20000, t);
+          vocalCutA.gain.linearRampToValueAtTime(mapOut.type === 'peaking' ? mapOut.gainDb : 0, t);
+          vocalCutB.gain.linearRampToValueAtTime(mapIn.type === 'peaking' ? mapIn.gainDb : 0, t);
         }
       }
 
       if (resolved.filterMode !== 'none') {
-        const fIn0 = mixFilterNormToBiquad(
-          evalMixFilterNorm(0, 'incoming', resolved.filterMode, resolved.filterInPoints)
-        );
-        hpB.frequency.setValueAtTime(fIn0.type === 'highpass' ? fIn0.freqHz : 20, overlapStartCtx);
-        lpB.frequency.setValueAtTime(fIn0.type === 'lowpass' ? fIn0.freqHz : 20000, overlapStartCtx);
+        const fIn0Norm = evalMixFilterNorm(0, 'incoming', resolved.filterMode, resolved.filterInPoints);
+        const fIn0 = mixFilterNormToBiquad(fIn0Norm);
+        const in0T = fIn0Norm > 0.52 ? (fIn0Norm - 0.5) / 0.5 : 0;
+        hpB.frequency.setValueAtTime(in0T > 0 ? 220 + in0T * 240 : 20, overlapStartCtx);
+        lpB.frequency.setValueAtTime(in0T > 0 ? 4800 - in0T * 1500 : 20000, overlapStartCtx);
+        vocalCutB.gain.setValueAtTime(fIn0.type === 'peaking' ? fIn0.gainDb : 0, overlapStartCtx);
       }
 
       const startPosA = Math.max(0, overlapStartInA - preRollSec);
@@ -1231,11 +1250,11 @@ export function MixTransitionPanel({
           monochrome={monochromeArtwork}
         />
         <div className="min-w-0 flex items-baseline gap-1.5 truncate">
-          <span className="text-[14px] font-semibold text-white truncate">{track.title}</span>
-          <span aria-hidden="true" className="text-zinc-500 shrink-0">
+          <span className="text-xs font-semibold text-white truncate">{track.title}</span>
+          <span aria-hidden="true" className="text-zinc-500 text-[11px] shrink-0">
             ·
           </span>
-          <span className="text-[13px] text-zinc-400 truncate">{track.artist}</span>
+          <span className="text-[11px] text-zinc-400 truncate">{track.artist}</span>
         </div>
       </div>
 
@@ -1243,13 +1262,13 @@ export function MixTransitionPanel({
         type="button"
         onClick={() => setEditingMetaFor((cur) => (cur === which ? null : which))}
         title="Click to edit BPM & musical key"
-        className="flex items-center gap-2 shrink-0 cursor-pointer group"
+        className="flex items-center gap-1.5 shrink-0 cursor-pointer group"
       >
-        <span className="text-[13px] font-medium text-zinc-300 group-hover:text-white tabular-nums transition-colors">
+        <span className="text-[11px] font-medium text-zinc-300 group-hover:text-white tabular-nums transition-colors">
           {meta?.bpm ? `${meta.bpm} BPM` : '— BPM'}
         </span>
         <span
-          className={`inline-flex items-center justify-center min-w-[30px] h-[22px] px-1.5 rounded-[5px] text-[12px] font-bold tabular-nums leading-none ${
+          className={`inline-flex items-center justify-center min-w-[26px] h-[20px] px-1.5 rounded-[5px] text-[10px] font-bold tabular-nums leading-none ${
             meta?.camelot
               ? 'bg-[#2EE6C5] text-black'
               : 'bg-white/10 text-zinc-400 group-hover:text-white'
@@ -1579,7 +1598,7 @@ export function MixTransitionPanel({
             type="button"
             onClick={handleCycleBars}
             title={`Transition length: ${resolved.durationSec}s (tap to switch 4 / 8 / 16 bars)`}
-            className="absolute left-1/2 bottom-0 -translate-x-1/2 px-4 py-1.5 rounded-full bg-[#2A2A2A] hover:bg-[#383838] active:scale-95 border border-white/[0.08] text-[13px] font-semibold text-white shadow-md z-20 whitespace-nowrap cursor-pointer transition-all"
+            className="absolute left-1/2 bottom-0 -translate-x-1/2 px-3.5 py-1 rounded-full bg-[#2A2A2A] hover:bg-[#383838] active:scale-95 border border-white/[0.08] text-xs font-medium text-white shadow-md z-20 whitespace-nowrap cursor-pointer transition-all"
           >
             {barsLabel}
           </button>
@@ -1597,7 +1616,7 @@ export function MixTransitionPanel({
         {/* Divider with Centered "Presets" */}
         <div className="flex items-center gap-3 px-4 pt-1">
           <div className="h-px flex-1 bg-white/10" />
-          <span className="text-[12px] font-medium text-zinc-400">Presets</span>
+          <span className="text-[11px] font-medium text-zinc-400">Presets</span>
           <div className="h-px flex-1 bg-white/10" />
         </div>
 
@@ -1610,13 +1629,13 @@ export function MixTransitionPanel({
                 key={preset.id}
                 type="button"
                 onClick={() => handleSelectPreset(preset.id)}
-                className={`shrink-0 h-10 px-4 rounded-xl text-[13px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
+                className={`shrink-0 h-8 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                   active
                     ? 'bg-white text-black'
                     : 'bg-[#1D1D1D] text-zinc-200 hover:bg-[#2A2A2A]'
                 }`}
               >
-                {preset.id === 'auto' && <Sparkles className="w-3.5 h-3.5" />}
+                {preset.id === 'auto' && <Sparkles className="w-3 h-3" />}
                 <span>{preset.label}</span>
               </button>
             );
@@ -1630,16 +1649,16 @@ export function MixTransitionPanel({
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'volume' ? null : 'volume'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-4 rounded-full bg-[#38BDF8]" />
-                <span className="text-[14px] font-semibold text-white">Volume</span>
+                <span className="w-[3px] h-3.5 rounded-full bg-[#38BDF8]" />
+                <span className="text-xs font-medium text-white">Volume</span>
               </div>
-              <div className="flex items-center gap-1.5 text-[13px] text-zinc-400">
+              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
                 <span>{volumeLabel(resolved.volumeMode)}</span>
                 <ChevronDown
-                  className={`w-4 h-4 transition-transform ${
+                  className={`w-3.5 h-3.5 transition-transform ${
                     openMenu === 'volume' ? 'rotate-180' : ''
                   }`}
                 />
@@ -1650,7 +1669,7 @@ export function MixTransitionPanel({
               <div
                 role="menu"
                 aria-label="Volume transition curve"
-                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
               >
                 {MIX_VOLUME_OPTIONS.map((opt) => {
                   const active = resolved.volumeMode === opt.id;
@@ -1661,12 +1680,12 @@ export function MixTransitionPanel({
                       aria-checked={active}
                       type="button"
                       onClick={() => handleSelectVolumeMode(opt.id)}
-                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
                         active ? 'text-[#1ED760]' : 'text-white'
                       }`}
                     >
                       <span>{opt.label}</span>
-                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
+                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
                     </button>
                   );
                 })}
@@ -1679,16 +1698,16 @@ export function MixTransitionPanel({
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'eq' ? null : 'eq'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-4 rounded-full bg-[#FACC15]" />
-                <span className="text-[14px] font-semibold text-white">EQ</span>
+                <span className="w-[3px] h-3.5 rounded-full bg-[#FACC15]" />
+                <span className="text-xs font-medium text-white">EQ</span>
               </div>
-              <div className="flex items-center gap-1.5 text-[13px] text-zinc-400">
+              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
                 <span>{eqLabel(resolved.eqMode)}</span>
                 <ChevronDown
-                  className={`w-4 h-4 transition-transform ${
+                  className={`w-3.5 h-3.5 transition-transform ${
                     openMenu === 'eq' ? 'rotate-180' : ''
                   }`}
                 />
@@ -1699,7 +1718,7 @@ export function MixTransitionPanel({
               <div
                 role="menu"
                 aria-label="EQ transition mode"
-                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
               >
                 {MIX_EQ_OPTIONS.map((opt) => {
                   const active = resolved.eqMode === opt.id;
@@ -1710,12 +1729,12 @@ export function MixTransitionPanel({
                       aria-checked={active}
                       type="button"
                       onClick={() => handleSelectEqMode(opt.id as MixEqMode)}
-                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
                         active ? 'text-[#1ED760]' : 'text-white'
                       }`}
                     >
                       <span>{opt.label}</span>
-                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
+                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
                     </button>
                   );
                 })}
@@ -1723,21 +1742,22 @@ export function MixTransitionPanel({
             )}
           </div>
 
-          {/* Filter Row + Floating Dropdown */}
+          {/* Filter Row + Floating Dropdown (Separates music from vocals) */}
           <div className="relative">
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'filter' ? null : 'filter'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
             >
               <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-4 rounded-full bg-[#E855A0]" />
-                <span className="text-[14px] font-semibold text-white">Filter</span>
+                <span className="w-[3px] h-3.5 rounded-full bg-[#E855A0]" />
+                <span className="text-xs font-medium text-white">Filter</span>
+                <span className="text-[11px] text-zinc-500">Vocals / music</span>
               </div>
-              <div className="flex items-center gap-1.5 text-[13px] text-zinc-400">
+              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
                 <span>{filterLabel(resolved.filterMode)}</span>
                 <ChevronDown
-                  className={`w-4 h-4 transition-transform ${
+                  className={`w-3.5 h-3.5 transition-transform ${
                     openMenu === 'filter' ? 'rotate-180' : ''
                   }`}
                 />
@@ -1747,8 +1767,8 @@ export function MixTransitionPanel({
             {openMenu === 'filter' && (
               <div
                 role="menu"
-                aria-label="Filter transition mode"
-                className="absolute right-0 bottom-[calc(100%+6px)] z-30 min-w-[200px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1.5"
+                aria-label="Vocal and music filter mode"
+                className="absolute right-0 bottom-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
               >
                 {MIX_FILTER_OPTIONS.map((opt) => {
                   const active = resolved.filterMode === opt.id;
@@ -1759,12 +1779,12 @@ export function MixTransitionPanel({
                       aria-checked={active}
                       type="button"
                       onClick={() => handleSelectFilterMode(opt.id as MixFilterMode)}
-                      className={`w-full px-4 py-2.5 flex items-center justify-between gap-4 text-[13px] font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
                         active ? 'text-[#1ED760]' : 'text-white'
                       }`}
                     >
                       <span>{opt.label}</span>
-                      {active && <Check className="w-4 h-4 text-[#1ED760] shrink-0" />}
+                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
                     </button>
                   );
                 })}
@@ -1773,9 +1793,9 @@ export function MixTransitionPanel({
           </div>
 
           {/* Beatmatching Toggle Row */}
-          <div className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-3 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="text-[14px] font-semibold text-white">Beatmatching</span>
+          <div className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-xs font-medium text-white">Beatmatching</span>
               {resolved.beatmatch && (
                 <span className="text-[11px] text-zinc-400 tabular-nums truncate">
                   {hasBothBpms

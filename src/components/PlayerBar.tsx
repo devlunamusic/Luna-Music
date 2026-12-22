@@ -34,7 +34,6 @@ import { ArtworkImage } from './ArtworkImage';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtistLinks, getPrimaryArtistName } from './ArtistLinks';
 import { MarqueeText } from './MarqueeText';
-import { MiniplayerSkaters } from './MiniplayerSkaters';
 
 interface PlayerBarProps {
   currentTrack: Track | null;
@@ -257,9 +256,6 @@ export function PlayerBar({
         currentTrack && allowFullplayer ? 'cursor-pointer hover:bg-[var(--luna-surface-hover)]' : ''
       }`}
     >
-      {/* Hockey Skaters Overlay (no frozen border/frost, steady entrance/exit from corners) */}
-      <MiniplayerSkaters isStopped={!isPlaying && !isBuffering} />
-
       {/* Left: Cover + Auto-Marquee Title/Artist + Inline Heart */}
       <div className="relative flex items-center gap-3 min-w-0">
         {currentTrack ? (

@@ -151,8 +151,8 @@ export const MIX_EQ_OPTIONS: Array<{ id: MixEqMode; label: string }> = [
 export const MIX_FILTER_OPTIONS: Array<{ id: MixFilterMode; label: string }> = [
   { id: 'custom', label: 'Custom' },
   { id: 'none', label: 'None' },
-  { id: 'highpass_sweep', label: 'High-pass sweep' },
-  { id: 'lowpass_dip', label: 'Low-pass dip' },
+  { id: 'highpass_sweep', label: 'Isolate vocals' },
+  { id: 'lowpass_dip', label: 'Music only' },
 ];
 
 export const MIX_PRESETS: MixPresetMeta[] = [
@@ -415,26 +415,38 @@ export function evalMixFilterNorm(
   return dir === 'outgoing' ? 0.5 - x * 0.36 : 0.14 + Math.pow(x, 0.85) * 0.36;
 }
 
+/**
+ * Bipolar vocal / music filter norm:
+ * 0.5 = neutral / bypass (full track: music + vocals)
+ * 0.5..1.0 = isolate vocals (filters out bass & music instruments around vocal band)
+ * 0.0..0.5 = music only (cuts vocal presence band while keeping backing instruments)
+ */
 export function mixFilterNormToBiquad(norm: number): {
   type: BiquadFilterType;
   freqHz: number;
+  Q: number;
+  gainDb: number;
 } {
   const n = Math.max(0, Math.min(1, norm));
   if (n > 0.52) {
     const t = (n - 0.5) / 0.5;
     return {
-      type: 'highpass',
-      freqHz: 20 * Math.pow(3200 / 20, Math.pow(t, 1.35)),
+      type: 'bandpass',
+      freqHz: 1100 + t * 400,
+      Q: 0.5 + t * 1.5,
+      gainDb: 0,
     };
   }
   if (n < 0.48) {
-    const t = n / 0.5;
+    const t = n / 0.5; // 0 = max vocal cut, 1 = neutral
     return {
-      type: 'lowpass',
-      freqHz: 320 * Math.pow(20000 / 320, Math.pow(t, 1.15)),
+      type: 'peaking',
+      freqHz: 1250,
+      Q: 0.85,
+      gainDb: -16 * (1 - t),
     };
   }
-  return { type: 'highpass', freqHz: 20 };
+  return { type: 'allpass', freqHz: 1000, Q: 0.7, gainDb: 0 };
 }
 
 export function formatBarsLabel(

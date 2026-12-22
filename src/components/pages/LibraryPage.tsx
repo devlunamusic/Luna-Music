@@ -5,6 +5,7 @@ import {
   Download,
   Heart,
   Library,
+  ListMusic,
   ListPlus,
   Lock,
   MoreVertical,
@@ -30,7 +31,6 @@ import {
 import { formatBytes } from '../../utils/format';
 import { ArtistAvatar } from '../ArtistAvatar';
 import { ArtworkImage } from '../ArtworkImage';
-import { PlaylistArtwork } from '../PlaylistArtwork';
 
 interface LibraryPageProps {
   likedEntries: LikedTrackEntry[];
@@ -50,7 +50,7 @@ interface LibraryPageProps {
   onAddToQueue: (tracks: Track[]) => void;
   onNavigate: (page: PageId) => void;
   onOpenSearch: () => void;
-  onSelectPlaylist: (playlistId: string) => void;
+  onSelectPlaylist: (playlistId: string | null) => void;
   onOpenRemotePlaylist?: (playlist: PlaylistSummary) => void;
   onOpenArtist?: (artist: { id?: string; name: string }) => void;
   onRemoveFromRecent?: (trackId: string) => void;
@@ -161,23 +161,26 @@ export function LibraryPage({
     return out;
   }, [downloadedTracks, likedTracks, recentTracks, userPlaylists]);
 
-  const filteredPlaylists = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    const list = userPlaylists.filter((pl) =>
-      q
-        ? pl.name.toLowerCase().includes(q) || pl.description.toLowerCase().includes(q)
-        : true
-    );
-    if (sortMode === 'title') {
-      return [...list].sort((a, b) => a.name.localeCompare(b.name));
-    }
-    if (sortMode === 'artist') {
-      return [...list].sort((a, b) => b.tracks.length - a.tracks.length);
-    }
-    return list;
-  }, [filterText, sortMode, userPlaylists]);
+  const visiblePlaylists = useMemo(
+    () => (isLoggedIn ? userPlaylists : []),
+    [isLoggedIn, userPlaylists]
+  );
 
-  const displayedPlaylistCount = userPlaylists.length;
+  const displayedPlaylistCount = visiblePlaylists.length;
+
+  const allPlaylistTracks = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const pl of visiblePlaylists) {
+      for (const t of pl.tracks) {
+        if (!seen.has(t.id)) {
+          seen.add(t.id);
+          out.push(t);
+        }
+      }
+    }
+    return out;
+  }, [visiblePlaylists]);
 
   const filteredRecentTracks = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -234,6 +237,8 @@ export function LibraryPage({
     !filterText.trim() || 'liked songs'.includes(filterText.trim().toLowerCase());
   const showDownloadsRow =
     !filterText.trim() || 'downloads'.includes(filterText.trim().toLowerCase());
+  const showPlaylistsRow =
+    !filterText.trim() || 'playlists'.includes(filterText.trim().toLowerCase());
 
   return (
     <div className="relative h-full overflow-hidden">
@@ -282,23 +287,7 @@ export function LibraryPage({
           </section>
 
           {/* Action Toolbar */}
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            {subscribedArtists.length > 0 && (
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const el = document.getElementById('subscribed-artists-section');
-                    el?.scrollIntoView({ behavior: 'smooth' });
-                  }}
-                  className="h-9 px-3.5 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  <UserIcon className="w-3.5 h-3.5" />
-                  <span>Artists ({subscribedArtists.length})</span>
-                </button>
-              </div>
-            )}
-
+          <div className="flex items-center justify-end gap-3 flex-wrap">
             <div className="flex items-center gap-2">
               <div className="relative w-48 sm:w-60">
                 <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -335,7 +324,7 @@ export function LibraryPage({
           </div>
 
           {/* Collections Container matching LikedPage & PlaylistsPage */}
-          {(showLikedRow || showDownloadsRow || filteredPlaylists.length > 0) && (
+          {(showLikedRow || showDownloadsRow || showPlaylistsRow) && (
             <section className="flex flex-col gap-2">
               <div className="flex items-center justify-between px-1">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -343,7 +332,10 @@ export function LibraryPage({
                 </h2>
                 <button
                   type="button"
-                  onClick={() => onNavigate('playlists')}
+                  onClick={() => {
+                    onSelectPlaylist(null);
+                    onNavigate('playlists');
+                  }}
                   className="text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
                 >
                   Manage playlists
@@ -467,84 +459,40 @@ export function LibraryPage({
                   </div>
                 )}
 
-                {filteredPlaylists.map((pl) => {
-                  const isPlPlaying =
-                    isPlaying && pl.tracks.some((t) => t.id === currentTrackId);
-                  const durLabel = formatTracksDuration(pl.tracks);
-
-                  return (
-                    <div
-                      key={pl.id}
-                      className={`group relative flex items-center gap-3.5 px-3 py-2 rounded-lg transition-colors duration-150 ${
-                        isPlPlaying ? 'bg-white/[0.1]' : 'hover:bg-white/[0.06]'
-                      }`}
+                {showPlaylistsRow && (
+                  <div className="group relative flex items-center gap-3.5 px-3 py-2 rounded-lg transition-colors duration-150 hover:bg-white/[0.06]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSelectPlaylist(null);
+                        onNavigate('playlists');
+                      }}
+                      className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
                     >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectPlaylist(pl.id);
-                          onNavigate('playlists');
-                        }}
-                        className="flex items-center gap-3.5 min-w-0 flex-1 text-left cursor-pointer"
-                      >
-                        <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0">
-                          <PlaylistArtwork
-                            tracks={pl.tracks}
-                            fallbackSrc={pl.coverImage}
-                            alt={pl.name}
-                            className="w-10 h-10"
-                            monochrome={monochromeArtwork}
-                            iconClassName="w-4 h-4 text-white/75"
-                          />
-                          {pl.tracks.length > 0 && (
-                            <span
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                if (isPlPlaying) {
-                                  onTogglePlay();
-                                } else {
-                                  onPlayTrack(pl.tracks[0], pl.tracks);
-                                }
-                              }}
-                              className={`absolute inset-0 bg-black/55 flex items-center justify-center transition-opacity ${
-                                isPlPlaying ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
-                              }`}
-                            >
-                              {isPlPlaying ? (
-                                <Pause className="w-4 h-4 text-white" fill="currentColor" />
-                              ) : (
-                                <Play className="w-4 h-4 text-white ml-0.5" fill="currentColor" />
-                              )}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <p className="text-sm font-medium text-white truncate">{pl.name}</p>
-                            {pl.sourceType === 'youtube_import' && (
-                              <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-medium text-zinc-300 shrink-0">
-                                YouTube
-                              </span>
-                            )}
-                          </div>
-                          <p className="text-xs text-[#9E9E9E] truncate mt-0.5">
-                            {pl.description ||
-                              `${pl.tracks.length} ${pl.tracks.length === 1 ? 'track' : 'tracks'}`}
-                          </p>
-                        </div>
-                      </button>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono text-xs text-[#9E9E9E] tabular-nums hidden sm:inline">
-                          {pl.tracks.length} {pl.tracks.length === 1 ? 'track' : 'tracks'}
-                          {pl.tracks.length > 0 ? ` · ${durLabel}` : ''}
-                        </span>
-                        <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white transition-colors" />
+                      <div className="relative w-10 h-10 rounded-md overflow-hidden shrink-0 bg-gradient-to-br from-white/15 via-white/10 to-white/5 border border-white/[0.08] flex items-center justify-center">
+                        <ListMusic className="w-4 h-4 text-white/85" />
                       </div>
+
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium text-white truncate">Playlists</p>
+                        <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
+                          <span className="truncate">
+                            {isLoggedIn
+                              ? `${displayedPlaylistCount} ${displayedPlaylistCount === 1 ? 'playlist' : 'playlists'}`
+                              : 'Sign in to view playlists'}
+                          </span>
+                        </p>
+                      </div>
+                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-mono text-xs text-[#9E9E9E] tabular-nums hidden sm:inline">
+                        {formatTracksDuration(allPlaylistTracks)}
+                      </span>
+                      <ChevronRight className="w-4 h-4 text-zinc-500 group-hover:text-white transition-colors" />
                     </div>
-                  );
-                })}
+                  </div>
+                )}
               </div>
             </section>
           )}

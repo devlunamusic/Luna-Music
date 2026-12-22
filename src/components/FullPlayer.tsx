@@ -30,7 +30,15 @@ import {
   readCachedArtworkUrl,
   saveCachedTrackLyrics,
 } from '../lib/vaultBridge';
-import { getLyrics } from '../lib/apiClient';
+import { getLyrics, romanizeLyricsLines } from '../lib/apiClient';
+import {
+  getCachedRomanizedLines,
+  hasNonLatinScript,
+  loadRomanizePreference,
+  romanizeLineLocally,
+  saveCachedRomanizedLines,
+  saveRomanizePreference,
+} from '../utils/romanizeLyrics';
 import {
   closeAppWindow,
   minimizeAppWindow,
@@ -167,6 +175,12 @@ export function FullPlayer({
   const [offsetByTrack, setOffsetByTrack] = useState<Record<string, number>>({});
   const [ambientCachedSrc, setAmbientCachedSrc] = useState<string>('');
   const [ambientCandidateIdx, setAmbientCandidateIdx] = useState(0);
+  const [romanizeEnabled, setRomanizeEnabled] = useState<boolean>(() => loadRomanizePreference());
+  const [romanizedCacheEntry, setRomanizedCacheEntry] = useState<{
+    trackId: string;
+    lines: string[];
+  } | null>(null);
+  const [romanizing, setRomanizing] = useState(false);
 
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null);
   const lineRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -201,10 +215,63 @@ export function FullPlayer({
     return activeCandidate.plainLyrics.split(/\r?\n/);
   }, [activeCandidate, parsedSyncedLines.length]);
 
+  const sourceLyricLines = useMemo(() => {
+    if (parsedSyncedLines.length > 0) return parsedSyncedLines.map((l) => l.text);
+    return plainLines;
+  }, [parsedSyncedLines, plainLines]);
+
+  const hasNonLatinLyrics = useMemo(
+    () => hasNonLatinScript(sourceLyricLines),
+    [sourceLyricLines]
+  );
+
+  const displayedLyricLines = useMemo(() => {
+    if (!romanizeEnabled || !hasNonLatinLyrics) return sourceLyricLines;
+    if (
+      romanizedCacheEntry &&
+      romanizedCacheEntry.trackId === currentTrackId &&
+      romanizedCacheEntry.lines.length === sourceLyricLines.length
+    ) {
+      return romanizedCacheEntry.lines;
+    }
+    return sourceLyricLines.map(romanizeLineLocally);
+  }, [currentTrackId, hasNonLatinLyrics, romanizeEnabled, romanizedCacheEntry, sourceLyricLines]);
+
+  useEffect(() => {
+    if (!isOpen || !romanizeEnabled || !hasNonLatinLyrics || !currentTrackId || sourceLyricLines.length === 0) {
+      setRomanizing(false);
+      return;
+    }
+    const cached = getCachedRomanizedLines(currentTrackId, sourceLyricLines);
+    if (cached) {
+      setRomanizedCacheEntry({ trackId: currentTrackId, lines: cached });
+      setRomanizing(false);
+      return;
+    }
+    if (isOffline) {
+      setRomanizing(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setRomanizing(true);
+    const hint = currentTrack ? `${currentTrack.title} - ${currentTrack.artist}` : '';
+    void romanizeLyricsLines(sourceLyricLines, hint, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || !res) return;
+        saveCachedRomanizedLines(currentTrackId, sourceLyricLines, res);
+        setRomanizedCacheEntry({ trackId: currentTrackId, lines: res });
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRomanizing(false);
+      });
+
+    return () => controller.abort();
+  }, [currentTrack, currentTrackId, hasNonLatinLyrics, isOffline, isOpen, romanizeEnabled, sourceLyricLines]);
+
   const activeLineIndex = useMemo(() => {
     if (parsedSyncedLines.length === 0) return -1;
     const adjustedTime = currentTime + offsetSeconds;
-    if (adjustedTime < parsedSyncedLines[0].time) return 0;
     let active = -1;
     for (let i = 0; i < parsedSyncedLines.length; i++) {
       if (parsedSyncedLines[i].time <= adjustedTime + 0.15) {
@@ -400,7 +467,16 @@ export function FullPlayer({
   }, []);
 
   useEffect(() => {
-    if (!isOpen || activeLineIndex < 0) return;
+    if (!isOpen) return;
+    if (activeLineIndex < 0) {
+      if (scrollAnimRafRef.current != null) {
+        cancelAnimationFrame(scrollAnimRafRef.current);
+        scrollAnimRafRef.current = null;
+      }
+      const container = lyricsScrollRef.current;
+      if (container) container.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
     const line = parsedSyncedLines[activeLineIndex];
     if (!line) return;
     scrollToLine(line.id, true);
@@ -408,8 +484,12 @@ export function FullPlayer({
 
   useEffect(() => {
     if (!isOpen || parsedSyncedLines.length === 0) return;
-    const targetIdx = activeLineIndex >= 0 ? activeLineIndex : 0;
-    const line = parsedSyncedLines[targetIdx];
+    if (activeLineIndex < 0) {
+      const container = lyricsScrollRef.current;
+      if (container) container.scrollTop = 0;
+      return;
+    }
+    const line = parsedSyncedLines[activeLineIndex];
     if (line) {
       const timer = window.setTimeout(() => {
         scrollToLine(line.id, false);
@@ -599,6 +679,36 @@ export function FullPlayer({
                 <span className="text-sm leading-none">+</span>
               </button>
             </div>
+
+            {hasNonLatinLyrics && (
+              <>
+                <span className="w-px h-3.5 bg-white/15" aria-hidden="true" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRomanizeEnabled((prev) => {
+                      const next = !prev;
+                      saveRomanizePreference(next);
+                      return next;
+                    });
+                  }}
+                  title={
+                    romanizeEnabled
+                      ? 'Show original script lyrics'
+                      : 'Show English-letter pronunciation (romanized)'
+                  }
+                  aria-label="Toggle romanized lyrics"
+                  aria-pressed={romanizeEnabled}
+                  className={`h-6 px-2 rounded-md text-[11px] font-semibold tracking-tight transition-colors cursor-pointer whitespace-nowrap ${
+                    romanizeEnabled
+                      ? 'bg-white text-black'
+                      : 'text-white/75 hover:text-white hover:bg-white/10'
+                  } ${romanizing ? 'opacity-75 animate-pulse' : ''}`}
+                >
+                  Aa
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -956,7 +1066,7 @@ export function FullPlayer({
                   const isActive = idx === activeLineIndex;
                   const isJustPassed = activeLineIndex > 0 && idx === activeLineIndex - 1;
                   const isPast = activeLineIndex >= 0 && idx < activeLineIndex;
-                  const displayText = line.text || '♪';
+                  const displayText = displayedLyricLines[idx] || line.text || '♪';
 
                   return (
                     <button
@@ -992,7 +1102,7 @@ export function FullPlayer({
                     className="w-full text-center text-2xl lg:text-[26px] font-bold leading-[1.35] tracking-tight text-white/75"
                     style={{ fontFamily: 'var(--font-display)' }}
                   >
-                    {line.trim() || '♪'}
+                    {((displayedLyricLines[idx] ?? line) || '').trim() || '♪'}
                   </p>
                 ))}
               </div>

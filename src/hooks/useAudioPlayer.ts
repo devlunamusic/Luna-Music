@@ -145,6 +145,7 @@ declare global {
           events?: {
             onReady?: () => void;
             onStateChange?: (e: { data: number }) => void;
+            onPlaybackQualityChange?: (e: { data: string }) => void;
             onError?: (e?: { data?: number }) => void;
           };
         }
@@ -156,7 +157,11 @@ declare global {
 }
 
 interface YTPlayer {
-  loadVideoById: (idOrOpts: string | { videoId: string; startSeconds?: number }) => void;
+  loadVideoById: (
+    idOrOpts:
+      | string
+      | { videoId: string; startSeconds?: number; suggestedQuality?: string }
+  ) => void;
   playVideo: () => void;
   pauseVideo: () => void;
   stopVideo: () => void;
@@ -164,6 +169,10 @@ interface YTPlayer {
   setVolume: (vol: number) => void;
   unMute?: () => void;
   setPlaybackRate?: (rate: number) => void;
+  setPlaybackQuality?: (suggestedQuality: string) => void;
+  setPlaybackQualityRange?: (minQuality: string, maxQuality: string) => void;
+  getPlaybackQuality?: () => string;
+  getAvailableQualityLevels?: () => string[];
   getCurrentTime: () => number;
   getDuration: () => number;
   getPlayerState?: () => number;
@@ -729,6 +738,8 @@ export function useAudioPlayer(
     if (deck.highFilter) {
       try {
         deck.highFilter.type = 'highpass';
+        deck.highFilter.Q.value = 0.7;
+        deck.highFilter.gain.value = 0;
         if (ctx) deck.highFilter.frequency.setValueAtTime(20, ctx.currentTime);
         else deck.highFilter.frequency.value = 20;
       } catch {
@@ -762,12 +773,16 @@ export function useAudioPlayer(
 
       let filterType: BiquadFilterType = 'highpass';
       let filterFreqHz = 20;
+      let filterQ = 0.7;
+      let filterGainDb = 0;
 
       if (filterMode !== 'none') {
         const fNorm = evalMixFilterNorm(p, role, filterMode, filterPoints);
         const mapped = mixFilterNormToBiquad(fNorm);
         filterType = mapped.type;
         filterFreqHz = mapped.freqHz;
+        filterQ = mapped.Q;
+        filterGainDb = mapped.gainDb;
       } else if (eqMode === 'three_band_fade' && role === 'outgoing') {
         filterType = 'highpass';
         filterFreqHz = 20 + 110 * p;
@@ -778,9 +793,13 @@ export function useAudioPlayer(
         if (ctx) {
           deck.lowFilter.gain.setTargetAtTime(lowGainDb, ctx.currentTime, 0.03);
           deck.highFilter.frequency.setTargetAtTime(filterFreqHz, ctx.currentTime, 0.03);
+          deck.highFilter.Q.setTargetAtTime(filterQ, ctx.currentTime, 0.03);
+          deck.highFilter.gain.setTargetAtTime(filterGainDb, ctx.currentTime, 0.03);
         } else {
           deck.lowFilter.gain.value = lowGainDb;
           deck.highFilter.frequency.value = filterFreqHz;
+          deck.highFilter.Q.value = filterQ;
+          deck.highFilter.gain.value = filterGainDb;
         }
       } catch {
         // ignore audio param failures
@@ -1459,7 +1478,8 @@ export function useAudioPlayer(
             const blobRes = await getStreamAudioBlob(
               audioTrackId,
               settingsRef.current.instancePreset,
-              forceFallback
+              forceFallback,
+              settingsRef.current.audioQuality || 'balanced'
             );
             if (!isStillValid()) return false;
             if (!blobRes.ok || !blobRes.buffer || !isValidAudioPayload(new Uint8Array(blobRes.buffer))) {
@@ -1512,7 +1532,7 @@ export function useAudioPlayer(
         const info = await getStreamInfo(
           cachedAudioId,
           settingsRef.current.instancePreset,
-          settingsRef.current.audioQuality || 'best',
+          settingsRef.current.audioQuality || 'balanced',
           false,
           {
             title: nextTrackObj.title,
@@ -1724,10 +1744,49 @@ export function useAudioPlayer(
           };
           const initTimeout = window.setTimeout(finishInit, 6000);
 
+          const preferredYtQuality = 'tiny';
+          const qualityOrder = ['tiny', 'small', 'medium', 'large', 'hd720', 'hd1080', 'hd1440', 'hd2160', 'highres'];
+          const resolveLowestQuality = (p: YTPlayer | null | undefined): string => {
+            try {
+              const levels = p?.getAvailableQualityLevels?.() || [];
+              const known = levels.filter((l) => qualityOrder.includes(l));
+              if (known.length > 0) {
+                known.sort((a, b) => qualityOrder.indexOf(a) - qualityOrder.indexOf(b));
+                return known[0];
+              }
+            } catch {
+              // ignore
+            }
+            return preferredYtQuality;
+          };
+          const applyLowestYtQuality = (p: YTPlayer | null | undefined) => {
+            if (!p) return;
+            const target = resolveLowestQuality(p);
+            try {
+              p.setPlaybackQualityRange?.('tiny', target);
+            } catch {
+              // ignore
+            }
+            try {
+              p.setPlaybackQuality?.(target);
+            } catch {
+              // ignore
+            }
+          };
+          const enforceLowestYtQualitySoon = (p: YTPlayer | null | undefined) => {
+            applyLowestYtQuality(p);
+            window.setTimeout(() => {
+              if (activeEngineRef.current === 'yt') applyLowestYtQuality(p);
+            }, 250);
+            window.setTimeout(() => {
+              if (activeEngineRef.current === 'yt') applyLowestYtQuality(p);
+            }, 1000);
+          };
+
           ytPlayerRef.current = new window.YT!.Player(mountEl, {
             host: embedHost,
-            height: '100%',
-            width: '100%',
+            height: '8',
+            width: '8',
             videoId,
             playerVars: {
               autoplay: 1,
@@ -1738,6 +1797,7 @@ export function useAudioPlayer(
               rel: 0,
               playsinline: 1,
               enablejsapi: 1,
+              vq: preferredYtQuality,
               ...(initialSeek > 0 ? { start: Math.floor(initialSeek) } : {}),
               ...(allowOriginParam
                 ? { origin: window.location.origin, widget_referrer: window.location.href }
@@ -1762,13 +1822,16 @@ export function useAudioPlayer(
                 }
                 ytPlayerRef.current?.unMute?.();
                 startYtFadeIn();
+                applyLowestYtQuality(ytPlayerRef.current);
                 ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
                 if (pendingYtVideoIdRef.current !== videoId) {
                   const targetId = pendingYtVideoIdRef.current;
                   const targetSeek = pendingYtSeekRef.current;
-                  ytPlayerRef.current?.loadVideoById?.(
-                    targetSeek > 0 ? { videoId: targetId, startSeconds: targetSeek } : targetId
-                  );
+                  ytPlayerRef.current?.loadVideoById?.({
+                    videoId: targetId,
+                    ...(targetSeek > 0 ? { startSeconds: targetSeek } : {}),
+                    suggestedQuality: preferredYtQuality,
+                  });
                 }
                 ytPlayerRef.current?.playVideo?.();
                 armYtWatchdog();
@@ -1791,6 +1854,7 @@ export function useAudioPlayer(
                 if (ev.data === st.PLAYING) {
                   clearYtWatchdog();
                   ytBufferingSinceRef.current = null;
+                  enforceLowestYtQualitySoon(ytPlayerRef.current);
                   ytPlayerRef.current?.setPlaybackRate?.(playbackRateRef.current);
                   if (pendingYtSeekRef.current > 0) {
                     const seekSec = pendingYtSeekRef.current;
@@ -1812,6 +1876,7 @@ export function useAudioPlayer(
                   ytBufferingSinceRef.current = null;
                   setIsPlaying(false);
                 } else if (ev.data === st.BUFFERING) {
+                  applyLowestYtQuality(ytPlayerRef.current);
                   if (!ytBufferingSinceRef.current) {
                     ytBufferingSinceRef.current = Date.now();
                   }
@@ -1823,6 +1888,12 @@ export function useAudioPlayer(
                   clearYtWatchdog();
                   ytBufferingSinceRef.current = null;
                   handleEndedRef.current();
+                }
+              },
+              onPlaybackQualityChange: (ev) => {
+                const target = resolveLowestQuality(ytPlayerRef.current);
+                if (ev?.data && ev.data !== target) {
+                  applyLowestYtQuality(ytPlayerRef.current);
                 }
               },
               onError: (ev) => {
@@ -1857,16 +1928,51 @@ export function useAudioPlayer(
         if (seq !== playSeqRef.current || activeEngineRef.current !== 'yt') return;
         const startSec = initialSeekSeconds > 0 ? initialSeekSeconds : 0;
         pendingYtSeekRef.current = startSec;
+        const preferredYtQuality = 'tiny';
+        const qualityOrder = ['tiny', 'small', 'medium', 'large', 'hd720', 'hd1080', 'hd1440', 'hd2160', 'highres'];
+        const applyLowestYtQuality = (p: YTPlayer | null | undefined) => {
+          if (!p) return;
+          let target = preferredYtQuality;
+          try {
+            const levels = p.getAvailableQualityLevels?.() || [];
+            const known = levels.filter((l) => qualityOrder.includes(l));
+            if (known.length > 0) {
+              known.sort((a, b) => qualityOrder.indexOf(a) - qualityOrder.indexOf(b));
+              target = known[0];
+            }
+          } catch {
+            // ignore
+          }
+          try {
+            p.setPlaybackQualityRange?.('tiny', target);
+          } catch {
+            // ignore
+          }
+          try {
+            p.setPlaybackQuality?.(target);
+          } catch {
+            // ignore
+          }
+        };
         if (ytReadyRef.current && typeof ytPlayerRef.current?.loadVideoById === 'function') {
           ytPlayerRef.current.unMute?.();
           startYtFadeIn();
-          ytPlayerRef.current.loadVideoById(
-            startSec > 0 ? { videoId, startSeconds: startSec } : videoId
-          );
+          ytPlayerRef.current.loadVideoById({
+            videoId,
+            ...(startSec > 0 ? { startSeconds: startSec } : {}),
+            suggestedQuality: preferredYtQuality,
+          });
+          applyLowestYtQuality(ytPlayerRef.current);
           ytPlayerRef.current.setPlaybackRate?.(playbackRateRef.current);
           if (typeof ytPlayerRef.current.playVideo === 'function') {
             ytPlayerRef.current.playVideo();
           }
+          window.setTimeout(() => {
+            if (activeEngineRef.current === 'yt') applyLowestYtQuality(ytPlayerRef.current);
+          }, 250);
+          window.setTimeout(() => {
+            if (activeEngineRef.current === 'yt') applyLowestYtQuality(ytPlayerRef.current);
+          }, 1000);
           armYtWatchdog();
         } else {
           pendingYtVideoIdRef.current = videoId;
@@ -1877,11 +1983,17 @@ export function useAudioPlayer(
                 window.clearInterval(checkTimer);
                 ytPlayerRef.current.unMute?.();
                 startYtFadeIn();
-                ytPlayerRef.current.loadVideoById(
-                  startSec > 0 ? { videoId, startSeconds: startSec } : videoId
-                );
+                ytPlayerRef.current.loadVideoById({
+                  videoId,
+                  ...(startSec > 0 ? { startSeconds: startSec } : {}),
+                  suggestedQuality: preferredYtQuality,
+                });
+                applyLowestYtQuality(ytPlayerRef.current);
                 ytPlayerRef.current.setPlaybackRate?.(playbackRateRef.current);
                 ytPlayerRef.current.playVideo?.();
+                window.setTimeout(() => {
+                  if (activeEngineRef.current === 'yt') applyLowestYtQuality(ytPlayerRef.current);
+                }, 250);
                 armYtWatchdog();
                 resolve();
               }
@@ -2087,7 +2199,7 @@ export function useAudioPlayer(
             const blobRes = await fetchNativeStreamBlob(
               targetVideoId,
               settingsRef.current.instancePreset,
-              settingsRef.current.audioQuality || 'best',
+              settingsRef.current.audioQuality || 'balanced',
               forceFb,
               {
                 title: track.title,
@@ -2120,7 +2232,8 @@ export function useAudioPlayer(
           const blobRes = await getStreamAudioBlob(
             targetVideoId,
             settingsRef.current.instancePreset,
-            forceFb
+            forceFb,
+            settingsRef.current.audioQuality || 'balanced'
           );
           if (seq !== playSeqRef.current) return true;
           if (blobRes.ok && blobRes.buffer) {
@@ -2149,7 +2262,7 @@ export function useAudioPlayer(
             const nativeFallback = await resolveNativeStreamInfo(
               targetVideoId,
               settingsRef.current.instancePreset,
-              settingsRef.current.audioQuality || 'best',
+              settingsRef.current.audioQuality || 'balanced',
               forceFb,
               {
                 title: track.title,
@@ -2178,7 +2291,7 @@ export function useAudioPlayer(
             const streamFallback = await getStreamInfo(
               targetVideoId,
               settingsRef.current.instancePreset,
-              settingsRef.current.audioQuality || 'best',
+              settingsRef.current.audioQuality || 'balanced',
               forceFb,
               {
                 title: track.title,
@@ -2649,7 +2762,7 @@ export function useAudioPlayer(
               const streamInfo = await getStreamInfo(
                 resolvedId,
                 settingsRef.current.instancePreset,
-                settingsRef.current.audioQuality || 'best',
+                settingsRef.current.audioQuality || 'balanced',
                 false,
                 {
                   title: resolvedTrackObj.title,
@@ -2689,7 +2802,7 @@ export function useAudioPlayer(
           : await getStreamInfo(
               playVideoId,
               settingsRef.current.instancePreset,
-              settingsRef.current.audioQuality || 'best',
+              settingsRef.current.audioQuality || 'balanced',
               false,
               {
                 title: resolvedTrack.title,
@@ -3272,9 +3385,9 @@ export function useAudioPlayer(
           !shuffleRef.current
         ) {
           const preloadLeadSec = autoMixOn
-            ? Math.max(28, fadeSec + 12)
-            : 25;
-          if (dur <= 35 || dur - cur <= preloadLeadSec) {
+            ? Math.max(20, fadeSec + 10)
+            : 12;
+          if (dur > 0 && dur - cur <= preloadLeadSec) {
             const bgPre = preloadedRef.current;
             const bgNextTrack = queueRef.current[nextIdx];
             const bgReady = Boolean(
@@ -3592,20 +3705,6 @@ export function useAudioPlayer(
       const existing = new Set(prev.map((t) => t.id));
       const fresh = tracksToAdd.filter((t) => !existing.has(t.id));
       if (fresh.length === 0) return prev;
-      if (!isOfflineRef.current && fresh[0]?.id) {
-        const targetTrack = fresh[0];
-        const preset = settingsRef.current.instancePreset;
-        const quality = settingsRef.current.audioQuality || 'best';
-        window.setTimeout(() => {
-          if (!isOfflineRef.current) {
-            prewarmStreamInfo(targetTrack.id, preset, quality, {
-              title: targetTrack.title,
-              artist: targetTrack.artist,
-              isAudio: targetTrack.isAudio,
-            });
-          }
-        }, 200);
-      }
       return [...prev, ...fresh];
     });
   }, []);
@@ -4189,12 +4288,23 @@ export function useAudioPlayer(
       return;
     }
     try {
+      let mediaArt = currentTrack.thumbnail || '';
+      if (mediaArt.includes('googleusercontent.com') || mediaArt.includes('ggpht.com')) {
+        mediaArt = mediaArt.includes('=')
+          ? mediaArt.replace(/=[^/?#]+(?:[?#].*)?$/, '=w256-h256-l80-rj')
+          : `${mediaArt}=w256-h256-l80-rj`;
+      } else {
+        const ytMatch = mediaArt.match(/ytimg\.com\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
+        if (ytMatch?.[1]) {
+          mediaArt = `https://i.ytimg.com/vi/${ytMatch[1]}/mqdefault.jpg`;
+        }
+      }
       navigator.mediaSession.metadata = new MediaMetadata({
         title: currentTrack.title,
         artist: currentTrack.artist,
         album: currentTrack.album || 'Luna Music',
-        artwork: currentTrack.thumbnail
-          ? [{ src: currentTrack.thumbnail, sizes: '512x512', type: 'image/jpeg' }]
+        artwork: mediaArt
+          ? [{ src: mediaArt, sizes: '256x256', type: 'image/jpeg' }]
           : [],
       });
     } catch {

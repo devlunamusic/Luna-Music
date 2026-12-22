@@ -186,11 +186,11 @@ export function SettingsPage({
   onRefreshStats,
   onVerifyVault: _onVerifyVault,
   onPurgeCache,
-  onRemoveDownloads,
+  onRemoveDownloads: _onRemoveDownloads,
   user,
   isCloudSynced,
   likedCount: _likedCount,
-  downloadedCount,
+  downloadedCount: _downloadedCount,
   playlistsCount: _playlistsCount,
   onOpenAuth,
   onSignOut,
@@ -216,7 +216,6 @@ export function SettingsPage({
   const [confirmReset, setConfirmReset] = useState(false);
   const [accountNotice, setAccountNotice] = useState<string | null>(null);
   const [accountBusy, setAccountBusy] = useState(false);
-  const [avatarFailed, setAvatarFailed] = useState(false);
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
@@ -253,13 +252,9 @@ export function SettingsPage({
   const handleRemoveDownloads = async () => {
     setRemovingDownloads(true);
     try {
-      if (onRemoveDownloads) {
-        await onRemoveDownloads();
-      } else {
-        await onPurgeCache();
-      }
+      await onPurgeCache();
       setConfirmRemoveDownloads(false);
-      setVerifyResult('All downloaded songs removed from this device.');
+      setVerifyResult('All cached data and downloads removed from this device.');
       onRefreshStats();
     } finally {
       setRemovingDownloads(false);
@@ -303,12 +298,10 @@ export function SettingsPage({
 
   const accountProviderLabel = 'Google account';
   const displayName = user?.displayName || user?.email?.split('@')[0] || 'Guest Listener';
-  const avatarInitial = displayName.trim().charAt(0).toUpperCase() || 'L';
 
   useEffect(() => {
     setDisplayNameInput(user?.displayName || user?.email?.split('@')[0] || '');
-    setAvatarFailed(false);
-  }, [user?.uid, user?.displayName, user?.email, user?.photoURL]);
+  }, [user?.uid, user?.displayName, user?.email]);
 
   const totalBytes = vaultStats?.total_encrypted_bytes ?? 0;
   const audioBytes = vaultStats?.audio_bytes ?? 0;
@@ -350,20 +343,9 @@ export function SettingsPage({
     };
   }, [effectiveSection, totalBytes]);
 
-  const downloadLimitGb =
-    settings.downloadLimitGb === undefined ? 2 : settings.downloadLimitGb;
   const maxCacheLimitGb =
     settings.maxCacheLimitGb === undefined ? 1 : settings.maxCacheLimitGb;
   const showCachedInLibrary = settings.showCachedInLibrary ?? true;
-
-  const downloadLimitHint =
-    downloadLimitGb === 2
-      ? 'About 610 songs. Downloading pauses when full.'
-      : downloadLimitGb === 5
-        ? 'About 1,500 songs. Downloading pauses when full.'
-        : downloadLimitGb === 20
-          ? 'About 6,100 songs. Downloading pauses when full.'
-          : 'No storage limit for offline downloads.';
 
   const cacheLimitHint =
     maxCacheLimitGb === 1
@@ -469,20 +451,7 @@ export function SettingsPage({
               {user ? (
                 <>
                   {/* Profile Header */}
-                  <div className="flex items-center gap-4">
-                    <div className="w-14 h-14 rounded-xl bg-[#242424] border border-white/15 flex items-center justify-center text-xl font-semibold text-white overflow-hidden shrink-0">
-                      {user.photoURL && !avatarFailed ? (
-                        <img
-                          src={user.photoURL}
-                          alt={displayName}
-                          referrerPolicy="no-referrer"
-                          onError={() => setAvatarFailed(true)}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        avatarInitial
-                      )}
-                    </div>
+                  <div className="flex items-center">
                     <div className="min-w-0 flex-1">
                       <h2
                         className="text-lg font-semibold text-white truncate"
@@ -614,9 +583,6 @@ export function SettingsPage({
                 </>
               ) : (
                 <div className="py-8 flex flex-col items-center text-center gap-4">
-                  <div className="w-12 h-12 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300">
-                    <UserIcon className="w-6 h-6" />
-                  </div>
                   <div>
                     <p className="text-base font-medium text-white">Sign in to Luna Music</p>
                     <p className="text-xs text-zinc-400 mt-1 max-w-md">
@@ -652,7 +618,7 @@ export function SettingsPage({
                         Preferred Audio Quality
                       </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Bitrate target for online streaming
+                        Saver: lowest (~48–64 kbps) · Balanced: ~64–96 kbps · Best: up to 160 kbps
                       </p>
                     </div>
                     <div className="inline-flex p-1 rounded-lg bg-[#111111] border border-white/[0.06] shrink-0">
@@ -968,73 +934,11 @@ export function SettingsPage({
                 <h3 className="text-sm font-semibold text-white px-1">Downloads</h3>
 
                 <div className="divide-y divide-white/[0.06]">
-                  <div className="px-1 py-4 flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-3.5 min-w-0">
-                      <div className="w-10 h-10 rounded-xl bg-[#242424] flex items-center justify-center text-zinc-300 shrink-0">
-                        <Download className="w-4 h-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-white">
-                          Offline downloads &amp; mode
-                        </p>
-                        <p className="text-xs text-zinc-400 mt-0.5 font-mono tabular-nums">
-                          {downloadedCount} {downloadedCount === 1 ? 'song' : 'songs'} downloaded
-                          · play from cache offline
-                        </p>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-3 shrink-0">
-                      <span className="text-xs font-medium font-mono tabular-nums text-zinc-300 whitespace-nowrap">
-                        {formatBytes(audioBytes)}
-                      </span>
-                      <ToggleSwitch
-                        checked={settings.offlineMode}
-                        label="Toggle Offline Mode"
-                        onToggle={() =>
-                          onUpdateSettings({ offlineMode: !settings.offlineMode })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-white">Space for downloads</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">{downloadLimitHint}</p>
-                    </div>
-                    <div className="inline-flex p-1 rounded-xl bg-[#222222] shrink-0">
-                      {(
-                        [
-                          { label: '2 GB', value: 2 },
-                          { label: '5 GB', value: 5 },
-                          { label: '20 GB', value: 20 },
-                          { label: 'No limit', value: null },
-                        ] as const
-                      ).map((opt) => {
-                        const active = downloadLimitGb === opt.value;
-                        return (
-                          <button
-                            key={opt.label}
-                            type="button"
-                            onClick={() => onUpdateSettings({ downloadLimitGb: opt.value })}
-                            className={`px-3 py-1.5 rounded-lg text-xs whitespace-nowrap transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-[#383838] text-white font-medium'
-                                : 'text-zinc-300 hover:text-white'
-                            }`}
-                          >
-                            {opt.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
                   <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap sm:flex-nowrap">
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-white">Remove downloads</p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Delete all downloaded songs from this device to free up storage space.
+                        Destroy the entire cache folder data on this device, including downloaded songs, artwork, lyrics, and temporary cache.
                       </p>
                     </div>
                     {!confirmRemoveDownloads ? (
@@ -1048,7 +952,7 @@ export function SettingsPage({
                       </button>
                     ) : (
                       <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-xs text-zinc-400">Remove all downloads?</span>
+                        <span className="text-xs text-zinc-400">Clear entire cache folder?</span>
                         <button
                           type="button"
                           disabled={removingDownloads}

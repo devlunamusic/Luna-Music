@@ -885,26 +885,12 @@ export function PlaylistsPage({
                               toTrackId: nextTrack.id,
                             })
                           }
-                          className="group/tx w-full flex items-center gap-2.5 h-7 px-2.5 rounded-md hover:bg-white/[0.05] text-left transition-colors cursor-pointer"
+                          className="group/tx w-full flex items-center gap-2 h-7 px-2.5 rounded-md hover:bg-white/[0.05] text-left transition-colors cursor-pointer"
                         >
-                          <span
-                            aria-hidden="true"
-                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                              savedTransition.preset !== 'auto' ||
-                              keyComp?.status === 'exact' ||
-                              keyComp?.status === 'harmonic'
-                                ? 'bg-[#E4F0CC]'
-                                : 'bg-zinc-600 group-hover/tx:bg-zinc-400'
-                            }`}
-                          />
                           <SlidersHorizontal className="w-3 h-3 text-zinc-500 group-hover/tx:text-[#E4F0CC] transition-colors shrink-0" />
                           <span className="text-[11px] text-zinc-400 group-hover/tx:text-white transition-colors truncate">
                             {getPresetMeta(resolvedTrans.preset).label}
                             {savedTransition.preset === 'auto' ? ' (Auto)' : ''}
-                            {' · '}
-                            <span className="font-mono tabular-nums">
-                              {`${resolvedTrans.durationSec}s`}
-                            </span>
                             {(keyComp?.status === 'exact' ||
                               keyComp?.status === 'harmonic' ||
                               bpmComp?.label) && (

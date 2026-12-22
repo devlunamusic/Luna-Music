@@ -496,7 +496,7 @@ export function HomePage({
       {/* Curated YouTube Music Playlist Collections */}
       {isOffline || loading ? (
         <div className="flex flex-col gap-7">
-          {Array.from({ length: 4 }).map((_, rIdx) => (
+          {Array.from({ length: 2 }).map((_, rIdx) => (
             <div key={rIdx} className="flex flex-col gap-2.5">
               <div className="h-7 w-44 bg-[#1C1C1C] rounded animate-pulse" />
               <div className="flex gap-1.5 overflow-hidden">
