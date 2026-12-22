@@ -1233,6 +1233,49 @@ export function prewarmStreamInfo(
   void getStreamInfo(cleanId, preset, audioQuality, false, trackMeta).catch(() => {});
 }
 
+const OFFICIAL_AUDIO_ID_CACHE = new Map<string, string>();
+
+export function hasVideoTitleMarker(raw?: string): boolean {
+  if (!raw) return false;
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('official music video') ||
+    lower.includes('official video') ||
+    lower.includes('music video') ||
+    lower.includes('lyric video') ||
+    lower.includes('visualizer')
+  );
+}
+
+export async function resolveOfficialAudioIdClient(track: Track): Promise<string> {
+  if (isTauriRuntime()) return track.id;
+  if (track.isAudio === true && !hasVideoTitleMarker(track.title)) return track.id;
+  const cached = OFFICIAL_AUDIO_ID_CACHE.get(track.id);
+  if (cached) return cached;
+  try {
+    const params = new URLSearchParams();
+    if (track.title) params.set('title', track.title);
+    if (track.artist) params.set('artist', track.artist);
+    if (track.isAudio !== undefined) params.set('isAudio', String(track.isAudio));
+    const resp = await safeFetchJson<{ resolvedId?: string }>(
+      `/api/newpipe/resolve-audio/${encodeURIComponent(track.id)}?${params.toString()}`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    const resolvedId = resp.ok && resp.data?.resolvedId ? resp.data.resolvedId : track.id;
+    if (resolvedId) {
+      if (OFFICIAL_AUDIO_ID_CACHE.size >= 400) {
+        const first = OFFICIAL_AUDIO_ID_CACHE.keys().next().value;
+        if (first) OFFICIAL_AUDIO_ID_CACHE.delete(first);
+      }
+      OFFICIAL_AUDIO_ID_CACHE.set(track.id, resolvedId);
+      return resolvedId;
+    }
+  } catch {
+    // keep original track.id if offline/timeout
+  }
+  return track.id;
+}
+
 export async function getStreamInfo(
   videoId: string,
   preset: AppSettings['instancePreset'] = 'auto',
@@ -1272,9 +1315,17 @@ export async function getStreamInfo(
     }
 
     let serverEmbedFallback: StreamInfoResult | null = null;
+    const streamParams = new URLSearchParams({
+      preset,
+      quality: audioQuality,
+    });
+    if (forceFallback) streamParams.set('fallback', '1');
+    if (trackMeta?.title) streamParams.set('title', trackMeta.title);
+    if (trackMeta?.artist) streamParams.set('artist', trackMeta.artist);
+    if (trackMeta?.isAudio !== undefined) streamParams.set('isAudio', String(trackMeta.isAudio));
 
     const serverResult = await safeFetchJson<StreamInfoResult>(
-      `/api/newpipe/streams/${encodeURIComponent(videoId)}?preset=${encodeURIComponent(preset)}&quality=${encodeURIComponent(audioQuality)}${forceFallback ? '&fallback=1' : ''}`,
+      `/api/newpipe/streams/${encodeURIComponent(videoId)}?${streamParams.toString()}`,
       { signal: AbortSignal.timeout(forceFallback ? 5000 : 4200) }
     );
     if (serverResult.ok && serverResult.data) {
@@ -1342,11 +1393,20 @@ export async function getStreamInfo(
                   m.includes('dts') ||
                   m.includes('mlpa') ||
                   m.includes('ac-4') ||
-                  m.includes('iamf')
+                  m.includes('iamf') ||
+                  m.includes('opus') ||
+                  m.includes('webm') ||
+                  m.includes('vorbis') ||
+                  m.includes('flac')
                 ) {
                   return false;
                 }
-                return m.startsWith('audio/') && !m.startsWith('video/');
+                return (
+                  m.startsWith('audio/') &&
+                  !m.startsWith('video/') &&
+                  !s.url.toLowerCase().includes('mime=video') &&
+                  (m.includes('mp4') || m.includes('m4a') || m.includes('mp4a'))
+                );
               })
               .sort((a, b) => {
                 const ab = a.bitrate || 0;
@@ -1506,15 +1566,22 @@ export async function getStreamAudioBlob(
       });
       const contentType = resp.headers.get('content-type') || '';
       const expectedLen = Number(resp.headers.get('content-length') || 0);
-      if (resp.ok && !contentType.includes('text/html') && !contentType.includes('application/json')) {
+      if (
+        resp.ok &&
+        !contentType.toLowerCase().startsWith('video/') &&
+        !contentType.includes('text/html') &&
+        !contentType.includes('application/json')
+      ) {
         const buffer = await resp.arrayBuffer();
         const u8 = new Uint8Array(buffer);
         if (
           isValidAudioPayload(u8) &&
           (expectedLen <= 0 || u8.byteLength === expectedLen)
         ) {
-          const mime = sniffAudioMime(u8, contentType || 'audio/webm');
-          return { ok: true, buffer, mimeType: mime };
+          const mime = sniffAudioMime(u8, 'audio/mp4');
+          if (mime === 'audio/mp4') {
+            return { ok: true, buffer, mimeType: mime };
+          }
         }
       }
     } catch {
@@ -1540,9 +1607,12 @@ export async function getStreamAudioBlob(
         audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
       };
       const audioStreams = (json.audioStreams || []).filter((s) => {
-        if (!s.url || s.url.includes('sabr=1')) return false;
+        if (!s.url || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
         const mime = (s.mimeType || '').toLowerCase();
-        return mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4');
+        if (mime.startsWith('video/') || mime.includes('video/') || mime.includes('webm') || mime.includes('opus')) {
+          return false;
+        }
+        return mime.startsWith('audio/') && (mime.includes('mp4') || mime.includes('m4a') || mime.includes('mp4a'));
       });
       audioStreams.sort((a, b) => {
         const ab = a.bitrate || 0;
@@ -1551,9 +1621,7 @@ export async function getStreamAudioBlob(
         if (audioQuality === 'balanced') {
           return Math.abs(ab - 112_000) - Math.abs(bb - 112_000);
         }
-        const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-        const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-        return (bb + (isWebmB ? 25000 : 0)) - (ab + (isWebmA ? 25000 : 0));
+        return bb - ab;
       });
       const candidate = audioStreams[0];
       if (!candidate?.url) continue;
@@ -1561,6 +1629,9 @@ export async function getStreamAudioBlob(
       if (!audioResp.ok) continue;
       const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
       if (
+        ct.startsWith('video/') ||
+        ct.includes('video/') ||
+        ct.includes('webm') ||
         ct.includes('text/html') ||
         ct.includes('application/json') ||
         ct.includes('text/plain') ||
@@ -1575,30 +1646,34 @@ export async function getStreamAudioBlob(
         isValidAudioPayload(u8) &&
         (expectedLen <= 0 || u8.byteLength === expectedLen)
       ) {
-        const mime = sniffAudioMime(u8, ct || 'audio/webm');
-        return { ok: true as const, buffer, mimeType: mime };
+        const mime = sniffAudioMime(u8, ct || 'audio/mp4');
+        if (mime === 'audio/mp4') {
+          return { ok: true as const, buffer, mimeType: mime };
+        }
       }
     } catch {
       // try next mirror
     }
   }
 
-  // Last-resort single Invidious attempt
+  // Last-resort single Invidious attempt (strictly audio-only M4A)
   try {
-    const itag = audioQuality === 'saver' ? '249' : '140';
+    const itag = audioQuality === 'saver' ? '139' : '140';
     const audioResp = await fetch(
       `https://inv.nadeko.net/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
       { signal: AbortSignal.timeout(9000) }
     );
     if (audioResp.ok) {
       const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('text/html') && !ct.includes('application/json')) {
+      if (!ct.startsWith('video/') && !ct.includes('video/') && !ct.includes('text/html') && !ct.includes('application/json')) {
         const expectedLen = Number(audioResp.headers.get('content-length') || 0);
         const buffer = await audioResp.arrayBuffer();
         const u8 = new Uint8Array(buffer);
         if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
-          const mime = sniffAudioMime(u8, ct || (itag === '249' ? 'audio/webm' : 'audio/mp4'));
-          return { ok: true as const, buffer, mimeType: mime };
+          const mime = sniffAudioMime(u8, 'audio/mp4');
+          if (mime === 'audio/mp4') {
+            return { ok: true as const, buffer, mimeType: mime };
+          }
         }
       }
     }

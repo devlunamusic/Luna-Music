@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../lib/apiClient';
-import type { LikedTrackEntry, Track, UserPlaylist } from '../types/music';
+import type { AppSettings, LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 
@@ -27,6 +27,8 @@ interface TrackListProps {
   monochromeArtwork: boolean;
   onAttachOfflineAudio?: (track: Track, file: File) => void;
   showCacheColumn?: boolean;
+  audioQuality?: AppSettings['audioQuality'];
+  instancePreset?: AppSettings['instancePreset'];
 }
 
 export function TrackList({
@@ -42,6 +44,8 @@ export function TrackList({
   monochromeArtwork,
   onAttachOfflineAudio,
   showCacheColumn = false,
+  audioQuality = 'balanced',
+  instancePreset = 'auto',
 }: TrackListProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -96,7 +100,7 @@ export function TrackList({
                 <button
                   type="button"
                   onPointerDown={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
                   aria-label={isCurrent && isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
@@ -121,7 +125,7 @@ export function TrackList({
               <div
                 className="flex items-center gap-3 min-w-0 cursor-pointer"
                 onPointerDown={() => {
-                  if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                  if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
                 }}
                 onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
               >

@@ -1836,7 +1836,7 @@ export async function openNativeOfflineStream(
 export async function prewarmNativeStream(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<void> {
   if (!isTauriRuntime()) return;
@@ -1858,7 +1858,7 @@ export async function prewarmNativeStream(
 export async function resolveNativeStreamInfo(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   forceFallback = false,
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{
@@ -1908,7 +1908,7 @@ export async function resolveNativeStreamInfo(
 export async function fetchNativeStreamBlob(
   trackId: string,
   preset: AppSettings['instancePreset'] = 'auto',
-  audioQuality: AppSettings['audioQuality'] = 'best',
+  audioQuality: AppSettings['audioQuality'] = 'balanced',
   forceFallback = true,
   trackMeta?: { title?: string; artist?: string; isAudio?: boolean }
 ): Promise<{ ok: true; bytes: Uint8Array; mimeType: string } | { ok: false; error: string }> {

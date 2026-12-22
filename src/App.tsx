@@ -3233,6 +3233,8 @@ export default function App() {
         monochromeArtwork={settings.monochromeArtwork}
         isLoggedIn={Boolean(currentUser)}
         onOpenAuth={() => setAuthModalOpen(true)}
+        audioQuality={settings.audioQuality}
+        instancePreset={settings.instancePreset}
       />
 
       {/* Account Login / Registration Modal */}
@@ -3429,6 +3431,8 @@ export default function App() {
                   onOpenRemotePlaylist={handleOpenRemotePlaylist}
                   onOpenAuth={() => setAuthModalOpen(true)}
                   monochromeArtwork={settings.monochromeArtwork}
+                  audioQuality={settings.audioQuality}
+                  instancePreset={settings.instancePreset}
                 />
               )}
 

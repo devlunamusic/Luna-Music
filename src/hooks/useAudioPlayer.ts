@@ -3,6 +3,7 @@ import {
   getStreamAudioBlob,
   getStreamInfo,
   prewarmStreamInfo,
+  resolveOfficialAudioIdClient,
 } from '../lib/apiClient';
 import {
   fetchNativeStreamBlob,
@@ -1471,49 +1472,7 @@ export function useAudioPlayer(
         return;
       }
 
-      // Online preload: try direct stream first, fall back to full audio blob (with fallback mirror retry)
-      const loadBlobFallbackOnStandby = async (audioTrackId: string): Promise<boolean> => {
-        for (const forceFallback of [false]) {
-          try {
-            const blobRes = await getStreamAudioBlob(
-              audioTrackId,
-              settingsRef.current.instancePreset,
-              forceFallback,
-              settingsRef.current.audioQuality || 'balanced'
-            );
-            if (!isStillValid()) return false;
-            if (!blobRes.ok || !blobRes.buffer || !isValidAudioPayload(new Uint8Array(blobRes.buffer))) {
-              continue;
-            }
-            const standby = getDeck(standbyId);
-            if (!standby) return false;
-            clearDeckAudio(standbyId);
-            const mime = sniffAudioMime(new Uint8Array(blobRes.buffer), blobRes.mimeType || 'audio/mp4');
-            const url = URL.createObjectURL(new Blob([blobRes.buffer], { type: mime }));
-            standby.objectUrl = url;
-            assignAudioSource(standby.audio, url);
-            standby.audio.load();
-            standby.audio.playbackRate = playbackRateRef.current;
-            setDeckLevel(standbyId, 0);
-
-            const ok = await waitForStandbyReady(standby.audio, 2, 6000);
-            if (!isStillValid() || !ok) {
-              if (!ok) clearDeckAudio(standbyId);
-              continue;
-            }
-            if (Number.isFinite(standby.audio.duration) && standby.audio.duration > 0) {
-              state.durationSeconds = standby.audio.duration;
-            }
-            state.mode = 'html5';
-            state.origin = 'newpipe_stream';
-            state.streamUrl = url;
-            return true;
-          } catch {
-            // retry with fallback mirror
-          }
-        }
-        return false;
-      };
+      // Online preload: only use progressive direct stream (never trigger a full-file blob download during preload)
 
       try {
         const cachedAudioId = await resolveAudioTrackIdRef.current(nextTrackObj);
@@ -1580,16 +1539,8 @@ export function useAudioPlayer(
 
         if (!directReady) {
           clearDeckAudio(standbyId);
-          const blobOk = await loadBlobFallbackOnStandby(cachedAudioId);
-          if (!isStillValid()) {
-            clearDeckAudio(standbyId);
-            if (preloadStartedForRef.current === key) preloadStartedForRef.current = null;
-            return;
-          }
-          if (!blobOk) {
-            markPreloadFailed(true);
-            return;
-          }
+          markPreloadFailed(true);
+          return;
         }
 
         if (
@@ -1704,6 +1655,11 @@ export function useAudioPlayer(
           clearHtml5Watchdog();
           const baseTime =
             lastPlaybackPosRef.current.seq === seq ? Math.max(resumeAtSec, lastPlaybackPosRef.current.sec) : resumeAtSec;
+          const initialAudio = decksRef.current?.[deckId]?.audio;
+          const baseBufferedEnd =
+            initialAudio && initialAudio.buffered.length > 0
+              ? initialAudio.buffered.end(initialAudio.buffered.length - 1)
+              : 0;
           html5StallBaseTimeRef.current = baseTime;
           html5WatchdogTimerRef.current = window.setTimeout(() => {
             html5WatchdogTimerRef.current = null;
@@ -1721,11 +1677,20 @@ export function useAudioPlayer(
               audioEl.readyState < 3 &&
               Math.abs((audioEl.currentTime || 0) - baseTime) < 0.15
             ) {
+              const nowBufferedEnd =
+                audioEl.buffered.length > 0
+                  ? audioEl.buffered.end(audioEl.buffered.length - 1)
+                  : 0;
+              if (nowBufferedEnd > baseBufferedEnd + 0.25) {
+                // Slow network is still actively buffering bytes; wait instead of re-downloading
+                armHtml5Watchdog();
+                return;
+              }
               lastPlaybackErrorDetailRef.current =
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 6500);
+          }, 10500);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -2115,7 +2080,8 @@ export function useAudioPlayer(
   };
 
   const resolveAudioTrackId = useCallback(async (track: Track): Promise<string> => {
-    return track.id;
+    if (isTauriRuntime()) return track.id;
+    return resolveOfficialAudioIdClient(track);
   }, []);
 
   resolveAudioTrackIdRef.current = resolveAudioTrackId;
@@ -2873,6 +2839,8 @@ export function useAudioPlayer(
         }
         if (html5WatchdogTimerRef.current) return;
         const stallAt = audio.currentTime || 0;
+        const baseBufferedEnd =
+          audio.buffered.length > 0 ? audio.buffered.end(audio.buffered.length - 1) : 0;
         html5StallBaseTimeRef.current = stallAt;
         const stalledSeq = playSeqRef.current;
         html5WatchdogTimerRef.current = window.setTimeout(() => {
@@ -2886,6 +2854,13 @@ export function useAudioPlayer(
             return;
           }
           if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.15) {
+            const nowBufferedEnd =
+              audio.buffered.length > 0 ? audio.buffered.end(audio.buffered.length - 1) : 0;
+            if (nowBufferedEnd > baseBufferedEnd + 0.25) {
+              // Bytes are still actively arriving; avoid aborting and re-downloading the track
+              armDeckStallWatchdog();
+              return;
+            }
             lastPlaybackErrorDetailRef.current =
               lastPlaybackErrorDetailRef.current || 'Audio stream stalled during playback';
             if (isOfflineRef.current) {
@@ -2894,7 +2869,7 @@ export function useAudioPlayer(
               void recoveryFnRef.current('html5');
             }
           }
-        }, 6000);
+        }, 10000);
       };
 
       const onTime = () => {

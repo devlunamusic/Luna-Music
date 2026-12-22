@@ -2,6 +2,7 @@ import { Check, Heart, MoreVertical, Pause, Play, Plus, WifiOff } from 'lucide-r
 import { useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../../lib/apiClient';
 import type {
+  AppSettings,
   LikedTrackEntry,
   PlaylistRow,
   PlaylistSummary,
@@ -38,6 +39,8 @@ interface HomePageProps {
   onOpenRemotePlaylist: (playlist: PlaylistSummary) => void;
   onOpenAuth?: () => void;
   monochromeArtwork: boolean;
+  audioQuality?: AppSettings['audioQuality'];
+  instancePreset?: AppSettings['instancePreset'];
 }
 
 function useDragScroll(hasMore: boolean, loadingMore: boolean, onFetchMore: () => void) {
@@ -176,6 +179,8 @@ export function HomePage({
   onOpenRemotePlaylist,
   onOpenAuth,
   monochromeArtwork,
+  audioQuality = 'balanced',
+  instancePreset = 'auto',
 }: HomePageProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -221,7 +226,7 @@ export function HomePage({
         <button
           type="button"
           onPointerDown={() => {
-            if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+            if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
           }}
           onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, queue))}
           className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
@@ -455,7 +460,7 @@ export function HomePage({
                   key={track.id}
                   type="button"
                   onPointerDown={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id, 'auto', 'best', { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
                   className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"

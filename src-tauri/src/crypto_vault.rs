@@ -43,9 +43,15 @@ static HAS_IPV4_ROUTE: OnceLock<bool> = OnceLock::new();
 static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
     OnceLock::new();
 
+static ACTIVE_STAGING_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
+    ACTIVE_STAGING_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
 fn ytdlp_exec_semaphore() -> Arc<tokio::sync::Semaphore> {
     YTDLP_EXEC_SEMAPHORE
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(3)))
         .clone()
 }
 
@@ -102,6 +108,8 @@ pub struct NativeStreamInfoResult {
 
 static LOCAL_STREAM_SERVER: OnceLock<tokio::sync::OnceCell<(u16, String)>> = OnceLock::new();
 static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, CachedStreamEntry>>> =
+    OnceLock::new();
+static LOCAL_STREAM_QUALITY_MAP: OnceLock<tokio::sync::RwLock<HashMap<String, String>>> =
     OnceLock::new();
 static PREWARM_IN_FLIGHT: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
 static IN_FLIGHT_STREAM_RESOLVES: OnceLock<
@@ -1294,12 +1302,16 @@ fn consolidate_audio_cache(audio_dir: &Path) {
 
 fn cleanup_track_tmp_dirs(track_id: &str) {
     let prefix = format!("{track_id}_");
+    let active_snapshot: HashSet<String> = active_staging_dirs()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     if let Ok(tmp_root) = cache_sub_dir("tmp") {
         if let Ok(entries) = fs::read_dir(&tmp_root) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with(&prefix) {
+                    if name.starts_with(&prefix) && !active_snapshot.contains(name) {
                         if p.is_dir() {
                             let _ = fs::remove_dir_all(&p);
                         } else {
@@ -3236,6 +3248,11 @@ struct StagingDirGuard(PathBuf);
 
 impl Drop for StagingDirGuard {
     fn drop(&mut self) {
+        if let Some(name) = self.0.file_name().and_then(|n| n.to_str()) {
+            if let Ok(mut g) = active_staging_dirs().lock() {
+                g.remove(name);
+            }
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -3737,8 +3754,12 @@ async fn try_ytdlp_download(
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
-    let tmp_dir = cache_sub_dir("tmp")?.join(format!("{track_id}_{}", now_millis()));
+    let tmp_name = format!("{track_id}_{}_{}", now_millis(), OsRng.next_u32());
+    let tmp_dir = cache_sub_dir("tmp")?.join(&tmp_name);
     fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed creating staging dir: {e}"))?;
+    if let Ok(mut g) = active_staging_dirs().lock() {
+        g.insert(tmp_name);
+    }
     let _staging_guard = StagingDirGuard(tmp_dir.clone());
     let out_template = tmp_dir.join(format!("{track_id}.%(ext)s"));
     let out_str = out_template.to_string_lossy().to_string();
@@ -4285,13 +4306,111 @@ fn has_video_title_marker(raw: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+static OFFICIAL_AUDIO_ID_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, String>>> =
+    OnceLock::new();
+
+fn normalize_audio_match_tokens(raw: &str) -> Vec<String> {
+    strip_video_title_tags(raw)
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 2 && !matches!(*tok, "the" | "and" | "feat" | "ft" | "with" | "from" | "official" | "audio" | "video" | "song"))
+        .map(|s| s.to_string())
+        .collect()
+}
+
 async fn resolve_official_audio_id_cached(
-    _client: &reqwest::Client,
+    client: &reqwest::Client,
     track_id: &str,
-    _title: Option<&str>,
-    _artist: Option<&str>,
-    _is_audio: Option<bool>,
+    title: Option<&str>,
+    artist: Option<&str>,
+    is_audio: Option<bool>,
 ) -> String {
+    let raw_title = title.unwrap_or("").trim();
+    let title_is_video = !raw_title.is_empty() && has_video_title_marker(raw_title);
+    if is_audio == Some(true) && !title_is_video {
+        return track_id.to_string();
+    }
+    if raw_title.is_empty() {
+        return track_id.to_string();
+    }
+
+    let cache = OFFICIAL_AUDIO_ID_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    if let Some(cached_id) = cache.read().await.get(track_id).cloned() {
+        return cached_id;
+    }
+
+    let clean_title = strip_video_title_tags(raw_title);
+    let clean_artist = artist.map(clean_artist_lookup_name).unwrap_or_default();
+    let query = if clean_artist.is_empty() {
+        clean_title.clone()
+    } else {
+        format!("{clean_title} {clean_artist}")
+    };
+    if query.trim().is_empty() {
+        return track_id.to_string();
+    }
+
+    let title_tokens = normalize_audio_match_tokens(&clean_title);
+    let artist_tokens = normalize_audio_match_tokens(&clean_artist);
+    if title_tokens.is_empty() {
+        return track_id.to_string();
+    }
+
+    let search_res = tokio::time::timeout(
+        Duration::from_secs(4),
+        execute_ytm_search_json(client, &query, "songs"),
+    )
+    .await;
+
+    let mut best_id: Option<String> = None;
+    let mut best_score: i32 = 0;
+
+    if let Ok((song_tracks, _, _)) = search_res {
+        for cand in song_tracks {
+            if cand.id.is_empty() || !is_valid_yt_video_id(&cand.id) {
+                continue;
+            }
+            if cand.is_audio == Some(false) || has_video_title_marker(&cand.title) {
+                continue;
+            }
+            let cand_title_tokens = normalize_audio_match_tokens(&cand.title);
+            let title_hits = title_tokens
+                .iter()
+                .filter(|t| cand_title_tokens.contains(*t))
+                .count();
+            if title_hits == 0 || (title_hits * 2) < title_tokens.len() {
+                continue;
+            }
+            let cand_artist_tokens = normalize_audio_match_tokens(&cand.artist);
+            let artist_hits = artist_tokens
+                .iter()
+                .filter(|a| cand_artist_tokens.contains(*a))
+                .count();
+            if !artist_tokens.is_empty() && artist_hits == 0 {
+                continue;
+            }
+            let mut score = (title_hits as i32) * 10 + (artist_hits as i32) * 6;
+            if cand.is_audio == Some(true) {
+                score += 20;
+            }
+            if cand_title_tokens.len() == title_tokens.len() && title_hits == title_tokens.len() {
+                score += 12;
+            }
+            if score > best_score {
+                best_score = score;
+                best_id = Some(cand.id);
+            }
+        }
+        if let Some(resolved) = best_id {
+            let mut guard = cache.write().await;
+            if guard.len() >= 400 {
+                guard.clear();
+            }
+            guard.insert(track_id.to_string(), resolved.clone());
+            return resolved;
+        }
+    }
+
     track_id.to_string()
 }
 
@@ -4871,22 +4990,48 @@ pub async fn vault_download_liked_audio(
     Err(detail)
 }
 
-async fn upsert_stream_registry(track_id: &str, entry: CachedStreamEntry) {
+async fn get_cached_stream_quality(track_id: &str) -> Option<String> {
+    let qmap = LOCAL_STREAM_QUALITY_MAP.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let guard = qmap.read().await;
+    guard.get(track_id).cloned()
+}
+
+async fn upsert_stream_registry_with_quality(
+    track_id: &str,
+    entry: CachedStreamEntry,
+    quality: Option<&str>,
+) {
     let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-    let mut guard = reg.write().await;
-    if guard.len() >= 24 && !guard.contains_key(track_id) {
-        let oldest_key = guard
-            .iter()
-            .min_by_key(|(_, v)| match v {
-                CachedStreamEntry::Bytes { created_ms, .. } => *created_ms,
-                CachedStreamEntry::Remote { created_ms, .. } => *created_ms,
-            })
-            .map(|(k, _)| k.clone());
-        if let Some(k) = oldest_key {
-            guard.remove(&k);
+    let mut evicted_key: Option<String> = None;
+    {
+        let mut guard = reg.write().await;
+        if guard.len() >= 24 && !guard.contains_key(track_id) {
+            let oldest_key = guard
+                .iter()
+                .min_by_key(|(_, v)| match v {
+                    CachedStreamEntry::Bytes { created_ms, .. } => *created_ms,
+                    CachedStreamEntry::Remote { created_ms, .. } => *created_ms,
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                guard.remove(&k);
+                evicted_key = Some(k);
+            }
         }
+        guard.insert(track_id.to_string(), entry);
     }
-    guard.insert(track_id.to_string(), entry);
+    let qmap = LOCAL_STREAM_QUALITY_MAP.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+    let mut qguard = qmap.write().await;
+    if let Some(k) = evicted_key {
+        qguard.remove(&k);
+    }
+    if let Some(q) = quality {
+        qguard.insert(track_id.to_string(), q.to_string());
+    }
+}
+
+async fn upsert_stream_registry(track_id: &str, entry: CachedStreamEntry) {
+    upsert_stream_registry_with_quality(track_id, entry, None).await;
 }
 
 fn parse_http_range_header(raw: Option<&str>) -> Option<(u64, Option<u64>)> {
@@ -4969,7 +5114,7 @@ async fn probe_stream_source(
         let mut req = req_client
             .get(parsed.clone())
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-16383");
+            .header("Range", "bytes=0-8191");
         if let Some(ref ua) = src.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -5026,16 +5171,16 @@ async fn probe_stream_source(
     let resp_cl = resp.content_length();
 
     // Read fast so container header + initial frames are buffered in RAM before <audio> connects
-    let mut chunk: Vec<u8> = Vec::with_capacity(16_384);
+    let mut chunk: Vec<u8> = Vec::with_capacity(8_192);
     let read_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
-    while chunk.len() < 16_384 {
+    while chunk.len() < 8_192 {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
-                let need = 16_384 - chunk.len();
+                let need = 8_192 - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
                 if chunk.len() >= 512 && is_likely_audio_header(&chunk) {
@@ -5290,9 +5435,9 @@ async fn stream_concurrent_chunks_to_writer(
     if start_offset > end_incl {
         return Ok(());
     }
-    const WARMUP_CHUNK: u64 = 196_608;
-    const STEADY_CHUNK: u64 = 393_216;
-    const CONCURRENCY: usize = 4;
+    const WARMUP_CHUNK: u64 = 98_304;
+    const STEADY_CHUNK: u64 = 131_072;
+    const CONCURRENCY: usize = 1;
 
     let mut tasks: VecDeque<(usize, u64, u64)> = VecDeque::new();
     let mut cur = start_offset;
@@ -5891,7 +6036,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.flush().await;
                     let mut offset = start + first_write_len as u64;
                     if offset <= clamped_end {
-                        let live_end = (offset + 262_144 - 1).min(clamped_end);
+                        let live_end = (offset + 131_072 - 1).min(clamped_end);
                         if let Err(e) = stream_open_range_to_writer(
                             &proxy_client,
                             &src,
@@ -6011,7 +6156,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             return;
                         }
                         if offset < total {
-                            let live_end = (offset + 262_144 - 1).min(total - 1);
+                            let live_end = (offset + 131_072 - 1).min(total - 1);
                             if let Err(e) = stream_open_range_to_writer(
                                 &proxy_client,
                                 &src,
@@ -6399,7 +6544,7 @@ pub async fn vault_open_offline_stream(
         let local_url = format!(
             "http://127.0.0.1:{port}/api/newpipe/stream-audio/{id}?token={token}"
         );
-        upsert_stream_registry(
+        upsert_stream_registry_with_quality(
             id,
             CachedStreamEntry::Bytes {
                 data: Arc::new(plaintext),
@@ -6407,6 +6552,7 @@ pub async fn vault_open_offline_stream(
                 provider: "offline_vault".to_string(),
                 created_ms: now_millis(),
             },
+            Some("offline_vault"),
         )
         .await;
         return Ok(Some(NativeStreamInfoResult {
@@ -6438,7 +6584,16 @@ pub async fn vault_prewarm_stream(
         }
     }
 
-    let is_fresh = {
+    let requested_q = audio_quality
+        .as_deref()
+        .unwrap_or("balanced")
+        .to_string();
+    let cached_q = get_cached_stream_quality(id).await;
+    let quality_matches = cached_q
+        .as_deref()
+        .map(|cq| cq == "offline_vault" || cq == requested_q.as_str())
+        .unwrap_or(false);
+    let is_fresh = if quality_matches {
         let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
         let guard = reg.read().await;
         match guard.get(id) {
@@ -6450,6 +6605,8 @@ pub async fn vault_prewarm_stream(
             }
             None => false,
         }
+    } else {
+        false
     };
     if is_fresh {
         return Ok(());
@@ -6587,7 +6744,7 @@ async fn resolve_stream_info_internal(
     if let Ok(Some((plaintext, mime))) =
         tokio::task::spawn_blocking(move || load_offline_vault_audio(&id_owned)).await
     {
-        upsert_stream_registry(
+        upsert_stream_registry_with_quality(
             id,
             CachedStreamEntry::Bytes {
                 data: Arc::new(plaintext),
@@ -6595,6 +6752,7 @@ async fn resolve_stream_info_internal(
                 provider: "offline_vault".to_string(),
                 created_ms: now_millis(),
             },
+            Some("offline_vault"),
         )
         .await;
         return Ok(NativeStreamInfoResult {
@@ -6606,45 +6764,52 @@ async fn resolve_stream_info_internal(
         });
     }
 
-    // 2. Reuse fresh cached stream entry if not forcing fallback
+    let preset_val = preset.unwrap_or_else(|| "auto".to_string());
+    let quality_val = audio_quality.unwrap_or_else(|| "balanced".to_string());
+
+    // 2. Reuse fresh cached stream entry only if it matches the requested quality (or is offline_vault)
     if !force_fb {
-        let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-        let cached_opt = {
-            let guard = reg.read().await;
-            guard.get(id).cloned()
-        };
-        if let Some(cached) = cached_opt {
-            let now = now_millis();
-            match cached {
-                CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. }
-                    if now.saturating_sub(created_ms) < 60 * 60 * 1000 =>
-                {
-                    return Ok(NativeStreamInfoResult {
-                        playback_mode: "direct".to_string(),
-                        stream_url: Some(local_url),
-                        mime_type,
-                        duration_seconds: 0,
-                        provider,
-                    });
+        let cached_q = get_cached_stream_quality(id).await;
+        let q_ok = cached_q
+            .as_deref()
+            .map(|cq| cq == "offline_vault" || cq == quality_val.as_str())
+            .unwrap_or(false);
+        if q_ok {
+            let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+            let cached_opt = {
+                let guard = reg.read().await;
+                guard.get(id).cloned()
+            };
+            if let Some(cached) = cached_opt {
+                let now = now_millis();
+                match cached {
+                    CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. }
+                        if now.saturating_sub(created_ms) < 60 * 60 * 1000 =>
+                    {
+                        return Ok(NativeStreamInfoResult {
+                            playback_mode: "direct".to_string(),
+                            stream_url: Some(local_url),
+                            mime_type,
+                            duration_seconds: 0,
+                            provider,
+                        });
+                    }
+                    CachedStreamEntry::Remote { sources, duration_seconds, provider, created_ms }
+                        if !sources.is_empty() && now.saturating_sub(created_ms) < 20 * 60 * 1000 =>
+                    {
+                        return Ok(NativeStreamInfoResult {
+                            playback_mode: "direct".to_string(),
+                            stream_url: Some(local_url),
+                            mime_type: sources[0].mime_type.clone(),
+                            duration_seconds,
+                            provider,
+                        });
+                    }
+                    _ => {}
                 }
-                CachedStreamEntry::Remote { sources, duration_seconds, provider, created_ms }
-                    if !sources.is_empty() && now.saturating_sub(created_ms) < 20 * 60 * 1000 =>
-                {
-                    return Ok(NativeStreamInfoResult {
-                        playback_mode: "direct".to_string(),
-                        stream_url: Some(local_url),
-                        mime_type: sources[0].mime_type.clone(),
-                        duration_seconds,
-                        provider,
-                    });
-                }
-                _ => {}
             }
         }
     }
-
-    let preset_val = preset.unwrap_or_else(|| "auto".to_string());
-    let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
     let probe_client = get_cached_standard_client(8).await?;
     let api_client = get_cached_standard_client(8).await?;
     let mirror_client = get_cached_standard_client(4).await?;
@@ -6663,44 +6828,51 @@ async fn resolve_stream_info_internal(
     let sid_owned = source_id;
 
     if !force_fb && sid_owned != id {
-        let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-        let cached_opt = {
-            let guard = reg.read().await;
-            guard.get(sid_owned.as_str()).cloned()
-        };
-        if let Some(cached) = cached_opt {
-            let now = now_millis();
-            match &cached {
-                CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. }
-                    if now.saturating_sub(*created_ms) < 60 * 60 * 1000 =>
-                {
-                    let mime = mime_type.clone();
-                    let prov = provider.clone();
-                    upsert_stream_registry(id, cached).await;
-                    return Ok(NativeStreamInfoResult {
-                        playback_mode: "direct".to_string(),
-                        stream_url: Some(local_url),
-                        mime_type: mime,
-                        duration_seconds: 0,
-                        provider: prov,
-                    });
+        let cached_q = get_cached_stream_quality(sid_owned.as_str()).await;
+        let q_ok = cached_q
+            .as_deref()
+            .map(|cq| cq == "offline_vault" || cq == quality_val.as_str())
+            .unwrap_or(false);
+        if q_ok {
+            let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+            let cached_opt = {
+                let guard = reg.read().await;
+                guard.get(sid_owned.as_str()).cloned()
+            };
+            if let Some(cached) = cached_opt {
+                let now = now_millis();
+                match &cached {
+                    CachedStreamEntry::Bytes { mime_type, provider, created_ms, .. }
+                        if now.saturating_sub(*created_ms) < 60 * 60 * 1000 =>
+                    {
+                        let mime = mime_type.clone();
+                        let prov = provider.clone();
+                        upsert_stream_registry_with_quality(id, cached, cached_q.as_deref()).await;
+                        return Ok(NativeStreamInfoResult {
+                            playback_mode: "direct".to_string(),
+                            stream_url: Some(local_url),
+                            mime_type: mime,
+                            duration_seconds: 0,
+                            provider: prov,
+                        });
+                    }
+                    CachedStreamEntry::Remote { sources, duration_seconds, provider, created_ms }
+                        if !sources.is_empty() && now.saturating_sub(*created_ms) < 20 * 60 * 1000 =>
+                    {
+                        let mime = sources[0].mime_type.clone();
+                        let dur = *duration_seconds;
+                        let prov = provider.clone();
+                        upsert_stream_registry_with_quality(id, cached, cached_q.as_deref()).await;
+                        return Ok(NativeStreamInfoResult {
+                            playback_mode: "direct".to_string(),
+                            stream_url: Some(local_url),
+                            mime_type: mime,
+                            duration_seconds: dur,
+                            provider: prov,
+                        });
+                    }
+                    _ => {}
                 }
-                CachedStreamEntry::Remote { sources, duration_seconds, provider, created_ms }
-                    if !sources.is_empty() && now.saturating_sub(*created_ms) < 20 * 60 * 1000 =>
-                {
-                    let mime = sources[0].mime_type.clone();
-                    let dur = *duration_seconds;
-                    let prov = provider.clone();
-                    upsert_stream_registry(id, cached).await;
-                    return Ok(NativeStreamInfoResult {
-                        playback_mode: "direct".to_string(),
-                        stream_url: Some(local_url),
-                        mime_type: mime,
-                        duration_seconds: dur,
-                        provider: prov,
-                    });
-                }
-                _ => {}
             }
         }
     }
@@ -6712,13 +6884,13 @@ async fn resolve_stream_info_internal(
         let mut selected: Vec<InnertubeClientProfile> = if force_fb {
             profiles.into_iter().take(4).collect()
         } else {
-            profiles
+            profiles.into_iter().take(4).collect()
         };
-        let mut wave1: Vec<InnertubeClientProfile> = Vec::with_capacity(4);
+        let mut wave1: Vec<InnertubeClientProfile> = Vec::with_capacity(2);
         let mut wave2: Vec<InnertubeClientProfile> = Vec::with_capacity(selected.len());
-        let mut seen_clients: HashSet<&'static str> = HashSet::with_capacity(4);
+        let mut seen_clients: HashSet<&'static str> = HashSet::with_capacity(2);
         for p in selected.drain(..) {
-            if wave1.len() < 4 && seen_clients.insert(p.client_name) {
+            if wave1.len() < 2 && seen_clients.insert(p.client_name) {
                 wave1.push(p);
             } else {
                 wave2.push(p);
@@ -6742,7 +6914,7 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered concurrent race: top 4 distinct Innertube clients launch at 0ms; mirrors & backup variants stagger by 350ms
+    // 4. Staggered race: top 2 distinct Innertube clients launch at 0ms; backups & mirrors stagger by 800ms
     let it_count = it_profiles.len();
     let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
@@ -6752,7 +6924,7 @@ async fn resolve_stream_info_internal(
     let stagger_ms: u64 = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        350
+        800
     };
 
     for (idx, profile) in it_profiles.into_iter().enumerate() {
@@ -6913,7 +7085,7 @@ async fn resolve_stream_info_internal(
     let yt_delay_ms = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        500
+        1500
     };
     let yt_handle = if yt_ready {
         if let Some(ref setup_client_ref) = yt_setup_client {
@@ -7032,9 +7204,9 @@ async fn resolve_stream_info_internal(
                 set_last_working_innertube(found.id).await;
             }
         }
-        upsert_stream_registry(id, entry.clone()).await;
+        upsert_stream_registry_with_quality(id, entry.clone(), Some(&quality_val)).await;
         if sid != id {
-            upsert_stream_registry(sid, entry).await;
+            upsert_stream_registry_with_quality(sid, entry, Some(&quality_val)).await;
         }
         return Ok(NativeStreamInfoResult {
             playback_mode: "direct".to_string(),
@@ -7065,9 +7237,9 @@ async fn resolve_stream_info_internal(
                         provider: "yt-dlp_url".to_string(),
                         created_ms: now_millis(),
                     };
-                    upsert_stream_registry(id, entry.clone()).await;
+                    upsert_stream_registry_with_quality(id, entry.clone(), Some(&quality_val)).await;
                     if sid != id {
-                        upsert_stream_registry(sid, entry).await;
+                        upsert_stream_registry_with_quality(sid, entry, Some(&quality_val)).await;
                     }
                     return Ok(NativeStreamInfoResult {
                         playback_mode: "direct".to_string(),
@@ -7096,7 +7268,7 @@ async fn resolve_stream_info_internal(
                     provider: provider.clone(),
                     created_ms: now_millis(),
                 };
-                upsert_stream_registry(id, entry).await;
+                upsert_stream_registry_with_quality(id, entry, Some(&quality_val)).await;
                 return Ok(NativeStreamInfoResult {
                     playback_mode: "direct".to_string(),
                     stream_url: Some(local_url),
@@ -9971,7 +10143,11 @@ pub async fn vault_fetch_home_feed(
             collect_objects_by_key(page, "musicResponsiveListItemRenderer", &mut nodes);
             for node in nodes {
                 if let Some(parsed) = parse_ytm_responsive_item(node) {
-                    if parsed.duration_seconds > 0 && seen_tracks.insert(parsed.id.clone()) {
+                    if parsed.duration_seconds > 0
+                        && parsed.is_audio == Some(true)
+                        && !has_video_title_marker(&parsed.title)
+                        && seen_tracks.insert(parsed.id.clone())
+                    {
                         tracks.push(parsed);
                     }
                 }
@@ -9984,7 +10160,11 @@ pub async fn vault_fetch_home_feed(
         collect_objects_by_key(&page, "musicResponsiveListItemRenderer", &mut nodes);
         for node in nodes {
             if let Some(parsed) = parse_ytm_responsive_item(node) {
-                if parsed.duration_seconds > 0 && seen_tracks.insert(parsed.id.clone()) {
+                if parsed.duration_seconds > 0
+                    && parsed.is_audio == Some(true)
+                    && !has_video_title_marker(&parsed.title)
+                    && seen_tracks.insert(parsed.id.clone())
+                {
                     tracks.push(parsed);
                 }
             }
@@ -10058,7 +10238,7 @@ pub async fn vault_fetch_home_feed(
                     duration_label: format_seconds_label(dur_sec),
                     thumbnail: upgrade_playlist_thumb(raw_thumb, Some(&vid)),
                     source: "newpipe".to_string(),
-                    is_audio: None,
+                    is_audio: Some(true),
                 });
             }
             if !tracks.is_empty() {
@@ -10147,7 +10327,11 @@ pub async fn vault_fetch_home_feed(
     if tracks.len() < 15 {
         let (song_hits, _, _) = execute_ytm_search_json(&client, "Top Hits Songs", "songs").await;
         for mut t in song_hits {
-            if t.duration_seconds > 0 && seen_tracks.insert(t.id.clone()) {
+            if t.duration_seconds > 0
+                && t.is_audio != Some(false)
+                && !has_video_title_marker(&t.title)
+                && seen_tracks.insert(t.id.clone())
+            {
                 if t.is_audio.is_none() {
                     t.is_audio = Some(true);
                 }
