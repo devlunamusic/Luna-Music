@@ -3214,14 +3214,6 @@ export default function App() {
       data-theme="dark"
       className="fixed inset-0 w-full h-full bg-[var(--luna-canvas)] text-white flex p-2 gap-2 overflow-hidden transition-colors duration-200"
     >
-      {/* Hidden YouTube Audio Bridge */}
-      <div
-        aria-hidden="true"
-        className="fixed left-0 top-0 w-2 h-2 opacity-[0.001] pointer-events-none -z-50 overflow-hidden"
-      >
-        <div ref={player.ytContainerRef} className="w-2 h-2" />
-      </div>
-
       {/* Floating Search Overlay */}
       <SearchOverlay
         isOpen={searchOpen}
