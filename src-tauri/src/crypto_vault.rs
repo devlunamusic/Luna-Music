@@ -31,6 +31,7 @@ const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024; // 8 MB safety cap
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
 static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+static YTDLP_EXEC_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static DENO_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (String, u64)>>> =
     OnceLock::new();
@@ -41,6 +42,12 @@ static ACTIVE_RESOLVE_SEQ: AtomicU64 = AtomicU64::new(0);
 static HAS_IPV4_ROUTE: OnceLock<bool> = OnceLock::new();
 static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64)>>> =
     OnceLock::new();
+
+fn ytdlp_exec_semaphore() -> Arc<tokio::sync::Semaphore> {
+    YTDLP_EXEC_SEMAPHORE
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+        .clone()
+}
 
 fn is_resolve_superseded(expected_seq: Option<u64>) -> bool {
     match expected_seq {
@@ -749,13 +756,7 @@ fn sniff_audio_mime(bytes: &[u8], header_mime: Option<&str>) -> String {
     }
     if let Some(h) = header_mime {
         let base = h.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-        if base.starts_with("audio/") || base == "video/mp4" || base == "video/webm" {
-            if base == "video/mp4" {
-                return "audio/mp4".to_string();
-            }
-            if base == "video/webm" {
-                return "audio/webm".to_string();
-            }
+        if base.starts_with("audio/") {
             return base;
         }
     }
@@ -869,8 +870,36 @@ fn is_complete_audio_container(bytes: &[u8]) -> bool {
     true
 }
 
+fn has_mp4_video_track(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let check_slice = |slice: &[u8]| -> bool {
+        slice.windows(16).any(|w| {
+            &w[0..4] == b"hdlr"
+                && w[4] == 0
+                && w[8..12] == [0, 0, 0, 0]
+                && &w[12..16] == b"vide"
+        })
+    };
+    let head_end = bytes.len().min(2 * 1024 * 1024);
+    if check_slice(&bytes[..head_end]) {
+        return true;
+    }
+    if bytes.len() > head_end {
+        let tail_start = bytes.len().saturating_sub(2 * 1024 * 1024);
+        if check_slice(&bytes[tail_start..]) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_valid_audio_payload(bytes: &[u8]) -> bool {
     if !is_complete_audio_container(bytes) {
+        return false;
+    }
+    if has_mp4_video_track(bytes) {
         return false;
     }
     // WebM / Matroska EBML header: 0x1A 0x45 0xDF 0xA3 (Opus / Vorbis)
@@ -2071,11 +2100,15 @@ fn is_playable_audio_mime(mime_lower: &str) -> bool {
     if mime_lower.contains("video/") {
         return false;
     }
-    if !mime_lower.starts_with("audio/") && !mime_lower.contains("webm") && !mime_lower.contains("mp4") && !mime_lower.contains("m4a") {
+    if !mime_lower.starts_with("audio/") {
+        return false;
+    }
+    let is_m4a = mime_lower.contains("mp4") || mime_lower.contains("m4a") || mime_lower.contains("mp4a");
+    if !is_m4a {
         return false;
     }
     const UNSUPPORTED_CODECS: &[&str] = &[
-        "ec-3", "eac3", "ac-3", "ac3", "dtse", "dts", "mlpa", "ac-4", "iamf",
+        "ec-3", "eac3", "ac-3", "ac3", "dtse", "dts", "mlpa", "ac-4", "iamf", "opus", "vorbis", "flac",
     ];
     !UNSUPPORTED_CODECS.iter().any(|bad| mime_lower.contains(bad))
 }
@@ -2088,7 +2121,7 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
 
     for st in streams {
         let url = match st.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => u.to_string(),
             _ => continue,
         };
         let mime_full = st
@@ -2105,15 +2138,8 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
         if !is_playable_audio_mime(&combined) {
             continue;
         }
-        let is_webm = mime_full.contains("webm") || combined.contains("opus");
-        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a") || combined.contains("mp4a");
-        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
-            continue;
-        }
-        let mime_type = if is_webm { "audio/webm".to_string() } else { "audio/mp4".to_string() };
         let bitrate = st.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(128000);
-        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
-        candidates.push((rank_score, url, mime_type));
+        candidates.push((bitrate, url, "audio/mp4".to_string()));
     }
 
     let score_for_quality = |br: i64| -> i64 {
@@ -2186,21 +2212,11 @@ async fn probe_invidious_node(
                         if !is_playable_audio_mime(&mime_full) {
                             continue;
                         }
-                        let is_webm = mime_full.contains("webm") || mime_full.contains("opus");
-                        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a") || mime_full.contains("mp4a");
-                        if !is_webm && !is_mp4 && !mime_full.starts_with("audio/") {
-                            continue;
-                        }
                         let url = match fmt.get("url").and_then(|v| v.as_str()) {
-                            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => {
+                            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => {
                                 u.to_string()
                             }
                             _ => continue,
-                        };
-                        let mime_type = if is_webm {
-                            "audio/webm".to_string()
-                        } else {
-                            "audio/mp4".to_string()
                         };
                         let bitrate = fmt
                             .get("bitrate")
@@ -2208,8 +2224,7 @@ async fn probe_invidious_node(
                             .and_then(|s| s.parse::<i64>().ok())
                             .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
                             .unwrap_or(128000);
-                        let rank_score = if is_webm { bitrate + 25000 } else { bitrate };
-                        candidates.push((rank_score, url, mime_type));
+                        candidates.push((bitrate, url, "audio/mp4".to_string()));
                     }
                     let score_for_quality = |br: i64| -> i64 {
                         match quality {
@@ -2231,13 +2246,9 @@ async fn probe_invidious_node(
         }
     }
 
-    // Always append Invidious ?local=true server-proxied audio-only endpoints matching the selected quality tier
+    // Always append Invidious ?local=true server-proxied M4A/AAC audio-only endpoints matching the selected quality tier
     match quality {
         "saver" => {
-            list.push((
-                format!("{node}/latest_version?id={track_id}&itag=249&local=true"),
-                "audio/webm".to_string(),
-            ));
             list.push((
                 format!("{node}/latest_version?id={track_id}&itag=139&local=true"),
                 "audio/mp4".to_string(),
@@ -2245,8 +2256,8 @@ async fn probe_invidious_node(
         }
         "balanced" => {
             list.push((
-                format!("{node}/latest_version?id={track_id}&itag=250&local=true"),
-                "audio/webm".to_string(),
+                format!("{node}/latest_version?id={track_id}&itag=139&local=true"),
+                "audio/mp4".to_string(),
             ));
             list.push((
                 format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
@@ -2257,10 +2268,6 @@ async fn probe_invidious_node(
             list.push((
                 format!("{node}/latest_version?id={track_id}&itag=140&local=true"),
                 "audio/mp4".to_string(),
-            ));
-            list.push((
-                format!("{node}/latest_version?id={track_id}&itag=251&local=true"),
-                "audio/webm".to_string(),
             ));
         }
     }
@@ -2336,25 +2343,18 @@ fn pick_innertube_audio_candidates(
     };
 
     let mut mp4_list: Vec<(i32, i64, InnertubeCandidate)> = Vec::new();
-    let mut webm_list: Vec<(i32, i64, InnertubeCandidate)> = Vec::new();
     for fmt in adaptive {
         let mime_full = fmt
             .get("mimeType")
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !mime_full.starts_with("audio/") || !is_playable_audio_mime(&mime_full) {
+        if !is_playable_audio_mime(&mime_full) {
             continue;
         }
         let url = match fmt.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => u.to_string(),
             _ => continue,
-        };
-        let is_mp4 = mime_full.contains("mp4") || mime_full.contains("m4a") || mime_full.contains("mp4a");
-        let mime_type = if is_mp4 {
-            "audio/mp4".to_string()
-        } else {
-            "audio/webm".to_string()
         };
         let bitrate = fmt
             .get("bitrate")
@@ -2370,62 +2370,34 @@ fn pick_innertube_audio_candidates(
             .filter(|&n| n > 0);
         let track_rank = innertube_audio_track_rank(fmt);
 
-        let cand = InnertubeCandidate {
-            url,
-            mime_type,
-            content_length,
-        };
-        if is_mp4 {
-            mp4_list.push((track_rank, bitrate, cand));
-        } else {
-            webm_list.push((track_rank, bitrate, cand));
-        }
+        mp4_list.push((
+            track_rank,
+            bitrate,
+            InnertubeCandidate {
+                url,
+                mime_type: "audio/mp4".to_string(),
+                content_length,
+            },
+        ));
     }
 
-    let sort_by_quality = |list: &mut Vec<(i32, i64, InnertubeCandidate)>| {
-        list.sort_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| match quality {
-                "saver" => a.1.cmp(&b.1),
-                "balanced" => {
-                    let sa = (if a.1 > 132_000 { 10_000_000 } else { 0 }) + (a.1 - 80_000).abs();
-                    let sb = (if b.1 > 132_000 { 10_000_000 } else { 0 }) + (b.1 - 80_000).abs();
-                    sa.cmp(&sb)
-                }
-                _ => {
-                    let sa = (if a.1 > 165_000 { 10_000_000 } else { 0 }) - a.1;
-                    let sb = (if b.1 > 165_000 { 10_000_000 } else { 0 }) - b.1;
-                    sa.cmp(&sb)
-                }
-            })
-        });
-    };
-    sort_by_quality(&mut mp4_list);
-    sort_by_quality(&mut webm_list);
+    mp4_list.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| match quality {
+            "saver" => a.1.cmp(&b.1),
+            "balanced" => {
+                let sa = (if a.1 > 132_000 { 10_000_000 } else { 0 }) + (a.1 - 80_000).abs();
+                let sb = (if b.1 > 132_000 { 10_000_000 } else { 0 }) + (b.1 - 80_000).abs();
+                sa.cmp(&sb)
+            }
+            _ => {
+                let sa = (if a.1 > 165_000 { 10_000_000 } else { 0 }) - a.1;
+                let sb = (if b.1 > 165_000 { 10_000_000 } else { 0 }) - b.1;
+                sa.cmp(&sb)
+            }
+        })
+    });
 
-    // Put best default/original M4A and WebM first for codec diversity, avoiding dubbed/descriptive tracks
-    let best_mp4_rank = mp4_list.first().map(|x| x.0).unwrap_or(i32::MAX);
-    let best_webm_rank = webm_list.first().map(|x| x.0).unwrap_or(i32::MAX);
-    let mut out = Vec::with_capacity(mp4_list.len() + webm_list.len());
-    let mut mp4_iter = mp4_list.into_iter().map(|(_, _, c)| c);
-    let mut webm_iter = webm_list.into_iter().map(|(_, _, c)| c);
-    if best_webm_rank < best_mp4_rank {
-        if let Some(first_webm) = webm_iter.next() {
-            out.push(first_webm);
-        }
-        if let Some(first_mp4) = mp4_iter.next() {
-            out.push(first_mp4);
-        }
-    } else {
-        if let Some(first_mp4) = mp4_iter.next() {
-            out.push(first_mp4);
-        }
-        if let Some(first_webm) = webm_iter.next() {
-            out.push(first_webm);
-        }
-    }
-    out.extend(mp4_iter);
-    out.extend(webm_iter);
-    out
+    mp4_list.into_iter().map(|(_, _, c)| c).collect()
 }
 
 fn extract_innertube_key_from_html(html: &str) -> Option<String> {
@@ -3316,6 +3288,41 @@ struct YtdlpAttemptOutcome {
     logs: Vec<String>,
 }
 
+struct YtdlpProcessGuard(Option<u32>);
+
+impl YtdlpProcessGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn kill_pid_tree_sync(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+impl Drop for YtdlpProcessGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_pid_tree_sync(pid);
+        }
+    }
+}
+
 async fn run_ytdlp_streaming(
     bin_path: &Path,
     args: &[String],
@@ -3334,6 +3341,7 @@ async fn run_ytdlp_streaming(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+    let mut pid_guard = YtdlpProcessGuard(child.id());
 
     let logs = Arc::new(tokio::sync::Mutex::new(VecDeque::<String>::with_capacity(60)));
     let last_activity_ms = Arc::new(AtomicU64::new(now_millis()));
@@ -3386,6 +3394,7 @@ async fn run_ytdlp_streaming(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                pid_guard.disarm();
                 success = status.success();
                 exit_code = status.code();
                 break;
@@ -3396,6 +3405,9 @@ async fn run_ytdlp_streaming(
                 if now.saturating_sub(start_ms) >= max_total_ms
                     || now.saturating_sub(last_act) >= max_idle_ms
                 {
+                    if let Some(pid) = pid_guard.0.take() {
+                        kill_pid_tree_sync(pid);
+                    }
                     let _ = child.kill().await;
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
                     timed_out = true;
@@ -3404,6 +3416,9 @@ async fn run_ytdlp_streaming(
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(e) => {
+                if let Some(pid) = pid_guard.0.take() {
+                    kill_pid_tree_sync(pid);
+                }
                 let _ = child.kill().await;
                 return Err(format!("yt-dlp wait failed: {e}"));
             }
@@ -3477,9 +3492,9 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "worstaudio[vcodec=none][ext=webm][protocol^=http]/worstaudio[vcodec=none][ext=m4a][protocol^=http]/bestaudio[vcodec=none][abr<=64][protocol^=http]/bestaudio[vcodec=none][abr<=64]/worstaudio[vcodec=none]",
-        "balanced" => "bestaudio[vcodec=none][abr<=96][protocol^=http]/bestaudio[vcodec=none][abr<=128][protocol^=http]/bestaudio[vcodec=none][abr<=128]/worstaudio[vcodec=none]",
-        _ => "bestaudio[vcodec=none][abr<=160][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][abr<=160][protocol^=http]/bestaudio[vcodec=none][abr<=160]/worstaudio[vcodec=none]",
+        "saver" => "worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none][acodec^=mp4a][abr<=64]",
+        "balanced" => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a]",
+        _ => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a]",
     }
 }
 
@@ -3578,6 +3593,17 @@ async fn try_ytdlp_stream_urls(
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
+    let sem = ytdlp_exec_semaphore();
+    let _ytdlp_permit = if wait_for_binary_secs == 0 {
+        sem.try_acquire_owned()
+            .map_err(|_| "yt-dlp is already running".to_string())?
+    } else {
+        tokio::time::timeout(Duration::from_secs(6), sem.acquire_owned())
+            .await
+            .map_err(|_| "yt-dlp is busy".to_string())?
+            .map_err(|_| "yt-dlp semaphore closed".to_string())?
+    };
+
     let mut std_cmd = new_silent_std_command(&bin_path);
     std_cmd.args([
         "--ignore-config",
@@ -3605,10 +3631,15 @@ async fn try_ytdlp_stream_urls(
 
     let mut cmd = tokio::process::Command::from(std_cmd);
     cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(14), cmd.output())
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+    let mut pid_guard = YtdlpProcessGuard(child.id());
+    let output = tokio::time::timeout(Duration::from_secs(14), child.wait_with_output())
         .await
         .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
-        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
+        .map_err(|e| format!("Failed waiting for yt-dlp: {e}"))?;
+    pid_guard.disarm();
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -3626,43 +3657,37 @@ async fn try_ytdlp_stream_urls(
         .map(|s| s.to_string());
 
     let mut raw_cands: Vec<(String, String, Option<u64>)> = Vec::new();
-    let top_vcodec = json.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
-    if (top_vcodec.is_empty() || top_vcodec == "none")
-        && json
-            .get("acodec")
-            .and_then(|v| v.as_str())
-            .map(|a| a != "none")
-            .unwrap_or(true)
-    {
+    let is_strict_m4a_fmt = |obj: &serde_json::Value| -> bool {
+        let vcodec = obj.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
+        if !vcodec.is_empty() && vcodec != "none" {
+            return false;
+        }
+        let acodec = obj.get("acodec").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = obj.get("ext").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if acodec == "none" {
+            return false;
+        }
+        ext == "m4a" || acodec.starts_with("mp4a")
+    };
+    if is_strict_m4a_fmt(&json) {
         if let Some(u) = json.get("url").and_then(|v| v.as_str()) {
-            if u.starts_with("https://") && !u.contains("sabr=1") {
-                let ext = json.get("ext").and_then(|v| v.as_str()).unwrap_or("");
-                let mime = if ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("opus") {
-                    "audio/webm"
-                } else {
-                    "audio/mp4"
-                };
+            let u_lower = u.to_ascii_lowercase();
+            if u.starts_with("https://") && !u.contains("sabr=1") && !u_lower.contains("mime=video") {
                 let cl = json.get("filesize").and_then(|v| v.as_u64()).or_else(|| json.get("filesize_approx").and_then(|v| v.as_u64()));
-                raw_cands.push((u.to_string(), mime.to_string(), cl));
+                raw_cands.push((u.to_string(), "audio/mp4".to_string(), cl));
             }
         }
     }
     if let Some(req_fmts) = json.get("requested_formats").and_then(|v| v.as_array()) {
         for f in req_fmts {
-            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
-            if !vcodec.is_empty() && vcodec != "none" {
+            if !is_strict_m4a_fmt(f) {
                 continue;
             }
             if let Some(u) = f.get("url").and_then(|v| v.as_str()) {
-                if u.starts_with("https://") && !u.contains("sabr=1") {
-                    let ext = f.get("ext").and_then(|v| v.as_str()).unwrap_or("");
-                    let mime = if ext.eq_ignore_ascii_case("webm") || ext.eq_ignore_ascii_case("opus") {
-                        "audio/webm"
-                    } else {
-                        "audio/mp4"
-                    };
+                let u_lower = u.to_ascii_lowercase();
+                if u.starts_with("https://") && !u.contains("sabr=1") && !u_lower.contains("mime=video") {
                     let cl = f.get("filesize").and_then(|v| v.as_u64()).or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
-                    raw_cands.push((u.to_string(), mime.to_string(), cl));
+                    raw_cands.push((u.to_string(), "audio/mp4".to_string(), cl));
                 }
             }
         }
@@ -3698,6 +3723,11 @@ async fn try_ytdlp_download(
     track_id: &str,
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
+    let sem = ytdlp_exec_semaphore();
+    let _ytdlp_permit = tokio::time::timeout(Duration::from_secs(20), sem.acquire_owned())
+        .await
+        .map_err(|_| "yt-dlp is busy with another track".to_string())?
+        .map_err(|_| "yt-dlp semaphore closed".to_string())?;
     let bin_path = tokio::time::timeout(Duration::from_secs(8), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary download timed out".to_string())??;
@@ -3749,15 +3779,7 @@ async fn try_ytdlp_download(
                 {
                     continue;
                 }
-                let is_audio_ext = lower.ends_with(".m4a")
-                    || lower.ends_with(".mp4")
-                    || lower.ends_with(".webm")
-                    || lower.ends_with(".opus")
-                    || lower.ends_with(".ogg")
-                    || lower.ends_with(".mp3")
-                    || lower.ends_with(".aac")
-                    || lower.ends_with(".flac")
-                    || lower.ends_with(".weba");
+                let is_audio_ext = lower.ends_with(".m4a") || lower.ends_with(".mp4");
                 if !is_audio_ext {
                     continue;
                 }
@@ -3834,9 +3856,11 @@ async fn try_ytdlp_download(
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
                 if is_valid_audio_payload(&bytes) {
-                    clear_staging(&tmp_dir);
                     let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    return Ok((bytes, mime, "yt-dlp".to_string()));
+                    if mime == "audio/mp4" {
+                        clear_staging(&tmp_dir);
+                        return Ok((bytes, mime, "yt-dlp".to_string()));
+                    }
                 }
             }
         }
@@ -3869,9 +3893,11 @@ async fn try_ytdlp_download(
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
                 if is_valid_audio_payload(&bytes) {
-                    clear_staging(&tmp_dir);
                     let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    return Ok((bytes, mime, "yt-dlp".to_string()));
+                    if mime == "audio/mp4" {
+                        clear_staging(&tmp_dir);
+                        return Ok((bytes, mime, "yt-dlp".to_string()));
+                    }
                 }
             }
         }
@@ -3892,9 +3918,11 @@ async fn try_ytdlp_download(
                     if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                         if let Ok(bytes) = fs::read(&target_file) {
                             if is_valid_audio_payload(&bytes) {
-                                clear_staging(&tmp_dir);
                                 let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                                return Ok((bytes, mime, "yt-dlp".to_string()));
+                                if mime == "audio/mp4" {
+                                    clear_staging(&tmp_dir);
+                                    return Ok((bytes, mime, "yt-dlp".to_string()));
+                                }
                             }
                         }
                     }
@@ -4039,8 +4067,12 @@ async fn try_invidious_fallback_download(
 
     match race_download_candidates(dl_client, racers, 8).await {
         Ok((bytes, provider)) => {
-            let mime = sniff_audio_mime(&bytes, Some("audio/webm"));
-            Some((bytes, mime, provider))
+            let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+            if mime == "audio/mp4" {
+                Some((bytes, mime, provider))
+            } else {
+                None
+            }
         }
         Err(_) => None,
     }
@@ -4975,7 +5007,8 @@ async fn probe_stream_source(
         .map(|s| s.to_string());
     if let Some(ref ct) = header_mime {
         let lower = ct.to_ascii_lowercase();
-        if lower.contains("text/html")
+        if lower.starts_with("video/")
+            || lower.contains("text/html")
             || lower.contains("application/json")
             || lower.contains("text/plain")
             || lower.contains("application/xml")
@@ -5014,7 +5047,7 @@ async fn probe_stream_source(
     }
     drop(resp);
 
-    if !is_likely_audio_header(&chunk) {
+    if !is_likely_audio_header(&chunk) || has_mp4_video_track(&chunk) {
         return None;
     }
 
@@ -5025,6 +5058,9 @@ async fn probe_stream_source(
     };
 
     let detected_mime = sniff_audio_mime(&chunk, header_mime.as_deref().or(Some(&src.mime_type)));
+    if detected_mime != "audio/mp4" {
+        return None;
+    }
     let mut out = src.clone();
     out.mime_type = detected_mime;
     if discovered_total.is_some() {
@@ -5110,7 +5146,7 @@ async fn fetch_upstream_slice(
         .map(|s| s.to_string());
     if let Some(ref ct) = header_mime {
         let lower = ct.to_ascii_lowercase();
-        if lower.contains("text/html") || lower.contains("application/json") {
+        if lower.starts_with("video/") || lower.contains("text/html") || lower.contains("application/json") {
             return Err(format!("Unexpected content-type: {ct}"));
         }
     }
@@ -5137,7 +5173,7 @@ async fn fetch_upstream_slice(
         .as_deref()
         .and_then(|ct| {
             let base = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-            if base.starts_with("audio/") || base.starts_with("video/") {
+            if base.starts_with("audio/") {
                 Some(base)
             } else {
                 None
@@ -5776,11 +5812,10 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 return;
             };
 
-            let mut resolved_mime = slice_res.mime_type;
-            if resolved_mime == "video/mp4" {
-                resolved_mime = "audio/mp4".to_string();
-            } else if resolved_mime == "video/webm" {
-                resolved_mime = "audio/webm".to_string();
+            let resolved_mime = slice_res.mime_type;
+            if resolved_mime.to_ascii_lowercase().starts_with("video/") {
+                write_http_status_response(&mut writer, "502 Bad Gateway", cors_origin, "Content-Length: 0\r\n").await;
+                return;
             }
             let mut total_opt = slice_res.total_opt.or(src.content_length);
             if total_opt.is_none() && src.prefetched_prefix.is_none() {

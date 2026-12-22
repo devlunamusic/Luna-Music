@@ -1066,7 +1066,92 @@ function resolveYtdlpCommand(): { cmd: string; prefixArgs: string[] } | null {
   if (fs.existsSync(localExe)) {
     return { cmd: localExe, prefixArgs: [] };
   }
+  const pathEnv = process.env.PATH || '';
+  const names = process.platform === 'win32' ? ['yt-dlp.exe', 'yt-dlp'] : ['yt-dlp'];
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return { cmd: candidate, prefixArgs: [] };
+        }
+      } catch {
+        // skip unreadable PATH entry
+      }
+    }
+  }
   return null;
+}
+
+const YTDLP_IN_FLIGHT = new Map<string, Promise<ResolvedStreamInfo | null>>();
+let ytdlpExecTail: Promise<unknown> = Promise.resolve();
+
+function runYtdlpExclusive<T>(task: () => Promise<T>): Promise<T> {
+  const next = ytdlpExecTail.then(task, task);
+  ytdlpExecTail = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function isStrictM4aAudioMime(rawMime: string): boolean {
+  const mime = rawMime.toLowerCase();
+  if (!mime || mime.startsWith('video/') || mime.includes('video/')) return false;
+  if (!mime.startsWith('audio/')) return false;
+  if (
+    mime.includes('ec-3') ||
+    mime.includes('eac3') ||
+    mime.includes('ac-3') ||
+    mime.includes('ac3') ||
+    mime.includes('dtse') ||
+    mime.includes('dts') ||
+    mime.includes('mlpa') ||
+    mime.includes('ac-4') ||
+    mime.includes('iamf') ||
+    mime.includes('opus') ||
+    mime.includes('vorbis') ||
+    mime.includes('flac') ||
+    mime.includes('webm')
+  ) {
+    return false;
+  }
+  return mime.includes('mp4') || mime.includes('m4a') || mime.includes('mp4a');
+}
+
+function hasMp4VideoTrackBuffer(buf: Buffer): boolean {
+  if (buf.byteLength < 24 || buf.subarray(4, 8).toString('ascii') !== 'ftyp') {
+    return false;
+  }
+  const scanRange = (slice: Buffer): boolean => {
+    for (let i = 0; i <= slice.byteLength - 16; i += 1) {
+      if (
+        slice[i] === 0x68 && // h
+        slice[i + 1] === 0x64 && // d
+        slice[i + 2] === 0x6c && // l
+        slice[i + 3] === 0x72 && // r
+        slice[i + 4] === 0x00 &&
+        slice[i + 8] === 0x00 &&
+        slice[i + 9] === 0x00 &&
+        slice[i + 10] === 0x00 &&
+        slice[i + 11] === 0x00 &&
+        slice[i + 12] === 0x76 && // v
+        slice[i + 13] === 0x69 && // i
+        slice[i + 14] === 0x64 && // d
+        slice[i + 15] === 0x65 // e
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const limit = Math.min(buf.byteLength, 2 * 1024 * 1024);
+  if (scanRange(buf.subarray(0, limit))) return true;
+  if (buf.byteLength > limit) {
+    return scanRange(buf.subarray(Math.max(0, buf.byteLength - 2 * 1024 * 1024)));
+  }
+  return false;
 }
 
 async function resolveViaServerYtdlp(
@@ -1079,7 +1164,7 @@ async function resolveViaServerYtdlp(
   if (!runner) return null;
 
   const existingBuf = getCachedServerAudioBuffer(videoId);
-  if (existingBuf) {
+  if (existingBuf && existingBuf.mimeType === 'audio/mp4') {
     return {
       videoId,
       title: 'Track',
@@ -1087,23 +1172,58 @@ async function resolveViaServerYtdlp(
       durationSeconds: 0,
       thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
       audioUrl: `buffer://${videoId}`,
-      mimeType: existingBuf.mimeType,
+      mimeType: 'audio/mp4',
       bitrate: 128000,
       playbackMode: 'direct',
       provider: 'yt-dlp_buffer',
     };
   }
 
+  const dedupKey = `${videoId}:${quality}:${preferBufferedAudio ? 'buf' : 'url'}`;
+  const inFlight = YTDLP_IN_FLIGHT.get(dedupKey);
+  if (inFlight) return inFlight;
+
+  const task = runYtdlpExclusive<ResolvedStreamInfo | null>(async () => {
+    const cachedAfterWait = getCachedServerAudioBuffer(videoId);
+    if (cachedAfterWait && cachedAfterWait.mimeType === 'audio/mp4') {
+      return {
+        videoId,
+        title: 'Track',
+        uploader: 'YouTube Music',
+        durationSeconds: 0,
+        thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+        audioUrl: `buffer://${videoId}`,
+        mimeType: 'audio/mp4',
+        bitrate: 128000,
+        playbackMode: 'direct',
+        provider: 'yt-dlp_buffer',
+      };
+    }
+    return resolveViaServerYtdlpInner(runner, videoId, preferBufferedAudio, quality);
+  }).finally(() => {
+    YTDLP_IN_FLIGHT.delete(dedupKey);
+  });
+
+  YTDLP_IN_FLIGHT.set(dedupKey, task);
+  return task;
+}
+
+async function resolveViaServerYtdlpInner(
+  runner: { cmd: string; prefixArgs: string[] },
+  videoId: string,
+  preferBufferedAudio: boolean,
+  quality: StreamQualityMode
+): Promise<ResolvedStreamInfo | null> {
   const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
   const fastJsArgs = process.execPath
     ? ['--js-runtimes', `node:${process.execPath}`, '--remote-components', 'ejs:github']
     : [];
   const formatSelector =
     quality === 'saver'
-      ? 'worstaudio[vcodec=none][ext=webm][protocol^=http]/worstaudio[vcodec=none][ext=m4a][protocol^=http]/bestaudio[vcodec=none][abr<=64]/worstaudio[vcodec=none]'
+      ? 'worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a]'
       : quality === 'balanced'
-        ? 'bestaudio[vcodec=none][abr<=96][protocol^=http]/bestaudio[vcodec=none][abr<=128][protocol^=http]/bestaudio[vcodec=none][abr<=128]/worstaudio[vcodec=none]'
-        : 'bestaudio[vcodec=none][abr<=160][ext=m4a][protocol^=http]/bestaudio[vcodec=none][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none]';
+        ? 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a]'
+        : 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a]';
 
   const isBotBlocked = (err: unknown): boolean => {
     if (!err || typeof err !== 'object') return false;
@@ -1153,22 +1273,23 @@ async function resolveViaServerYtdlp(
         http_headers?: Record<string, string>;
         requested_formats?: Array<{ url?: string; ext?: string; abr?: number; vcodec?: string; acodec?: string }>;
       };
-      const topIsAudioOnly =
-        Boolean(parsed.url) &&
-        (!parsed.vcodec || parsed.vcodec === 'none') &&
-        parsed.acodec !== 'none';
-      const audioFmt = parsed.requested_formats?.find(
-        (f) => f.url && (!f.vcodec || f.vcodec === 'none') && f.acodec !== 'none'
-      );
-      const targetUrl = topIsAudioOnly ? parsed.url : audioFmt?.url;
+      const isStrictM4aFmt = (f?: { vcodec?: string; acodec?: string; ext?: string; url?: string }): boolean => {
+        if (!f?.url) return false;
+        if (f.vcodec && f.vcodec !== 'none') return false;
+        if (f.acodec === 'none') return false;
+        if (f.url.toLowerCase().includes('mime=video')) return false;
+        const ext = (f.ext || '').toLowerCase();
+        const acodec = (f.acodec || '').toLowerCase();
+        return ext === 'm4a' || acodec.startsWith('mp4a');
+      };
+      const audioFmt = parsed.requested_formats?.find((f) => isStrictM4aFmt(f));
+      const targetUrl = isStrictM4aFmt(parsed) ? parsed.url : audioFmt?.url;
       const ua = parsed.http_headers?.['User-Agent'];
       const probedSlice =
         targetUrl && isAllowedUpstreamAudioUrl(targetUrl, null)
           ? await probeUpstreamAudioCandidate(targetUrl, ua, false, 2500)
           : null;
       if (targetUrl && probedSlice) {
-        const ext = (parsed.ext || audioFmt?.ext || '').toLowerCase();
-        const mimeType = ext === 'webm' || ext === 'opus' ? 'audio/webm' : 'audio/mp4';
         return {
           videoId,
           title: parsed.title || 'Track',
@@ -1176,11 +1297,11 @@ async function resolveViaServerYtdlp(
           durationSeconds: Number(parsed.duration || 0),
           thumbnail: parsed.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: targetUrl,
-          mimeType,
+          mimeType: 'audio/mp4',
           bitrate: Math.round((parsed.abr || audioFmt?.abr || 128) * 1000),
           playbackMode: 'direct',
           provider: 'yt-dlp_url',
-          candidates: [{ url: targetUrl, mimeType, bitrate: 128000, userAgent: ua }],
+          candidates: [{ url: targetUrl, mimeType: 'audio/mp4', bitrate: 128000, userAgent: ua }],
           initialSlice: probedSlice,
         };
       }
@@ -1260,40 +1381,16 @@ async function resolveViaServerYtdlp(
 
         const files = fs
           .readdirSync(tmpDir)
-          .filter((name) => {
-            const lower = name.toLowerCase();
-            return (
-              !lower.endsWith('.part') &&
-              !lower.endsWith('.ytdl') &&
-              !lower.endsWith('.json') &&
-              !lower.endsWith('.temp') &&
-              !lower.endsWith('.txt') &&
-              !lower.endsWith('.mp4') &&
-              !lower.endsWith('.mkv') &&
-              !lower.endsWith('.ts') &&
-              !lower.endsWith('.avi') &&
-              !lower.endsWith('.mov') &&
-              !lower.endsWith('.flv') &&
-              (lower.endsWith('.m4a') ||
-                lower.endsWith('.webm') ||
-                lower.endsWith('.opus') ||
-                lower.endsWith('.ogg') ||
-                lower.endsWith('.mp3') ||
-                lower.endsWith('.aac') ||
-                lower.endsWith('.flac') ||
-                lower.endsWith('.weba'))
-            );
-          });
+          .filter((name) => name.toLowerCase().endsWith('.m4a'));
         for (const fileName of files) {
           const fullPath = path.join(tmpDir, fileName);
           const stat = fs.statSync(fullPath);
           if (stat.isFile() && stat.size >= 16384 && stat.size <= 55 * 1024 * 1024) {
             const buffer = fs.readFileSync(fullPath);
-            const mimeType = sniffAudioBufferMime(
-              buffer,
-              fileName.endsWith('.webm') || fileName.endsWith('.opus') ? 'audio/webm' : 'audio/mp4'
-            );
-            cacheServerAudioBuffer(videoId, buffer, mimeType);
+            if (hasMp4VideoTrackBuffer(buffer)) continue;
+            const mimeType = sniffAudioBufferMime(buffer, 'audio/mp4');
+            if (mimeType !== 'audio/mp4') continue;
+            cacheServerAudioBuffer(videoId, buffer, 'audio/mp4');
             return {
               videoId,
               title: fallbackMeta.title || 'Track',
@@ -1301,7 +1398,7 @@ async function resolveViaServerYtdlp(
               durationSeconds: fallbackMeta.durationSeconds || 0,
               thumbnail: fallbackMeta.thumbnail || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
               audioUrl: `buffer://${videoId}`,
-              mimeType,
+              mimeType: 'audio/mp4',
               bitrate: fallbackMeta.bitrate || 128000,
               playbackMode: 'direct',
               provider: 'yt-dlp_buffer',
@@ -1429,7 +1526,17 @@ async function probeUpstreamAudioCandidate(
       return null;
     }
     const ct = (resp.headers.get('content-type') || '').toLowerCase();
-    if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+    if (
+      ct.startsWith('video/') ||
+      ct.includes('video/') ||
+      ct.includes('webm') ||
+      ct.includes('ogg') ||
+      ct.includes('flac') ||
+      ct.includes('mpeg') ||
+      ct.includes('text/html') ||
+      ct.includes('application/json') ||
+      ct.includes('text/plain')
+    ) {
       await resp.body?.cancel().catch(() => {});
       return null;
     }
@@ -1447,10 +1554,14 @@ async function probeUpstreamAudioCandidate(
     }
     const buf = Buffer.from(await resp.arrayBuffer());
     if (buf.byteLength < 128) return null;
+    // Strictly require MP4/M4A container (ftyp) with no video track
+    if (buf.subarray(4, 8).toString('ascii') !== 'ftyp' || hasMp4VideoTrackBuffer(buf)) {
+      return null;
+    }
     return {
       buf,
       total,
-      contentType: resp.headers.get('content-type') || 'audio/mp4',
+      contentType: 'audio/mp4',
     };
   } catch {
     return null;
@@ -1509,46 +1620,19 @@ async function resolveNewpipeStreamUncached(
     };
     const streams = (json.audioStreams || [])
       .filter((s) => {
-        if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
-        const mime = (s.mimeType || '').toLowerCase();
-        if (
-          mime.includes('ec-3') ||
-          mime.includes('eac3') ||
-          mime.includes('ac-3') ||
-          mime.includes('ac3') ||
-          mime.includes('dtse') ||
-          mime.includes('dts') ||
-          mime.includes('mlpa') ||
-          mime.includes('ac-4') ||
-          mime.includes('iamf')
-        ) {
-          return false;
-        }
+        if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
         return (
-          mime.startsWith('audio/') &&
-          !mime.startsWith('video/') &&
+          isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
         );
       })
-      .sort((a, b) => {
-        const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-        const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-        return compareStreamBitrateByQuality(
-          a.bitrate || 0,
-          b.bitrate || 0,
-          quality,
-          isWebmA ? 25000 : 0,
-          isWebmB ? 25000 : 0
-        );
-      });
+      .sort((a, b) => compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality));
 
     const best = streams[0];
     const probedSlice = best?.url
       ? await probeUpstreamAudioCandidate(best.url, undefined, false, 1000)
       : null;
     if (best?.url && probedSlice) {
-      const isWebm = (best.mimeType || '').includes('webm') || (best.mimeType || '').includes('opus');
-      const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
       return {
         videoId,
         title: json.title || 'Unknown Track',
@@ -1556,13 +1640,13 @@ async function resolveNewpipeStreamUncached(
         durationSeconds: json.duration || 0,
         thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
         audioUrl: best.url,
-        mimeType: resolvedMime,
+        mimeType: 'audio/mp4',
         bitrate: best.bitrate || 128000,
         playbackMode: 'direct' as const,
         provider: node.name,
         candidates: streams.slice(0, 4).map((s) => ({
           url: s.url!,
-          mimeType: (s.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+          mimeType: 'audio/mp4',
           bitrate: s.bitrate || 128000,
         })),
         initialSlice: probedSlice,
@@ -1750,22 +1834,8 @@ async function resolveNewpipeStreamUncached(
         }
         const audio = (pj.streamingData?.adaptiveFormats || [])
           .filter((f) => {
-            if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
-            const mime = (f.mimeType || '').toLowerCase();
-            if (
-              mime.includes('ec-3') ||
-              mime.includes('eac3') ||
-              mime.includes('ac-3') ||
-              mime.includes('ac3') ||
-              mime.includes('dtse') ||
-              mime.includes('dts') ||
-              mime.includes('mlpa') ||
-              mime.includes('ac-4') ||
-              mime.includes('iamf')
-            ) {
-              return false;
-            }
-            return mime.startsWith('audio/') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
+            if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
+            return isStrictM4aAudioMime(f.mimeType || '') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
           })
           .sort((a, b) => {
             const rankTrack = (at?: { audioIsDefault?: boolean; displayName?: string }): number => {
@@ -1782,16 +1852,7 @@ async function resolveNewpipeStreamUncached(
             };
             const rankDiff = rankTrack(a.audioTrack) - rankTrack(b.audioTrack);
             if (rankDiff !== 0) return rankDiff;
-            const isMp4A = (a.mimeType || '').includes('mp4') || (a.mimeType || '').includes('m4a');
-            const isMp4B = (b.mimeType || '').includes('mp4') || (b.mimeType || '').includes('m4a');
-            if (quality === 'best' && isMp4A !== isMp4B) return isMp4B ? 1 : -1;
-            return compareStreamBitrateByQuality(
-              a.bitrate || 0,
-              b.bitrate || 0,
-              quality,
-              isMp4A ? 5000 : 0,
-              isMp4B ? 5000 : 0
-            );
+            return compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality);
           });
 
         for (const cand of audio.slice(0, 2)) {
@@ -1799,8 +1860,6 @@ async function resolveNewpipeStreamUncached(
             ? await probeUpstreamAudioCandidate(cand.url, ic.ua, false, 1100)
             : null;
           if (cand.url && probedSlice) {
-            const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
-            const resolvedMime = isWebm ? 'audio/webm' : 'audio/mp4';
             return {
               videoId,
               title: pj.videoDetails?.title || 'Unknown Track',
@@ -1808,13 +1867,13 @@ async function resolveNewpipeStreamUncached(
               durationSeconds: Number(pj.videoDetails?.lengthSeconds || 0),
               thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
               audioUrl: cand.url,
-              mimeType: resolvedMime,
+              mimeType: 'audio/mp4',
               bitrate: cand.bitrate || 128000,
               playbackMode: 'direct' as const,
               provider: ic.name,
               candidates: audio.slice(0, 4).map((f) => ({
                 url: f.url!,
-                mimeType: (f.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+                mimeType: 'audio/mp4',
                 bitrate: f.bitrate || 128000,
                 userAgent: ic.ua,
               })),
@@ -1840,43 +1899,18 @@ async function resolveNewpipeStreamUncached(
     };
     const streams = (json.audioStreams || [])
       .filter((s) => {
-        if (typeof s.url !== 'string' || s.url.includes('sabr=1')) return false;
-        const mime = (s.mimeType || '').toLowerCase();
-        if (
-          mime.includes('ec-3') ||
-          mime.includes('eac3') ||
-          mime.includes('ac-3') ||
-          mime.includes('ac3') ||
-          mime.includes('dtse') ||
-          mime.includes('dts') ||
-          mime.includes('mlpa') ||
-          mime.includes('ac-4') ||
-          mime.includes('iamf')
-        ) {
-          return false;
-        }
+        if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
         return (
-          (mime.startsWith('audio/') || mime.includes('webm') || mime.includes('mp4')) &&
+          isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
         );
       })
-      .sort((a, b) => {
-        const isWebmA = (a.mimeType || '').includes('webm') || (a.mimeType || '').includes('opus');
-        const isWebmB = (b.mimeType || '').includes('webm') || (b.mimeType || '').includes('opus');
-        return compareStreamBitrateByQuality(
-          a.bitrate || 0,
-          b.bitrate || 0,
-          quality,
-          isWebmA ? 25000 : 0,
-          isWebmB ? 25000 : 0
-        );
-      });
+      .sort((a, b) => compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality));
     for (const cand of streams.slice(0, 2)) {
       const probedSlice = cand.url
         ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000)
         : null;
       if (cand.url && probedSlice) {
-        const isWebm = (cand.mimeType || '').includes('webm') || (cand.mimeType || '').includes('opus');
         return {
           videoId,
           title: json.title || 'Unknown Track',
@@ -1884,13 +1918,13 @@ async function resolveNewpipeStreamUncached(
           durationSeconds: json.duration || 0,
           thumbnail: json.thumbnailUrl || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: cand.url,
-          mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+          mimeType: 'audio/mp4',
           bitrate: cand.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: nodeUrl,
           candidates: streams.slice(0, 4).map((s) => ({
             url: s.url!,
-            mimeType: (s.mimeType || '').includes('webm') ? 'audio/webm' : 'audio/mp4',
+            mimeType: 'audio/mp4',
             bitrate: s.bitrate || 128000,
           })),
           initialSlice: probedSlice,
@@ -1923,24 +1957,9 @@ async function resolveNewpipeStreamUncached(
         durationSeconds = Number(json.lengthSeconds || 0);
         const rawFormats = (json.adaptiveFormats || [])
           .filter((f) => {
-            if (typeof f.url !== 'string' || f.url.includes('sabr=1')) return false;
-            const mime = (f.type || '').toLowerCase();
-            if (
-              mime.includes('ec-3') ||
-              mime.includes('eac3') ||
-              mime.includes('ac-3') ||
-              mime.includes('ac3') ||
-              mime.includes('dtse') ||
-              mime.includes('dts') ||
-              mime.includes('mlpa') ||
-              mime.includes('ac-4') ||
-              mime.includes('iamf')
-            ) {
-              return false;
-            }
+            if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
             return (
-              mime.startsWith('audio/') &&
-              !mime.startsWith('video/') &&
+              isStrictM4aAudioMime(f.type || '') &&
               isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
             );
           })
@@ -1951,7 +1970,7 @@ async function resolveNewpipeStreamUncached(
           if (rf.url) {
             streams.push({
               url: rf.url,
-              type: rf.type || 'audio/mp4',
+              type: 'audio/mp4',
               bitrate: Number(rf.bitrate || 128000),
             });
           }
@@ -1974,7 +1993,6 @@ async function resolveNewpipeStreamUncached(
         ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000)
         : null;
       if (probedSlice) {
-        const isWebm = cand.type.includes('webm') || cand.type.includes('opus');
         return {
           videoId,
           title,
@@ -1982,13 +2000,13 @@ async function resolveNewpipeStreamUncached(
           durationSeconds,
           thumbnail: `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
           audioUrl: cand.url,
-          mimeType: isWebm ? 'audio/webm' : 'audio/mp4',
+          mimeType: 'audio/mp4',
           bitrate: cand.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: nodeUrl,
           candidates: streams.map((s) => ({
             url: s.url,
-            mimeType: s.type.includes('webm') || s.type.includes('opus') ? 'audio/webm' : 'audio/mp4',
+            mimeType: 'audio/mp4',
             bitrate: s.bitrate || 128000,
           })),
           initialSlice: probedSlice,
