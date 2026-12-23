@@ -401,19 +401,22 @@ export function HomePage({
         </div>
       )}
 
-      {/* Top Tracks — Compact 3-Column Grid (waits for loading so For You appears together with other sections without its own skeleton) */}
-      {isOffline ? (
-        <section className="flex flex-col gap-2.5 pt-1">
-          <div aria-hidden="true" className="flex flex-col gap-2.5">
+      {/* Top Tracks — Compact 3-Column Grid (never shows skeleton preloaders; reveals together with all sections when loading finishes) */}
+      {isOffline || loading ? (
+        <section className="flex flex-col gap-2.5 pt-1" aria-hidden="true">
+          <div className="flex flex-col gap-2.5 invisible pointer-events-none select-none">
             <div className="h-8" />
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
               {Array.from({ length: 15 }).map((_, i) => (
-                <div key={i} className="h-14" />
+                <div
+                  key={i}
+                  className={`h-14 ${i >= 5 ? 'hidden lg:block' : ''}`}
+                />
               ))}
             </div>
           </div>
         </section>
-      ) : !loading ? (
+      ) : (
         <section className="flex flex-col gap-2.5 pt-1">
           <h2
             className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
@@ -448,10 +451,10 @@ export function HomePage({
             </div>
           )}
         </section>
-      ) : null}
+      )}
 
-      {/* Personalized For You (visible only when signed in or YouTube data active, online, and after 10 played songs) */}
-      {(hasPersonalHistory ?? isLoggedIn) && !isOffline && forYouTracks.length >= 10 && (
+      {/* Personalized Jump back in (no skeleton shown for For You; Jump back in shows skeleton while loading and real tracks together with all sections) */}
+      {(hasPersonalHistory ?? isLoggedIn) && !isOffline && (
         loading ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
@@ -465,7 +468,7 @@ export function HomePage({
               ))}
             </div>
           </section>
-        ) : (
+        ) : forYouTracks.length >= 10 ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="flex items-center justify-between gap-4">
               <h2
@@ -520,20 +523,21 @@ export function HomePage({
             })}
             </div>
           </section>
-        )
+        ) : null
       )}
 
       {/* Curated YouTube Music Playlist Collections */}
       {isOffline || loading ? (
         <div className="flex flex-col gap-7">
-          {Array.from({ length: 2 }).map((_, rIdx) => (
+          {Array.from({ length: 4 }).map((_, rIdx) => (
             <div key={rIdx} className="flex flex-col gap-2.5">
               <div className="h-7 w-44 bg-[#1C1C1C] rounded animate-pulse" />
               <div className="flex gap-1.5 overflow-hidden">
                 {Array.from({ length: 8 }).map((__, i) => (
                   <div key={i} className="w-[197px] shrink-0 flex flex-col gap-1.5 p-1.5">
                     <div className="w-[183px] h-[183px] rounded-lg bg-[#1C1C1C] animate-pulse" />
-                    <div className="h-3 w-28 bg-[#1C1C1C] rounded animate-pulse" />
+                    <div className="h-3.5 w-32 bg-[#1C1C1C] rounded animate-pulse" />
+                    <div className="h-3 w-24 bg-[#1C1C1C] rounded animate-pulse" />
                   </div>
                 ))}
               </div>

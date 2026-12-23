@@ -3276,7 +3276,7 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
     };
 
-    if let Ok(resp) = tokio::time::timeout(
+    if let Some(resp) = tokio::time::timeout(
         Duration::from_secs(18),
         client
             .get(release_url)

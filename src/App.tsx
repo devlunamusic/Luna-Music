@@ -713,7 +713,15 @@ export default function App() {
   const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>(
     () => initialHomeCache?.playlists ?? []
   );
-  const [homeLoading, setHomeLoading] = useState(() => !initialHomeCache);
+  const [homeLoading, setHomeLoading] = useState(
+    () =>
+      !(
+        initialHomeCache &&
+        initialHomeCache.tracks.length > 0 &&
+        (initialHomeCache.playlistRows.length > 0 || initialHomeCache.playlists.length > 0)
+      )
+  );
+  const [initialHomeFeedSettled, setInitialHomeFeedSettled] = useState(false);
   const [homeLoadingMore, setHomeLoadingMore] = useState(false);
   const [homeHasMore, setHomeHasMore] = useState(() => initialHomeCache?.hasMore ?? true);
   const [homeError, setHomeError] = useState<string | null>(null);
@@ -921,6 +929,8 @@ export default function App() {
   playerClearErrorRef.current = player.clearError;
   const storageScopeRef = useRef<string>(storageScope);
   storageScopeRef.current = storageScope;
+  const loadedScopeRef = useRef<string | null>(loadedScope);
+  loadedScopeRef.current = loadedScope;
 
   const handleCheckForUpdates = useCallback(async (silent = false) => {
     setUpdateChecking(true);
@@ -1137,8 +1147,17 @@ export default function App() {
       } catch {
         // ignore
       }
-      setCanonicalUid(resolvedUid);
-      setCurrentUser(user);
+      setCanonicalUid((prev) => (prev === resolvedUid ? prev : resolvedUid));
+      setCurrentUser((prev) => {
+        if (
+          prev?.uid === user?.uid &&
+          prev?.displayName === user?.displayName &&
+          prev?.photoURL === user?.photoURL
+        ) {
+          return prev;
+        }
+        return user;
+      });
       setAuthReady(true);
     });
     return unsub;
@@ -1539,20 +1558,31 @@ export default function App() {
               if (cloudSeeds.length > 0) {
                 const cloudSig = cloudSeeds.map((s) => s.id).join(',');
                 personalizedSignatureRef.current = cloudSig;
-                void getPersonalizedTopTracks(
-                  cloudSeeds,
-                  settingsRef.current.instancePreset
-                )
-                  .then((suggested) => {
-                    if (!active || storageScopeRef.current !== storageScope || suggested.length === 0) return;
-                    personalizedHomeTracksRef.current = suggested;
-                    const baseChart =
-                      chartHomeTracksRef.current.length > 0
-                        ? chartHomeTracksRef.current
-                        : homeTracksRef.current;
-                    setHomeTracks(mergeForYouHomeTracks(suggested, baseChart));
-                  })
-                  .catch(() => {});
+                const suggested = await Promise.race<Track[]>([
+                  getPersonalizedTopTracks(
+                    cloudSeeds,
+                    settingsRef.current.instancePreset
+                  ).catch(() => []),
+                  new Promise<Track[]>((resolve) =>
+                    window.setTimeout(() => resolve([]), 7000)
+                  ),
+                ]);
+                if (!active) return;
+                if (storageScopeRef.current === storageScope && suggested.length > 0) {
+                  personalizedHomeTracksRef.current = suggested;
+                  const baseChart =
+                    chartHomeTracksRef.current.length > 0
+                      ? chartHomeTracksRef.current
+                      : homeTracksRef.current;
+                  const merged = mergeForYouHomeTracks(suggested, baseChart);
+                  setHomeTracks(merged);
+                  writeHomeFeedCache({
+                    tracks: merged,
+                    playlistRows: homePlaylistRowsRef.current,
+                    playlists: homePlaylistsRef.current,
+                    hasMore: homeHasMoreRef.current,
+                  });
+                }
               }
             }
 
@@ -1633,6 +1663,11 @@ export default function App() {
   useEffect(() => {
     if (loadedScope !== storageScope) return;
     void saveEncryptedState(`recent_tracks_${storageScope}`, recentTracks);
+    try {
+      localStorage.setItem(`luna_has_jbi_${storageScope}`, recentTracks.length >= 10 ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
   }, [loadedScope, recentTracks, storageScope]);
 
   useEffect(() => {
@@ -1775,9 +1810,9 @@ export default function App() {
     );
     const seedSig = historySeeds.map((s) => s.id).join(',');
 
-    // Fetch personalized tracks concurrently without blocking initial Home render
-    if (historySeeds.length > 0) {
-      void getPersonalizedTopTracks(historySeeds, settings.instancePreset)
+    // Fetch personalized tracks concurrently once account/cloud sync for the active scope is complete
+    if (historySeeds.length > 0 && loadedScopeRef.current === expectedScope) {
+      void getPersonalizedTopTracks(historySeeds, settingsRef.current.instancePreset)
         .then((suggested) => {
           if (
             homeFeedSeqRef.current !== feedSeq ||
@@ -1805,8 +1840,8 @@ export default function App() {
     }
 
     try {
-      const data = await getHomeFeed(1, settings.instancePreset, forceSpinner);
-      if (homeFeedSeqRef.current !== feedSeq || storageScopeRef.current !== expectedScope) {
+      const data = await getHomeFeed(1, settingsRef.current.instancePreset, forceSpinner);
+      if (homeFeedSeqRef.current !== feedSeq) {
         return;
       }
 
@@ -1850,19 +1885,16 @@ export default function App() {
         }
       }
     } catch (err) {
-      if (
-        homeFeedSeqRef.current === feedSeq &&
-        storageScopeRef.current === expectedScope &&
-        !hasHomeContentRef.current
-      ) {
+      if (homeFeedSeqRef.current === feedSeq && !hasHomeContentRef.current) {
         setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
       }
     } finally {
-      if (homeFeedSeqRef.current === feedSeq && storageScopeRef.current === expectedScope) {
+      if (homeFeedSeqRef.current === feedSeq) {
         setHomeLoading(false);
+        setInitialHomeFeedSettled(true);
       }
     }
-  }, [settings.instancePreset]);
+  }, []);
 
   const fetchMoreHomeFeed = useCallback(async () => {
     if (homeLoadingMore || !homeHasMore || effectiveOffline) return;
@@ -1908,15 +1940,23 @@ export default function App() {
   }, [effectiveOffline, homeHasMore, homeLoadingMore, settings.instancePreset]);
 
   useEffect(() => {
+    if (!vaultReady) return;
     if (effectiveOffline) {
       setHomeLoading(false);
+      setInitialHomeFeedSettled(true);
       return;
     }
     void fetchHomeFeed(false);
-  }, [effectiveOffline, fetchHomeFeed]);
+  }, [effectiveOffline, fetchHomeFeed, settings.instancePreset, vaultReady]);
 
   useEffect(() => {
-    if (effectiveOffline || localHistoryReadyScope !== storageScope) return;
+    if (
+      effectiveOffline ||
+      localHistoryReadyScope !== storageScope ||
+      (currentUser && loadedScope !== storageScope)
+    ) {
+      return;
+    }
     const historySeeds = pickHistorySeedTracks(
       recentTracksRef.current,
       streamStatsRef.current,
@@ -1945,7 +1985,7 @@ export default function App() {
         });
       })
       .catch(() => {});
-  }, [effectiveOffline, localHistoryReadyScope, storageScope]);
+  }, [currentUser, effectiveOffline, loadedScope, localHistoryReadyScope, storageScope]);
 
   useEffect(() => {
     if (!profileOpen || !cloudUid || effectiveOffline) return;
@@ -3554,15 +3594,45 @@ export default function App() {
               tabIndex={-1}
               className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar outline-none"
             >
-              {activePage === 'home' && (
+              {activePage === 'home' && (() => {
+                const accountHomeSyncPending =
+                  !effectiveOffline &&
+                  (!authReady || !vaultReady || loadedScope !== storageScope || !initialHomeFeedSettled);
+                const lastActiveScope = (() => {
+                  try {
+                    return localStorage.getItem(LAST_ACTIVE_SCOPE_KEY);
+                  } catch {
+                    return null;
+                  }
+                })();
+                const effectiveHomeLoggedIn =
+                  Boolean(currentUser) ||
+                  (!authReady && Boolean(lastActiveScope && lastActiveScope !== 'guest'));
+                const hasPersonalHistoryForHome =
+                  effectiveHomeLoggedIn &&
+                  (forYouTracks.length >= 10 ||
+                    (loadedScope !== storageScope &&
+                      (() => {
+                        try {
+                          const hintScope =
+                            !authReady && !currentUser && lastActiveScope
+                              ? lastActiveScope
+                              : storageScope;
+                          return localStorage.getItem(`luna_has_jbi_${hintScope}`) !== '0';
+                        } catch {
+                          return true;
+                        }
+                      })()));
+
+                return (
                 <HomePage
                   tracks={homeTracks}
                   playlistRows={homePlaylistRows}
                   playlists={homePlaylists}
-                  isLoggedIn={Boolean(currentUser)}
-                  hasPersonalHistory={Boolean(currentUser)}
+                  isLoggedIn={effectiveHomeLoggedIn}
+                  hasPersonalHistory={hasPersonalHistoryForHome}
                   forYouTracks={forYouTracks}
-                  loading={homeLoading}
+                  loading={homeLoading || accountHomeSyncPending}
                   loadingMore={homeLoadingMore}
                   hasMore={homeHasMore}
                   error={homeError}
@@ -3585,7 +3655,8 @@ export default function App() {
                   audioQuality={settings.audioQuality}
                   instancePreset={settings.instancePreset}
                 />
-              )}
+                );
+              })()}
 
                 {activePage === 'library' && (
                   <LibraryPage
