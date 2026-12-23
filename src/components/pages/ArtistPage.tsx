@@ -8,7 +8,6 @@ import {
   Plus,
   RefreshCw,
   Shuffle,
-  User as UserIcon,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import type {

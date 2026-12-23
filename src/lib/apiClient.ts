@@ -1155,8 +1155,23 @@ async function probeBrowserAudioStreamUrl(url: string): Promise<boolean> {
       await resp.body?.cancel().catch(() => {});
       return false;
     }
-    const buf = await resp.arrayBuffer();
-    return buf.byteLength >= 512;
+    if (!resp.body) {
+      const buf = await resp.arrayBuffer();
+      return buf.byteLength >= 512;
+    }
+    const reader = resp.body.getReader();
+    let totalBytes = 0;
+    try {
+      while (totalBytes < 2048) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        totalBytes += value.byteLength;
+      }
+      await reader.cancel().catch(() => {});
+    } catch {
+      await reader.cancel().catch(() => {});
+    }
+    return totalBytes >= 512;
   } catch {
     return false;
   }
@@ -1731,7 +1746,7 @@ export async function getSuggestedQueueForTrack(
     }
   }
 
-  // 3. Browser direct Piped /streams/:videoId relatedStreams fallback
+  // 3. Browser direct Piped /streams/:videoId relatedStreams fallback (raced in parallel)
   const mirrors =
     preset === 'piped_kavin'
       ? ['https://pipedapi.kavin.rocks', 'https://api.piped.private.coffee', 'https://pipedapi.adminforge.de']
@@ -1739,55 +1754,75 @@ export async function getSuggestedQueueForTrack(
         ? ['https://pipedapi.adminforge.de', 'https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks']
         : ['https://api.piped.private.coffee', 'https://pipedapi.adminforge.de', 'https://pipedapi.kavin.rocks'];
 
-  for (const mirror of mirrors) {
-    if (signal?.aborted) return [];
+  if (!signal?.aborted) {
     try {
-      const resp = await fetch(`${mirror}/streams/${encodeURIComponent(track.id)}`, {
-        headers: { Accept: 'application/json' },
-        signal: signal || AbortSignal.timeout(4500),
-      });
-      if (!resp.ok) continue;
-      const json = (await resp.json()) as {
-        relatedStreams?: Array<{
-          url?: string;
-          title?: string;
-          uploaderName?: string;
-          duration?: number;
-          thumbnail?: string;
-          type?: string;
-        }>;
-      };
-      const out: Track[] = [];
-      for (const s of json.relatedStreams || []) {
-        if (s.type && s.type !== 'stream') continue;
-        const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-        const id = m?.[1];
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        const dur = Number(s.duration || 0);
-        const mins = Math.floor(dur / 60);
-        const secs = dur % 60;
-        out.push({
-          id,
-          title: s.title?.trim() || 'Untitled Track',
-          artist: s.uploaderName?.trim() || 'Unknown Artist',
-          durationSeconds: dur,
-          durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
-          thumbnail: upgradeThumbnailUrl(s.thumbnail, id),
-          source: 'newpipe',
-        });
+      const mirrorTracks = await Promise.any(
+        mirrors.map(async (mirror) => {
+          const mirrorController = new AbortController();
+          const timer = setTimeout(() => mirrorController.abort(), 3200);
+          const onParentAbort = () => mirrorController.abort();
+          signal?.addEventListener('abort', onParentAbort, { once: true });
+          try {
+            const resp = await fetch(`${mirror}/streams/${encodeURIComponent(track.id)}`, {
+              headers: { Accept: 'application/json' },
+              signal: mirrorController.signal,
+            });
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const json = (await resp.json()) as {
+              relatedStreams?: Array<{
+                url?: string;
+                title?: string;
+                uploaderName?: string;
+                duration?: number;
+                thumbnail?: string;
+                type?: string;
+              }>;
+            };
+            const out: Track[] = [];
+            const localSeen = new Set<string>([track.id]);
+            for (const s of json.relatedStreams || []) {
+              if (s.type && s.type !== 'stream') continue;
+              const m = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+              const id = m?.[1];
+              if (!id || localSeen.has(id)) continue;
+              localSeen.add(id);
+              const dur = Number(s.duration || 0);
+              const mins = Math.floor(dur / 60);
+              const secs = dur % 60;
+              out.push({
+                id,
+                title: s.title?.trim() || 'Untitled Track',
+                artist: stripTopicSuffix(s.uploaderName?.trim() || '') || 'Unknown Artist',
+                durationSeconds: dur,
+                durationLabel: `${mins}:${String(secs).padStart(2, '0')}`,
+                thumbnail: upgradeThumbnailUrl(s.thumbnail, id),
+                source: 'newpipe',
+              });
+            }
+            if (out.length === 0) throw new Error('Empty relatedStreams');
+            return out.slice(0, 25);
+          } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', onParentAbort);
+          }
+        })
+      );
+      if (!signal?.aborted && mirrorTracks.length > 0) {
+        return filterFresh(mirrorTracks);
       }
-      if (out.length > 0) return out.slice(0, 25);
     } catch {
-      // try next mirror
+      // all Piped mirrors unavailable; fall through to artist song search
     }
   }
 
   // 4. Artist search fallback if upstream relatedStreams unavailable
-  const cleanArtist = track.artist
-    .split(/[,&]/)[0]
-    .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
-    .trim();
+  const cleanArtist = stripTopicSuffix(
+    (track.artist || '')
+      .split('•')[0]
+      .split(/[,&]/)[0]
+      .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+      .trim()
+  );
   const q = cleanArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanArtist)
     ? cleanArtist
     : track.title;

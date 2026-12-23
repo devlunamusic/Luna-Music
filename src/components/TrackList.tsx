@@ -8,7 +8,7 @@ import {
   Plus,
   Upload,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../lib/apiClient';
 import type { AppSettings, LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
@@ -51,6 +51,24 @@ export function TrackList({
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const attachTargetRef = useRef<Track | null>(null);
+
+  useEffect(() => {
+    if (!openMenuId) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest('[data-track-menu-root="true"]')) return;
+      setOpenMenuId(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openMenuId]);
 
   const handleTriggerAttach = (track: Track) => {
     attachTargetRef.current = track;
@@ -218,6 +236,9 @@ export function TrackList({
 
                 <button
                   type="button"
+                  data-track-menu-root={openMenuId === track.id ? 'true' : undefined}
+                  aria-expanded={openMenuId === track.id}
+                  aria-haspopup="menu"
                   onClick={() => setOpenMenuId(openMenuId === track.id ? null : track.id)}
                   aria-label={`Add ${track.title} to playlist`}
                   title="Add to playlist"
@@ -231,7 +252,11 @@ export function TrackList({
                 </span>
 
                 {openMenuId === track.id && (
-                  <div className="absolute right-0 top-10 z-30 w-52 bg-zinc-950 border border-zinc-800 rounded-md shadow-lg p-1.5">
+                  <div
+                    role="menu"
+                    data-track-menu-root="true"
+                    className="absolute right-0 top-10 z-30 w-52 bg-zinc-950 border border-zinc-800 rounded-md shadow-lg p-1.5"
+                  >
                     <p className="px-2 py-1 text-[11px] text-zinc-500 border-b border-zinc-900 mb-1">
                       Add to Playlist
                     </p>

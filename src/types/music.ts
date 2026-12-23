@@ -146,7 +146,6 @@ export interface AppSettings {
   autoMix?: boolean;
   crossfadeSeconds?: number;
   crossfadeCurve?: CrossfadeCurve;
-  skipSilence?: boolean;
   audioNormalization?: boolean;
   instancePreset: 'auto' | 'piped_kavin' | 'piped_adminforge' | 'piped_private';
   monochromeArtwork: boolean;

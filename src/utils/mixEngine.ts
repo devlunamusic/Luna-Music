@@ -625,10 +625,132 @@ export function compareBpm(a?: TrackMixMeta | null, b?: TrackMixMeta | null): {
   return { diff, label: `${diff > 0 ? '+' : ''}${diff} BPM` };
 }
 
+function hashSeed(input: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+export interface AutoMixResolveOptions {
+  /** Deterministic seed per song pair (e.g. `${fromId}->${toId}`) so preload & transition stay locked */
+  seedKey?: string;
+  /** Previous transition preset used, so consecutive auto transitions stay varied */
+  previousPreset?: string | null;
+}
+
+function buildAutoPresetTransition(
+  preset: Exclude<MixPresetId, 'auto' | 'custom'>,
+  durationSec: number,
+  beatmatch: boolean,
+  beatmatchStartRatio: number,
+  inOffsetSec: number
+): ResolvedMixTransition {
+  const clampedRatio = beatmatch
+    ? Math.max(0.94, Math.min(1.06, beatmatchStartRatio))
+    : 1;
+  switch (preset) {
+    case 'blend':
+      return {
+        preset: 'blend',
+        durationSec,
+        curve: 'equal_power',
+        eqSweep: true,
+        volumeMode: 'overlap',
+        eqMode: 'bass_swap',
+        filterMode: 'none',
+        beatmatch,
+        beatmatchStartRatio: clampedRatio,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+    case 'wave':
+      return {
+        preset: 'wave',
+        durationSec,
+        curve: 'equal_power',
+        eqSweep: true,
+        volumeMode: 'overlap',
+        eqMode: 'bass_swap',
+        filterMode: 'wave_sweep',
+        beatmatch,
+        beatmatchStartRatio: clampedRatio,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+    case 'rise':
+      return {
+        preset: 'rise',
+        durationSec,
+        curve: 'equal_power',
+        eqSweep: true,
+        volumeMode: 'overlap',
+        eqMode: 'end_cut',
+        filterMode: 'rise_sweep',
+        beatmatch: false,
+        beatmatchStartRatio: 1,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+    case 'dissolve':
+      return {
+        preset: 'dissolve',
+        durationSec,
+        curve: 'smooth',
+        eqSweep: true,
+        volumeMode: 'dissolve_curve',
+        eqMode: 'end_cut',
+        filterMode: 'dissolve_sweep',
+        beatmatch: false,
+        beatmatchStartRatio: 1,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+    case 'fade':
+      return {
+        preset: 'fade',
+        durationSec,
+        curve: 'smooth',
+        eqSweep: true,
+        volumeMode: 'smooth_crossfade',
+        eqMode: 'bass_swap',
+        filterMode: 'none',
+        beatmatch: false,
+        beatmatchStartRatio: 1,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+    case 'melt':
+    default:
+      return {
+        preset: 'melt',
+        durationSec,
+        curve: 'smooth',
+        eqSweep: true,
+        volumeMode: 'melt_curve',
+        eqMode: 'bass_swap',
+        filterMode: 'melt_sweep',
+        beatmatch,
+        beatmatchStartRatio: clampedRatio,
+        outOffsetSec: durationSec,
+        inOffsetSec,
+        isAuto: true,
+      };
+  }
+}
+
 export function resolveMixTransition(
   transition: MixTransition | undefined | null,
   fromMeta?: TrackMixMeta | null,
-  toMeta?: TrackMixMeta | null
+  toMeta?: TrackMixMeta | null,
+  options?: AutoMixResolveOptions
 ): ResolvedMixTransition {
   const base = transition ?? DEFAULT_TRANSITION;
   const clampedIn = Math.max(0, Math.min(90, Math.round((base.inOffsetSec ?? 0) * 10) / 10));
@@ -682,77 +804,60 @@ export function resolveMixTransition(
     };
   }
 
-  // Smart Auto selection from the current presets based on BPM & harmonic key compatibility
+  // Smart Spotify/Apple Music-style Auto Mix selection:
+  // Choose a smooth, DJ-grade transition pool based on BPM & harmonic key compatibility,
+  // then pick deterministically per song pair so preload & crossfade timing stay perfectly synced
+  // while consecutive songs get varied transitions.
   const keyComp = compareKeys(fromMeta, toMeta);
   const bpmComp = compareBpm(fromMeta, toMeta);
   const absBpmDiff = bpmComp.diff === null ? null : Math.abs(bpmComp.diff);
+  const rawAutoRatio =
+    fromMeta?.bpm && toMeta?.bpm && fromMeta.bpm > 40 && toMeta.bpm > 40
+      ? fromMeta.bpm / toMeta.bpm
+      : 1;
+  const allowAutoBeatmatch = absBpmDiff !== null && absBpmDiff > 0 && absBpmDiff <= 10;
+
+  type AutoPreset = Exclude<MixPresetId, 'auto' | 'custom'>;
+  let pool: AutoPreset[];
+  let durations: number[];
 
   if (
     (keyComp.status === 'exact' || keyComp.status === 'harmonic') &&
     absBpmDiff !== null &&
-    absBpmDiff <= 6
+    absBpmDiff <= 8
   ) {
-    return {
-      preset: 'blend',
-      durationSec: 8,
-      curve: 'equal_power',
-      eqSweep: true,
-      volumeMode: 'overlap',
-      eqMode: 'bass_swap',
-      filterMode: 'none',
-      beatmatch,
-      beatmatchStartRatio,
-      outOffsetSec: 8,
-      inOffsetSec: clampedIn,
-      isAuto: true,
-    };
+    pool = ['blend', 'wave', 'melt'];
+    durations = [8, 10, 12];
+  } else if (absBpmDiff !== null && absBpmDiff >= 16) {
+    pool = ['rise', 'dissolve', 'fade'];
+    durations = [6, 7, 8];
+  } else if (keyComp.status === 'contrast') {
+    pool = ['fade', 'dissolve', 'melt'];
+    durations = [6, 7, 8];
+  } else {
+    pool = ['fade', 'melt', 'blend', 'wave', 'dissolve', 'rise'];
+    durations = [6, 8, 9, 10];
   }
-  if (absBpmDiff !== null && absBpmDiff >= 18) {
-    return {
-      preset: 'rise',
-      durationSec: 8,
-      curve: 'equal_power',
-      eqSweep: true,
-      volumeMode: 'overlap',
-      eqMode: 'end_cut',
-      filterMode: 'rise_sweep',
-      beatmatch,
-      beatmatchStartRatio,
-      outOffsetSec: 8,
-      inOffsetSec: clampedIn,
-      isAuto: true,
-    };
+
+  const prev = options?.previousPreset;
+  if (prev && pool.length > 1) {
+    const filtered = pool.filter((p) => p !== prev);
+    if (filtered.length > 0) pool = filtered;
   }
-  if (keyComp.status === 'contrast') {
-    return {
-      preset: 'fade',
-      durationSec: 8,
-      curve: 'smooth',
-      eqSweep: true,
-      volumeMode: 'smooth_crossfade',
-      eqMode: 'bass_swap',
-      filterMode: 'none',
-      beatmatch,
-      beatmatchStartRatio,
-      outOffsetSec: 8,
-      inOffsetSec: clampedIn,
-      isAuto: true,
-    };
-  }
-  return {
-    preset: 'melt',
-    durationSec: 8,
-    curve: 'smooth',
-    eqSweep: true,
-    volumeMode: 'melt_curve',
-    eqMode: 'bass_swap',
-    filterMode: 'melt_sweep',
-    beatmatch,
-    beatmatchStartRatio,
-    outOffsetSec: 8,
-    inOffsetSec: clampedIn,
-    isAuto: true,
-  };
+
+  const seed = options?.seedKey ? hashSeed(options.seedKey) : 0;
+  const chosenPreset = options?.seedKey ? pool[seed % pool.length] : pool[0];
+  const chosenDuration = options?.seedKey
+    ? durations[(seed >>> 5) % durations.length]
+    : durations[Math.min(1, durations.length - 1)];
+
+  return buildAutoPresetTransition(
+    chosenPreset,
+    chosenDuration,
+    allowAutoBeatmatch && (chosenPreset === 'blend' || chosenPreset === 'wave' || chosenPreset === 'melt'),
+    rawAutoRatio,
+    clampedIn
+  );
 }
 
 /**

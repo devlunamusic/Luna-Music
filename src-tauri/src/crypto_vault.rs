@@ -2158,7 +2158,7 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
         match quality {
             "saver" => br,
             "balanced" => {
-                let over_cap = if br > 132_000 { 10_000_000 } else { 0 };
+                let over_cap = if br > 136_000 { 10_000_000 } else { 0 };
                 over_cap + (br - 80_000).abs()
             }
             _ => {
@@ -2369,7 +2369,8 @@ fn pick_innertube_audio_candidates(
             _ => continue,
         };
         let bitrate = fmt
-            .get("bitrate")
+            .get("averageBitrate")
+            .or_else(|| fmt.get("bitrate"))
             .and_then(|v| v.as_i64())
             .unwrap_or(128_000);
         let content_length = fmt
@@ -2397,8 +2398,8 @@ fn pick_innertube_audio_candidates(
         a.0.cmp(&b.0).then_with(|| match quality {
             "saver" => a.1.cmp(&b.1),
             "balanced" => {
-                let sa = (if a.1 > 132_000 { 10_000_000 } else { 0 }) + (a.1 - 80_000).abs();
-                let sb = (if b.1 > 132_000 { 10_000_000 } else { 0 }) + (b.1 - 80_000).abs();
+                let sa = (if a.1 > 136_000 { 10_000_000 } else { 0 }) + (a.1 - 80_000).abs();
+                let sb = (if b.1 > 136_000 { 10_000_000 } else { 0 }) + (b.1 - 80_000).abs();
                 sa.cmp(&sb)
             }
             _ => {
@@ -3509,9 +3510,9 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a]/bestaudio[vcodec=none][acodec^=mp4a][abr<=64]",
-        "balanced" => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a]",
-        _ => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a]",
+        "saver" => "worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a][abr<=64]",
+        "balanced" => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]",
+        _ => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]",
     }
 }
 
@@ -3836,9 +3837,9 @@ async fn try_ytdlp_download(
             "--fragment-retries".into(),
             "2".into(),
             "-N".into(),
-            "6".into(),
+            "2".into(),
             "--max-filesize".into(),
-            "80M".into(),
+            "16M".into(),
         ]);
         if let Some((kind, ref rt_path)) = rt {
             args.push("--js-runtimes".into());
@@ -5308,10 +5309,18 @@ async fn fetch_upstream_slice(
         }
     }
 
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && start > 0 {
+        return Err("Upstream ignored Range header with non-206 status".into());
+    }
+
+    let expected_slice_max = (end_incl.saturating_sub(start).saturating_add(1) as usize)
+        .saturating_add(65_536)
+        .min(MAX_AUDIO_BYTES);
+
     let full_vec = if status == reqwest::StatusCode::PARTIAL_CONTENT {
-        read_response_bytes_with_stall_timeout(resp, 5, 10, MAX_AUDIO_BYTES).await?
+        read_response_bytes_with_stall_timeout(resp, 5, 10, expected_slice_max).await?
     } else {
-        read_response_bytes_with_stall_timeout(resp, 8, 45, MAX_AUDIO_BYTES).await?
+        read_response_bytes_with_stall_timeout(resp, 8, 35, MAX_AUDIO_BYTES.min(16 * 1024 * 1024)).await?
     };
 
     let resolved_mime = header_mime
@@ -5880,7 +5889,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             };
 
             const INITIAL_SLICE_SIZE: u64 = 32_768;
-            const SLICE_SIZE: u64 = 393_216;
+            const SLICE_SIZE: u64 = 131_072;
+            const STREAM_WINDOW_BYTES: u64 = 262_144;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
@@ -6021,7 +6031,10 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         .await;
                         return;
                     }
-                    let clamped_end = req_end.min(total.saturating_sub(1)).max(start);
+                    let clamped_end = req_end
+                        .min(total.saturating_sub(1))
+                        .min(start.saturating_add(STREAM_WINDOW_BYTES).saturating_sub(1))
+                        .max(start);
                     let resp_len = clamped_end.saturating_sub(start) + 1;
                     let hdr = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes {start}-{clamped_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
@@ -6107,8 +6120,11 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         .await;
                         return;
                     }
-                    let end_incl = total - 1;
-                    let resp_len = total - start;
+                    let end_incl = start
+                        .saturating_add(STREAM_WINDOW_BYTES)
+                        .saturating_sub(1)
+                        .min(total - 1);
+                    let resp_len = end_incl.saturating_sub(start) + 1;
                     let hdr = format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes {start}-{end_incl}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
                     );
@@ -6121,16 +6137,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     let _ = writer.flush().await;
 
-                    let mut ram_buf: Option<Vec<u8>> = if start == 0 && total <= MAX_AUDIO_BYTES as u64 {
-                        let mut v = Vec::with_capacity(total as usize);
-                        v.extend_from_slice(&first_bytes[..first_write_len]);
-                        Some(v)
-                    } else {
-                        None
-                    };
-
                     let mut offset = start + first_write_len as u64;
-                    if offset < total {
+                    if offset <= end_incl {
                         let ram_hit = {
                             let reg = LOCAL_STREAM_REGISTRY
                                 .get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
@@ -6145,8 +6153,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             }
                         };
                         if let Some(full_arc) = ram_hit {
-                            let rem_slice = &full_arc[offset as usize..total as usize];
-                            for chunk in rem_slice.chunks(262_144) {
+                            let rem_slice = &full_arc[offset as usize..=end_incl as usize];
+                            for chunk in rem_slice.chunks(131_072) {
                                 if writer.write_all(chunk).await.is_err() {
                                     return;
                                 }
@@ -6155,15 +6163,15 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             let _ = writer.shutdown().await;
                             return;
                         }
-                        if offset < total {
-                            let live_end = (offset + 131_072 - 1).min(total - 1);
+                        if offset <= end_incl {
+                            let live_end = (offset + 131_072 - 1).min(end_incl);
                             if let Err(e) = stream_open_range_to_writer(
                                 &proxy_client,
                                 &src,
                                 offset,
                                 Some(live_end),
                                 &mut writer,
-                                &mut ram_buf,
+                                &mut None,
                                 &mut offset,
                             )
                             .await
@@ -6173,16 +6181,16 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                 }
                             }
                         }
-                        if offset < total {
+                        if offset <= end_incl {
                             if let Err(e) = stream_concurrent_chunks_to_writer(
                                 &proxy_client,
                                 &src,
                                 &sources,
                                 offset,
-                                total - 1,
+                                end_incl,
                                 Some(total),
                                 &mut writer,
-                                &mut ram_buf,
+                                &mut None,
                                 &mut offset,
                             )
                             .await
@@ -6194,8 +6202,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         }
                     }
 
-                    while offset < total {
-                        let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
+                    while offset <= end_incl {
+                        let next_end = (offset + SLICE_SIZE - 1).min(end_incl);
                         match fetch_upstream_slice_with_retry(
                             &proxy_client,
                             &src,
@@ -6207,34 +6215,18 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         .await
                         {
                             Ok(next_res) if !next_res.slice.is_empty() => {
-                                let take_len = next_res.slice.len().min((total - offset) as usize);
+                                let take_len = next_res.slice.len().min((end_incl - offset + 1) as usize);
                                 if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
                                     return;
                                 }
                                 let _ = writer.flush().await;
-                                if let Some(ref mut v) = ram_buf {
-                                    v.extend_from_slice(&next_res.slice[..take_len]);
-                                }
                                 offset += take_len as u64;
                             }
                             _ => break,
                         }
                     }
 
-                    if let Some(full_bytes) = ram_buf {
-                        if full_bytes.len() as u64 == total && is_valid_audio_payload(&full_bytes) {
-                            upsert_stream_registry(
-                                track_id,
-                                CachedStreamEntry::Bytes {
-                                    data: Arc::new(full_bytes),
-                                    mime_type: resolved_mime,
-                                    provider,
-                                    created_ms: now_millis(),
-                                },
-                            )
-                            .await;
-                        }
-                    }
+                    let _ = writer.flush().await;
                     let _ = writer.shutdown().await;
                 } else if start > 0 {
                     // Open-ended range past byte 0 without known total: stream slices until EOF
@@ -6365,26 +6357,40 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 }
             } else {
                 let total = total_opt.unwrap_or(first_bytes.len() as u64);
-                let hdr = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
-                );
+                let use_partial = total > STREAM_WINDOW_BYTES;
+                let window_end = if use_partial {
+                    STREAM_WINDOW_BYTES.saturating_sub(1).min(total.saturating_sub(1))
+                } else {
+                    total.saturating_sub(1)
+                };
+                let resp_len = if total == 0 { 0 } else { window_end + 1 };
+                let hdr = if use_partial {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {resolved_mime}\r\nContent-Length: {resp_len}\r\nContent-Range: bytes 0-{window_end}/{total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {resolved_mime}\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: cross-origin\r\nAccess-Control-Allow-Origin: {cors_origin}\r\n{vary_hdr}Access-Control-Allow-Private-Network: true\r\nAccess-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\nConnection: close\r\n\r\n"
+                    )
+                };
                 if writer.write_all(hdr.as_bytes()).await.is_err() {
                     return;
                 }
-                if writer.write_all(&first_bytes).await.is_err() {
+                let first_write_len = first_bytes.len().min(resp_len as usize);
+                if writer.write_all(&first_bytes[..first_write_len]).await.is_err() {
                     return;
                 }
                 let _ = writer.flush().await;
-                let mut ram_buf: Option<Vec<u8>> = if total <= MAX_AUDIO_BYTES as u64 && first_bytes.len() as u64 <= total {
+                let mut ram_buf: Option<Vec<u8>> = if !use_partial && total <= MAX_AUDIO_BYTES as u64 && first_write_len as u64 <= total {
                     let mut v = Vec::with_capacity(total as usize);
-                    v.extend_from_slice(&first_bytes);
+                    v.extend_from_slice(&first_bytes[..first_write_len]);
                     Some(v)
                 } else {
                     None
                 };
-                let mut offset = first_bytes.len() as u64;
-                if offset < total {
-                    let live_end = (offset + 262_144 - 1).min(total - 1);
+                let mut offset = first_write_len as u64;
+                if total > 0 && offset <= window_end {
+                    let live_end = (offset + 131_072 - 1).min(window_end);
                     if let Err(e) = stream_open_range_to_writer(
                         &proxy_client,
                         &src,
@@ -6401,13 +6407,13 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         }
                     }
                 }
-                if offset < total {
+                if total > 0 && offset <= window_end {
                     if let Err(e) = stream_concurrent_chunks_to_writer(
                         &proxy_client,
                         &src,
                         &sources,
                         offset,
-                        total - 1,
+                        window_end,
                         Some(total),
                         &mut writer,
                         &mut ram_buf,
@@ -6420,8 +6426,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         }
                     }
                 }
-                while offset < total {
-                    let next_end = (offset + SLICE_SIZE - 1).min(total - 1);
+                while total > 0 && offset <= window_end {
+                    let next_end = (offset + SLICE_SIZE - 1).min(window_end);
                     match fetch_upstream_slice_with_retry(
                         &proxy_client,
                         &src,
@@ -6433,7 +6439,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     .await
                     {
                         Ok(next_res) if !next_res.slice.is_empty() => {
-                            let take_len = next_res.slice.len().min((total - offset) as usize);
+                            let take_len = next_res.slice.len().min((window_end - offset + 1) as usize);
                             if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
                                 return;
                             }
@@ -6460,6 +6466,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         .await;
                     }
                 }
+                let _ = writer.flush().await;
                 let _ = writer.shutdown().await;
             }
         }
@@ -10130,7 +10137,7 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        for page in [
+        let home_pages = [
             &us_top_page,
             &charts_extra_page,
             &viral_extra_page,
@@ -10138,7 +10145,8 @@ pub async fn vault_fetch_home_feed(
             &chill_page,
             &dance_page,
             &fourth_page,
-        ] {
+        ];
+        for page in &home_pages {
             let mut nodes = Vec::new();
             collect_objects_by_key(page, "musicResponsiveListItemRenderer", &mut nodes);
             for node in nodes {
@@ -10149,6 +10157,62 @@ pub async fn vault_fetch_home_feed(
                         && seen_tracks.insert(parsed.id.clone())
                     {
                         tracks.push(parsed);
+                    }
+                }
+            }
+        }
+        if tracks.len() < 24 {
+            let mut extra_pls: Vec<String> = Vec::new();
+            for row in &playlist_rows {
+                for pl in row.items.iter().take(2) {
+                    if pl.id.starts_with("VL") && !extra_pls.contains(&pl.id) {
+                        extra_pls.push(pl.id.clone());
+                        if extra_pls.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if extra_pls.len() >= 2 {
+                    break;
+                }
+            }
+            for pl_id in extra_pls {
+                if tracks.len() >= 36 {
+                    break;
+                }
+                if let Some(pl_page) = fetch_ytm_browse_json(&client, &pl_id, None).await {
+                    let mut nodes = Vec::new();
+                    collect_objects_by_key(&pl_page, "musicResponsiveListItemRenderer", &mut nodes);
+                    for node in nodes {
+                        if let Some(parsed) = parse_ytm_responsive_item(node) {
+                            if parsed.duration_seconds > 0
+                                && parsed.is_audio == Some(true)
+                                && !has_video_title_marker(&parsed.title)
+                                && seen_tracks.insert(parsed.id.clone())
+                            {
+                                tracks.push(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if tracks.len() < 20 {
+            for page in &home_pages {
+                let mut nodes = Vec::new();
+                collect_objects_by_key(page, "musicResponsiveListItemRenderer", &mut nodes);
+                for node in nodes {
+                    if let Some(mut parsed) = parse_ytm_responsive_item(node) {
+                        if parsed.duration_seconds > 0
+                            && parsed.is_audio != Some(false)
+                            && !has_video_title_marker(&parsed.title)
+                            && seen_tracks.insert(parsed.id.clone())
+                        {
+                            if parsed.is_audio.is_none() {
+                                parsed.is_audio = Some(true);
+                            }
+                            tracks.push(parsed);
+                        }
                     }
                 }
             }
@@ -10171,8 +10235,8 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
-    // Music-only Piped fallback for tracks if YouTube Music browse returned 0 tracks
-    if tracks.is_empty() {
+    // Music-only Piped fallback for tracks if YouTube Music browse returned fewer than 15 tracks
+    if tracks.len() < 15 {
         let queries = [
             "Top+Hits+Music",
             "Trending+Music+Hits",
@@ -10241,7 +10305,7 @@ pub async fn vault_fetch_home_feed(
                     is_audio: Some(true),
                 });
             }
-            if !tracks.is_empty() {
+            if tracks.len() >= 15 {
                 break;
             }
         }

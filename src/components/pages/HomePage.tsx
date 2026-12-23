@@ -1,5 +1,5 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, WifiOff } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { prewarmStreamInfo } from '../../lib/apiClient';
 import type {
   AppSettings,
@@ -185,6 +185,24 @@ export function HomePage({
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!openMenuId) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest('[data-home-menu-root="true"]')) return;
+      setOpenMenuId(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenMenuId(null);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [openMenuId]);
+
   const isDisallowedHomePlaylistRow = (row: PlaylistRow): boolean => {
     const id = (row.id || '').trim().toLowerCase();
     const title = (row.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -265,6 +283,9 @@ export function HomePage({
 
           <button
             type="button"
+            data-home-menu-root={menuOpen ? 'true' : undefined}
+            aria-expanded={menuOpen}
+            aria-haspopup="menu"
             onClick={() => setOpenMenuId(menuOpen ? null : menuKey)}
             aria-label={`Track options for ${track.title}`}
             className="w-7 h-7 rounded flex items-center justify-center text-[#9E9E9E] hover:text-white cursor-pointer"
@@ -274,7 +295,11 @@ export function HomePage({
         </div>
 
         {menuOpen && (
-          <div className="absolute right-1 top-12 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-lg p-1.5">
+          <div
+            role="menu"
+            data-home-menu-root="true"
+            className="absolute right-1 top-12 z-30 w-52 bg-[#1A1A1A] border border-zinc-800 rounded-md shadow-lg p-1.5"
+          >
             <button
               type="button"
               onClick={() => {
@@ -378,12 +403,27 @@ export function HomePage({
 
       {/* Top Tracks — Compact 3-Column Grid */}
       <section className="flex flex-col gap-2.5 pt-1">
-        {isOffline || loading ? (
+        {isOffline ? (
           <div aria-hidden="true" className="flex flex-col gap-2.5">
             <div className="h-8" />
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
               {Array.from({ length: 15 }).map((_, i) => (
                 <div key={i} className="h-14" />
+              ))}
+            </div>
+          </div>
+        ) : loading ? (
+          <div className="flex flex-col gap-2.5">
+            <div className="h-8 w-28 bg-[#1C1C1C] rounded animate-pulse" />
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
+              {Array.from({ length: 15 }).map((_, i) => (
+                <div key={i} className="h-14 px-2 py-1.5 flex items-center gap-3">
+                  <div className="w-11 h-11 rounded-md bg-[#1C1C1C] animate-pulse shrink-0" />
+                  <div className="flex-1 min-w-0 flex flex-col gap-1.5">
+                    <div className="h-3.5 w-3/4 bg-[#1C1C1C] rounded animate-pulse" />
+                    <div className="h-3 w-1/2 bg-[#1C1C1C] rounded animate-pulse" />
+                  </div>
+                </div>
               ))}
             </div>
           </div>
@@ -452,7 +492,7 @@ export function HomePage({
             </div>
 
             <div className="flex gap-1.5 overflow-x-auto overscroll-x-contain touch-pan-x touch-pan-y no-scrollbar select-none">
-            {forYouTracks.map((track) => {
+            {visibleForYou.map((track) => {
               const isCurrent = track.id === currentTrackId;
 
               return (
@@ -462,7 +502,7 @@ export function HomePage({
                   onPointerDown={() => {
                     if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
                   }}
-                  onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, forYouTracks))}
+                  onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, visibleForYou))}
                   className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
                 >
                   <div className="group/card relative w-[183px] h-[183px] rounded-lg overflow-hidden shrink-0">

@@ -1,7 +1,6 @@
 import { AlertCircle, ChevronLeft, ChevronRight, Minus, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { evictArtistAvatarCache } from './components/ArtistAvatar';
-import { ArtworkImage } from './components/ArtworkImage';
 import { AuthModal } from './components/AuthModal';
 import { FullPlayer } from './components/FullPlayer';
 import { PlayerBar } from './components/PlayerBar';
@@ -142,7 +141,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoMix: false,
   crossfadeSeconds: 4,
   crossfadeCurve: 'equal_power',
-  skipSilence: false,
   audioNormalization: true,
   instancePreset: 'auto',
   monochromeArtwork: false,
@@ -440,6 +438,19 @@ function rotateFreshTopTracks(tracks: Track[]): Track[] {
   return ordered;
 }
 
+function mergeForYouHomeTracks(personalized: Track[], chart: Track[]): Track[] {
+  const rotatedPersonalized = rotateFreshTopTracks(personalized);
+  if (rotatedPersonalized.length >= 15 || chart.length === 0) {
+    if (rotatedPersonalized.length === 0) {
+      return rotateFreshTopTracks(chart);
+    }
+    if (chart.length === 0) return rotatedPersonalized;
+  }
+  const seen = new Set(rotatedPersonalized.map((t) => t.id));
+  const remainingChart = rotateFreshTopTracks(chart.filter((t) => !seen.has(t.id)));
+  return [...rotatedPersonalized, ...remainingChart];
+}
+
 function pickHistorySeedTracks(
   recent: Track[],
   stats: StreamHistoryStat[],
@@ -707,6 +718,9 @@ export default function App() {
   const [recentSearches, setRecentSearches] = useState<Track[]>([]);
   const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
   const personalizedSignatureRef = useRef<string | null>(null);
+  const homeFeedSeqRef = useRef(0);
+  const chartHomeTracksRef = useRef<Track[]>([]);
+  const personalizedHomeTracksRef = useRef<Track[]>([]);
   const homeTracksRef = useRef<Track[]>(homeTracks);
   homeTracksRef.current = homeTracks;
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
@@ -774,6 +788,7 @@ export default function App() {
   const trackMixMetaRef = useRef<TrackMixMetaStore>(trackMixMeta);
   trackMixMetaRef.current = trackMixMeta;
   const activeMixPlaylistIdRef = useRef<string | null>(null);
+  const lastAutoMixPresetRef = useRef<string | null>(null);
 
   const handleUpdatePlaylistMix = useCallback((playlistId: string, next: PlaylistMixConfig) => {
     setPlaylistMixStore((prev) => {
@@ -804,11 +819,16 @@ export default function App() {
         const toMeta = trackMixMetaRef.current[toTrack.id];
         const plId = activeMixPlaylistIdRef.current;
         const cfg = plId ? playlistMixStoreRef.current[plId] : undefined;
+        const seedKey = `${fromTrack.id}->${toTrack.id}`;
+        const autoOpts = { seedKey, previousPreset: lastAutoMixPresetRef.current };
         if (cfg?.enabled) {
           const tx = cfg.transitions[getTransitionKey(fromTrack.id, toTrack.id)];
-          return resolveMixTransition(tx, fromMeta, toMeta);
+          return resolveMixTransition(tx, fromMeta, toMeta, autoOpts);
         }
-        return resolveMixTransition(null, fromMeta, toMeta);
+        return resolveMixTransition(null, fromMeta, toMeta, autoOpts);
+      },
+      onTransitionStarted: (preset: string) => {
+        lastAutoMixPresetRef.current = preset;
       },
       onTrackMixMetaAnalyzed: (trackId: string, meta: TrackMixMeta) => {
         const existing = trackMixMetaRef.current[trackId];
@@ -826,8 +846,6 @@ export default function App() {
   playerTimeRef.current = player.currentTime;
   const playerPlayingRef = useRef<boolean>(player.isPlaying);
   playerPlayingRef.current = player.isPlaying;
-  const playerQueueRef = useRef<Track[]>(player.queue);
-  playerQueueRef.current = player.queue;
   const playerClearErrorRef = useRef(player.clearError);
   playerClearErrorRef.current = player.clearError;
   const storageScopeRef = useRef<string>(storageScope);
@@ -1440,7 +1458,7 @@ export default function App() {
             if (
               !effectiveOffline &&
               cloudHasHistory &&
-              (!personalizedSignatureRef.current || cloudTopChanged)
+              (personalizedHomeTracksRef.current.length === 0 || cloudTopChanged)
             ) {
               const cloudSeeds = pickHistorySeedTracks(
                 cloud.streamHistory,
@@ -1448,22 +1466,20 @@ export default function App() {
                 enrichedLiked
               );
               if (cloudSeeds.length > 0) {
+                const cloudSig = cloudSeeds.map((s) => s.id).join(',');
+                personalizedSignatureRef.current = cloudSig;
                 void getPersonalizedTopTracks(
                   cloudSeeds,
                   settingsRef.current.instancePreset
                 )
                   .then((suggested) => {
-                    if (!active || suggested.length === 0) return;
-                    personalizedSignatureRef.current = cloudSeeds.map((s) => s.id).join(',');
-                    const seenIds = new Set(suggested.map((t) => t.id));
-                    const merged =
-                      suggested.length >= 15
-                        ? suggested
-                        : [
-                            ...suggested,
-                            ...homeTracksRef.current.filter((t) => !seenIds.has(t.id)),
-                          ];
-                    setHomeTracks(rotateFreshTopTracks(merged));
+                    if (!active || storageScopeRef.current !== storageScope || suggested.length === 0) return;
+                    personalizedHomeTracksRef.current = suggested;
+                    const baseChart =
+                      chartHomeTracksRef.current.length > 0
+                        ? chartHomeTracksRef.current
+                        : homeTracksRef.current;
+                    setHomeTracks(mergeForYouHomeTracks(suggested, baseChart));
                   })
                   .catch(() => {});
               }
@@ -1670,6 +1686,8 @@ export default function App() {
   }, [activePage, searchOpen, nowPlayingOpen]);
 
   const fetchHomeFeed = useCallback(async (forceSpinner = false) => {
+    const feedSeq = ++homeFeedSeqRef.current;
+    const expectedScope = storageScopeRef.current;
     const showSpinner = forceSpinner || !hasHomeContentRef.current;
     if (showSpinner) {
       setHomeLoading(true);
@@ -1679,59 +1697,59 @@ export default function App() {
       .then((status) => setApiStatus(status))
       .catch(() => {});
 
-    try {
-      const historySeeds = currentUserRef.current
-        ? pickHistorySeedTracks(
-            recentTracksRef.current,
-            streamStatsRef.current,
-            likedEntriesRef.current
-          )
-        : [];
-      const [homeOutcome, personalizedOutcome] = await Promise.allSettled([
-        getHomeFeed(
-          1,
-          settings.instancePreset,
-          forceSpinner
-        ),
-        historySeeds.length > 0
-          ? getPersonalizedTopTracks(
-              historySeeds,
-              settings.instancePreset
-            )
-          : Promise.resolve([] as Track[]),
-      ]);
+    const historySeeds = pickHistorySeedTracks(
+      recentTracksRef.current,
+      streamStatsRef.current,
+      likedEntriesRef.current
+    );
+    const seedSig = historySeeds.map((s) => s.id).join(',');
 
-      const data =
-        homeOutcome.status === 'fulfilled'
-          ? homeOutcome.value
-          : { tracks: [], playlists: [], playlistRows: [], hasMore: false, source: 'unavailable' };
+    // Fetch personalized tracks concurrently without blocking initial Home render
+    if (historySeeds.length > 0) {
+      void getPersonalizedTopTracks(historySeeds, settings.instancePreset)
+        .then((suggested) => {
+          if (
+            homeFeedSeqRef.current !== feedSeq ||
+            storageScopeRef.current !== expectedScope ||
+            suggested.length === 0
+          ) {
+            return;
+          }
+          personalizedSignatureRef.current = seedSig;
+          personalizedHomeTracksRef.current = suggested;
+          const chartBase =
+            chartHomeTracksRef.current.length > 0
+              ? chartHomeTracksRef.current
+              : homeTracksRef.current;
+          setHomeTracks(mergeForYouHomeTracks(suggested, chartBase));
+        })
+        .catch(() => {});
+    }
+
+    try {
+      const data = await getHomeFeed(1, settings.instancePreset, forceSpinner);
+      if (homeFeedSeqRef.current !== feedSeq || storageScopeRef.current !== expectedScope) {
+        return;
+      }
 
       const nextChartTracks = data.tracks || [];
-      const personalizedTracks =
-        personalizedOutcome.status === 'fulfilled' ? personalizedOutcome.value : [];
       const nextRows = data.playlistRows || [];
       const nextPlaylists = data.playlists || [];
       const hasCollections = nextRows.length > 0 || nextPlaylists.length > 0;
+      const existingPersonalized = personalizedHomeTracksRef.current;
       const hasLiveContent =
-        personalizedTracks.length > 0 || nextChartTracks.length > 0 || hasCollections;
+        existingPersonalized.length > 0 || nextChartTracks.length > 0 || hasCollections;
 
       if (hasLiveContent) {
-        if (personalizedTracks.length > 0) {
-          personalizedSignatureRef.current = historySeeds.map((s) => s.id).join(',');
-          const seenIds = new Set(personalizedTracks.map((t) => t.id));
-          const mergedTracks =
-            personalizedTracks.length >= 15
-              ? personalizedTracks
-              : [
-                  ...personalizedTracks,
-                  ...nextChartTracks.filter((t) => !seenIds.has(t.id)),
-                ];
-          const finalTracks = rotateFreshTopTracks(mergedTracks);
-          setHomeTracks(finalTracks);
-        } else if (nextChartTracks.length > 0) {
-          personalizedSignatureRef.current = null;
-          const finalTracks = rotateFreshTopTracks(nextChartTracks);
-          setHomeTracks(finalTracks);
+        if (nextChartTracks.length > 0) {
+          chartHomeTracksRef.current = nextChartTracks;
+        }
+        const merged = mergeForYouHomeTracks(
+          existingPersonalized,
+          nextChartTracks.length > 0 ? nextChartTracks : chartHomeTracksRef.current
+        );
+        if (merged.length > 0) {
+          setHomeTracks(merged);
         }
         if (hasCollections) {
           setHomePlaylistRows(nextRows);
@@ -1748,11 +1766,17 @@ export default function App() {
         }
       }
     } catch (err) {
-      if (!hasHomeContentRef.current) {
+      if (
+        homeFeedSeqRef.current === feedSeq &&
+        storageScopeRef.current === expectedScope &&
+        !hasHomeContentRef.current
+      ) {
         setHomeError(err instanceof Error ? err.message : 'Unable to load live music charts');
       }
     } finally {
-      setHomeLoading(false);
+      if (homeFeedSeqRef.current === feedSeq && storageScopeRef.current === expectedScope) {
+        setHomeLoading(false);
+      }
     }
   }, [settings.instancePreset]);
 
@@ -2644,7 +2668,7 @@ export default function App() {
       const suggestSeq = ++queueSuggestSeqRef.current;
 
       const shouldSuggest = Boolean(options?.suggestQueue) || !queue || queue.length <= 1;
-      const initialQueue = options?.suggestQueue ? [track] : queue;
+      const initialQueue = shouldSuggest ? [track] : queue;
       player.playTrack(track, initialQueue);
 
       if (shouldSuggest && !effectiveOffline) {
@@ -2665,6 +2689,7 @@ export default function App() {
           .catch(() => {})
           .finally(() => {
             if (queueSuggestSeqRef.current === suggestSeq) {
+              queueSuggestAbortRef.current = null;
               setQueueSuggestLoading(false);
             }
           });
@@ -2674,6 +2699,22 @@ export default function App() {
     },
     [effectiveOffline, player, settings.instancePreset]
   );
+
+  // Cancel any in-flight suggestion request when going offline or unmounting
+  useEffect(() => {
+    if (effectiveOffline) {
+      queueSuggestAbortRef.current?.abort();
+      queueSuggestAbortRef.current = null;
+      setQueueSuggestLoading(false);
+    }
+  }, [effectiveOffline]);
+
+  useEffect(() => {
+    return () => {
+      queueSuggestAbortRef.current?.abort();
+      queueSuggestAbortRef.current = null;
+    };
+  }, []);
 
   const handleAddTracksToQueue = useCallback(
     (tracksToAdd: Track[]) => {
@@ -3715,7 +3756,15 @@ export default function App() {
               monochromeArtwork={settings.monochromeArtwork}
               suggestLoading={queueSuggestLoading}
               onClose={() => setQueueOpen(false)}
-              onPlayTrack={(t) => handlePlayTrack(t, player.queue)}
+              onPlayTrack={(t) =>
+                handlePlayTrack(
+                  t,
+                  player.queue,
+                  activeMixPlaylistIdRef.current
+                    ? { mixPlaylistId: activeMixPlaylistIdRef.current }
+                    : undefined
+                )
+              }
               onReorderQueue={player.reorderQueue}
               onRemoveFromQueue={player.removeFromQueue}
               onClearAll={() => player.clearQueue({ keepCurrent: false })}

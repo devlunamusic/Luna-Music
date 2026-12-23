@@ -17,7 +17,6 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { EQ_PRESETS, type EqPresetId } from '../../hooks/useAudioPlayer';
 import type { User } from '../../lib/firebase';
-import { isTauriRuntime } from '../../lib/vaultBridge';
 import type {
   ApiStatus,
   AppSettings,
@@ -96,7 +95,7 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'playback',
         label: 'Playback',
         keywords:
-          'playback streaming audio quality bitrate download quality auto mix transition skip silence outro intro equalizer eq speed normalization sound level',
+          'playback streaming audio quality bitrate download quality auto mix transition queue equalizer eq speed normalization sound level',
         icon: Play,
       },
     ],
@@ -219,7 +218,6 @@ export function SettingsPage({
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [savingDisplayName, setSavingDisplayName] = useState(false);
   const [freeStorageBytes, setFreeStorageBytes] = useState<number | null>(null);
-  const desktopRuntime = isTauriRuntime();
 
   useEffect(() => {
     if (!requestedSection) return;
@@ -742,7 +740,7 @@ export function SettingsPage({
                         Enable Auto Mix
                       </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Blend smoothly between tracks using smart preset transitions
+                        Seamlessly blends songs together with varied DJ-style transitions, beatmatching, and automatic overlap timing
                       </p>
                     </div>
                     <ToggleSwitch
@@ -751,31 +749,6 @@ export function SettingsPage({
                       onToggle={() =>
                         onUpdateSettings({ autoMix: !(settings.autoMix ?? false) })
                       }
-                    />
-                  </div>
-
-                  {/* Skip Silence */}
-                  <div
-                    className={`px-1 py-4 flex items-center justify-between gap-4 transition-opacity ${
-                      settings.autoMix ? 'opacity-100' : 'opacity-55'
-                    }`}
-                  >
-                    <div>
-                      <p className="text-sm font-medium text-white">Skip Silence</p>
-                      <p className="text-xs text-zinc-400 mt-0.5">
-                        Start the next song before quiet outros end and skip silent intros in Auto Mix
-                      </p>
-                    </div>
-                    <ToggleSwitch
-                      checked={settings.skipSilence ?? false}
-                      label="Toggle Skip Silence"
-                      onToggle={() => {
-                        const nextSkip = !(settings.skipSilence ?? false);
-                        onUpdateSettings({
-                          ...(nextSkip ? { autoMix: true } : {}),
-                          skipSilence: nextSkip,
-                        });
-                      }}
                     />
                   </div>
                 </div>

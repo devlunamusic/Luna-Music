@@ -73,8 +73,6 @@ export function DownloadsPage({
   isOffline,
   offlineModeEnabled,
   onToggleOfflineMode,
-  isLoggedIn,
-  onOpenAuth,
   currentTrackId,
   isPlaying,
   onPlayTrack,

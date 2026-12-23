@@ -5,7 +5,7 @@ import {
   Pause,
   Play,
   RotateCcw,
-  Sparkles,
+  X,
 } from 'lucide-react';
 import {
   useCallback,
@@ -248,9 +248,9 @@ function samplePoints(evaluator: (p: number) => number, anchors = [0, 0.35, 0.65
 }
 
 function layerColor(layer: CurveLayer): string {
-  if (layer === 'volume') return '#38BDF8';
-  if (layer === 'eq') return '#FACC15';
-  return '#E855A0';
+  if (layer === 'volume') return '#E4F0CC';
+  if (layer === 'eq') return '#E8C48B';
+  return '#9CC5E8';
 }
 
 interface ActivePreviewNodes {
@@ -308,6 +308,7 @@ export function MixTransitionPanel({
   audioQuality = 'best',
   isOffline = false,
   onChange,
+  onApplyToAll,
   onUpdateTrackMeta,
   onClose,
 }: MixTransitionPanelProps) {
@@ -1227,10 +1228,10 @@ export function MixTransitionPanel({
 
           return (
             <g key={i} opacity={baseAlpha}>
-              <rect x={x} y={centerY - lowH} width={barW} height={lowH * 2} rx={0.7} fill="#2142B8" />
-              <rect x={x} y={centerY - midH} width={barW} height={midH * 2} rx={0.7} fill="#B56E2C" />
+              <rect x={x} y={centerY - lowH} width={barW} height={lowH * 2} rx={0.7} fill="#4A554E" />
+              <rect x={x} y={centerY - midH} width={barW} height={midH * 2} rx={0.7} fill="#9BA69B" />
               {inWindow && (
-                <rect x={x} y={centerY - hiH} width={barW} height={hiH * 2} rx={0.5} fill="#F5E9D6" />
+                <rect x={x} y={centerY - hiH} width={barW} height={hiH * 2} rx={0.5} fill="#E4F0CC" />
               )}
             </g>
           );
@@ -1240,18 +1241,21 @@ export function MixTransitionPanel({
   };
 
   const renderTrackRow = (track: Track, meta: TrackMixMeta | null | undefined, which: 'from' | 'to') => (
-    <div className="flex items-center justify-between gap-3 px-4">
-      <div className="flex items-center gap-3 min-w-0 flex-1">
+    <div className="flex items-center justify-between gap-3 px-5">
+      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+        <span className="font-mono text-[10px] tracking-wide text-zinc-500 w-7 shrink-0">
+          {which === 'from' ? 'OUT' : 'IN'}
+        </span>
         <ArtworkImage
           src={track.thumbnail}
           trackId={track.id}
           alt={track.title}
-          className="w-10 h-10 rounded-md shrink-0"
+          className="w-8 h-8 rounded-md shrink-0"
           monochrome={monochromeArtwork}
         />
         <div className="min-w-0 flex items-baseline gap-1.5 truncate">
-          <span className="text-xs font-semibold text-white truncate">{track.title}</span>
-          <span aria-hidden="true" className="text-zinc-500 text-[11px] shrink-0">
+          <span className="text-xs font-medium text-white truncate">{track.title}</span>
+          <span aria-hidden="true" className="text-zinc-600 text-[11px] shrink-0">
             ·
           </span>
           <span className="text-[11px] text-zinc-400 truncate">{track.artist}</span>
@@ -1262,16 +1266,19 @@ export function MixTransitionPanel({
         type="button"
         onClick={() => setEditingMetaFor((cur) => (cur === which ? null : which))}
         title="Click to edit BPM & musical key"
-        className="flex items-center gap-1.5 shrink-0 cursor-pointer group"
+        className="flex items-center gap-2 shrink-0 cursor-pointer group px-2 py-1 rounded-md hover:bg-white/[0.06] transition-colors"
       >
-        <span className="text-[11px] font-medium text-zinc-300 group-hover:text-white tabular-nums transition-colors">
+        <span className="font-mono text-[11px] text-zinc-300 group-hover:text-white tabular-nums transition-colors">
           {meta?.bpm ? `${meta.bpm} BPM` : '— BPM'}
         </span>
+        <span aria-hidden="true" className="text-zinc-600 text-[11px]">
+          ·
+        </span>
         <span
-          className={`inline-flex items-center justify-center min-w-[26px] h-[20px] px-1.5 rounded-[5px] text-[10px] font-bold tabular-nums leading-none ${
+          className={`font-mono text-[11px] font-semibold tabular-nums transition-colors ${
             meta?.camelot
-              ? 'bg-[#2EE6C5] text-black'
-              : 'bg-white/10 text-zinc-400 group-hover:text-white'
+              ? 'text-[#E4F0CC]'
+              : 'text-zinc-500 group-hover:text-zinc-300'
           }`}
         >
           {meta?.camelot || '—'}
@@ -1286,9 +1293,11 @@ export function MixTransitionPanel({
     const bpmVal = meta?.bpm ? String(meta.bpm) : '';
     const keyVal = meta?.key || '';
     return (
-      <div className="mx-4 px-3 py-2 rounded-xl bg-[#1E1E1E] border border-white/10 flex items-center justify-between gap-2">
-        <span className="text-[11px] text-zinc-300 truncate">{track.title}</span>
-        <div className="flex items-center gap-1.5 shrink-0">
+      <div className="mx-5 px-3 py-2 rounded-lg bg-[#161616] border border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+        <span className="text-[11px] text-zinc-400 truncate">
+          {which === 'from' ? 'Outgoing' : 'Incoming'} tempo &amp; key
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
           <input
             type="number"
             min={50}
@@ -1319,7 +1328,7 @@ export function MixTransitionPanel({
                 });
               }
             }}
-            className="w-16 h-7 px-2 rounded-md bg-black/50 border border-white/10 text-[11px] font-mono tabular-nums text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#2EE6C5]"
+            className="w-16 h-7 px-2 rounded-md bg-black/60 border border-white/[0.1] text-[11px] font-mono tabular-nums text-white placeholder:text-zinc-500 focus:outline-none focus:border-[#E4F0CC]"
           />
           <select
             value={keyVal}
@@ -1337,7 +1346,7 @@ export function MixTransitionPanel({
                 source: 'manual',
               });
             }}
-            className="h-7 px-1.5 rounded-md bg-black/50 border border-white/10 text-[11px] text-white focus:outline-none focus:border-[#2EE6C5]"
+            className="h-7 px-2 rounded-md bg-black/60 border border-white/[0.1] text-[11px] text-white focus:outline-none focus:border-[#E4F0CC]"
           >
             <option value="">Key</option>
             {MUSICAL_KEY_OPTIONS.map((k) => (
@@ -1407,402 +1416,253 @@ export function MixTransitionPanel({
         role="dialog"
         aria-modal="true"
         aria-label="Edit mix transition"
-        className="w-full max-w-[442px] rounded-3xl bg-[#111111] border border-white/10 shadow-2xl py-4 flex flex-col gap-3.5 max-h-[94vh] overflow-y-auto no-scrollbar overflow-x-hidden"
+        className="w-full max-w-[760px] rounded-2xl bg-[#0E0E0E] border border-white/[0.09] shadow-2xl flex flex-col max-h-[92vh] overflow-y-auto no-scrollbar overflow-x-hidden"
       >
-        {/* Top Outgoing Track Row */}
-        {renderTrackRow(fromTrack, fromMeta, 'from')}
-        {editingMetaFor === 'from' && renderInlineMetaEditor('from')}
-
-        {/* Stacked Draggable Waveform Overlap Window */}
-        <div className="relative w-full h-[214px] select-none overflow-hidden">
-          {/* Dark rounded overlap window box */}
-          <div
-            className="absolute top-0 bottom-[14px] rounded-2xl bg-[#222222] border border-white/[0.06] pointer-events-none"
-            style={{
-              left: `${(BLEED_WIDTH / TOTAL_SVG_W) * 100}%`,
-              width: `${(OVERLAP_BOX_WIDTH / TOTAL_SVG_W) * 100}%`,
+        {/* Studio Header */}
+        <div className="flex items-center justify-between gap-4 px-5 py-4 border-b border-white/[0.07]">
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-white tracking-tight">Transition Editor</h2>
+            <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+              {fromTrack.title}
+              <span aria-hidden="true" className="mx-1.5 text-zinc-600">→</span>
+              {toTrack.title}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              stopPreview(false);
+              onClose();
             }}
-          />
-
-          {/* Transparent drag hit-zone: Upper track (Track A outro offset) */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Drag outgoing track position"
-            aria-valuemin={1}
-            aria-valuemax={Math.round(maxTrackAOffset)}
-            aria-valuenow={Math.round(displayOutOffset)}
-            onPointerDown={(e) => startWaveformDrag('from', e)}
-            onPointerMove={(e) => moveWaveformDrag('from', e)}
-            onPointerUp={endWaveformDrag}
-            onPointerCancel={endWaveformDrag}
-            className="absolute inset-x-0 top-0 h-[86px] cursor-grab active:cursor-grabbing touch-none z-[1]"
-          />
-
-          {/* Transparent drag hit-zone: Lower track (Track B intro offset) */}
-          <div
-            role="slider"
-            tabIndex={0}
-            aria-label="Drag incoming track position"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(maxTrackBOffset)}
-            aria-valuenow={Math.round(displayInOffset)}
-            onPointerDown={(e) => startWaveformDrag('to', e)}
-            onPointerMove={(e) => moveWaveformDrag('to', e)}
-            onPointerUp={endWaveformDrag}
-            onPointerCancel={endWaveformDrag}
-            className="absolute inset-x-0 top-[112px] h-[86px] cursor-grab active:cursor-grabbing touch-none z-[1]"
-          />
-
-          {/* SVG: beat grid + multi-band waveforms + interactive Volume/EQ/Filter curves + dots + green playhead */}
-          <svg
-            ref={svgRef}
-            viewBox={`0 0 ${TOTAL_SVG_W} ${SVG_HEIGHT}`}
-            className="absolute inset-x-0 top-0 w-full h-[200px] pointer-events-none z-[2] touch-none"
-            preserveAspectRatio="none"
-            onPointerMove={moveDotDrag}
-            onPointerUp={endDotDrag}
-            onPointerCancel={endDotDrag}
+            aria-label="Close transition editor"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-white/[0.07] transition-colors cursor-pointer shrink-0"
           >
-            {/* Vertical beat/bar grid lines */}
-            {gridLinePositions.map((line, i) => (
-              <line
-                key={i}
-                x1={line.x}
-                y1={4}
-                x2={line.x}
-                y2={194}
-                stroke={line.isBar ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.05)'}
-                strokeWidth={line.isBar ? 1 : 0.75}
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Dual-Deck Timeline Section */}
+        <div className="flex flex-col gap-2.5 py-4">
+          {renderTrackRow(fromTrack, fromMeta, 'from')}
+          {editingMetaFor === 'from' && renderInlineMetaEditor('from')}
+
+          {/* Stacked Draggable Waveform Overlap Deck */}
+          <div className="relative w-full h-[200px] select-none overflow-hidden bg-[#141414] border-y border-white/[0.06]">
+            {/* Highlighted Overlap Window */}
+            <div
+              className="absolute inset-y-0 bg-white/[0.03] border-x border-white/[0.09] pointer-events-none"
+              style={{
+                left: `${(BLEED_WIDTH / TOTAL_SVG_W) * 100}%`,
+                width: `${(OVERLAP_BOX_WIDTH / TOTAL_SVG_W) * 100}%`,
+              }}
+            />
+
+            {/* Transparent drag hit-zone: Upper track (Track A outro offset) */}
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Drag outgoing track position"
+              aria-valuemin={1}
+              aria-valuemax={Math.round(maxTrackAOffset)}
+              aria-valuenow={Math.round(displayOutOffset)}
+              onPointerDown={(e) => startWaveformDrag('from', e)}
+              onPointerMove={(e) => moveWaveformDrag('from', e)}
+              onPointerUp={endWaveformDrag}
+              onPointerCancel={endWaveformDrag}
+              className="absolute inset-x-0 top-0 h-[96px] cursor-grab active:cursor-grabbing touch-none z-[1]"
+            />
+
+            {/* Transparent drag hit-zone: Lower track (Track B intro offset) */}
+            <div
+              role="slider"
+              tabIndex={0}
+              aria-label="Drag incoming track position"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(maxTrackBOffset)}
+              aria-valuenow={Math.round(displayInOffset)}
+              onPointerDown={(e) => startWaveformDrag('to', e)}
+              onPointerMove={(e) => moveWaveformDrag('to', e)}
+              onPointerUp={endWaveformDrag}
+              onPointerCancel={endWaveformDrag}
+              className="absolute inset-x-0 top-[104px] h-[96px] cursor-grab active:cursor-grabbing touch-none z-[1]"
+            />
+
+            {/* SVG: beat grid + multi-band waveforms + interactive curves + dots + playhead */}
+            <svg
+              ref={svgRef}
+              viewBox={`0 0 ${TOTAL_SVG_W} ${SVG_HEIGHT}`}
+              className="absolute inset-0 w-full h-full pointer-events-none z-[2] touch-none"
+              preserveAspectRatio="none"
+              onPointerMove={moveDotDrag}
+              onPointerUp={endDotDrag}
+              onPointerCancel={endDotDrag}
+            >
+              {/* Horizontal deck separator */}
+              <line x1="0" y1="100" x2={TOTAL_SVG_W} y2="100" stroke="rgba(255,255,255,0.06)" strokeWidth="1" />
+
+              {/* Vertical beat/bar grid lines */}
+              {gridLinePositions.map((line, i) => (
+                <line
+                  key={i}
+                  x1={line.x}
+                  y1={0}
+                  x2={line.x}
+                  y2={SVG_HEIGHT}
+                  stroke={line.isBar ? 'rgba(255,255,255,0.11)' : 'rgba(255,255,255,0.04)'}
+                  strokeWidth={line.isBar ? 1 : 0.75}
+                />
+              ))}
+
+              {/* Track A Multi-band Waveform (top) */}
+              {renderWaveformBars(waveA, 52, 'out', displayOutOffset)}
+
+              {/* Track B Multi-band Waveform (bottom) */}
+              {renderWaveformBars(waveB, 148, 'in', displayInOffset)}
+
+              {/* Sage Volume Curves */}
+              <path d={overlayPaths.topVol} fill="none" stroke="#E4F0CC" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d={overlayPaths.botVol} fill="none" stroke="#E4F0CC" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+              <path d={overlayPaths.botVolBracket} fill="none" stroke="#E4F0CC" strokeWidth="1.4" opacity="0.55" />
+              {overlayPaths.topVolBracket && (
+                <path d={overlayPaths.topVolBracket} fill="none" stroke="#E4F0CC" strokeWidth="1.4" opacity="0.55" />
+              )}
+              <path
+                d={overlayPaths.topVol}
+                fill="none"
+                stroke="transparent"
+                strokeWidth="12"
+                className="pointer-events-auto cursor-crosshair"
+                onClick={(e) => handleAddDotOnLine('volume', 'out', e)}
               />
-            ))}
+              <path
+                d={overlayPaths.botVol}
+                fill="none"
+                stroke="transparent"
+                strokeWidth="12"
+                className="pointer-events-auto cursor-crosshair"
+                onClick={(e) => handleAddDotOnLine('volume', 'in', e)}
+              />
 
-            {/* Track A Multi-band Waveform (top) */}
-            {renderWaveformBars(waveA, 56, 'out', displayOutOffset)}
+              {/* Warm Sand EQ Curves */}
+              {resolved.eqMode !== 'none' && (
+                <>
+                  <path d={overlayPaths.topEq} fill="none" stroke="#E8C48B" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d={overlayPaths.botEq} fill="none" stroke="#E8C48B" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
+                  <path
+                    d={overlayPaths.topEq}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth="12"
+                    className="pointer-events-auto cursor-crosshair"
+                    onClick={(e) => handleAddDotOnLine('eq', 'out', e)}
+                  />
+                  <path
+                    d={overlayPaths.botEq}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth="12"
+                    className="pointer-events-auto cursor-crosshair"
+                    onClick={(e) => handleAddDotOnLine('eq', 'in', e)}
+                  />
+                </>
+              )}
 
-            {/* Track B Multi-band Waveform (bottom) */}
-            {renderWaveformBars(waveB, 146, 'in', displayInOffset)}
+              {/* Soft Ice Filter Curves */}
+              {overlayPaths.topFilt && overlayPaths.botFilt && (
+                <>
+                  <path d={overlayPaths.topFilt} fill="none" stroke="#9CC5E8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  <path d={overlayPaths.botFilt} fill="none" stroke="#9CC5E8" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                  <path
+                    d={overlayPaths.topFilt}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth="12"
+                    className="pointer-events-auto cursor-crosshair"
+                    onClick={(e) => handleAddDotOnLine('filter', 'out', e)}
+                  />
+                  <path
+                    d={overlayPaths.botFilt}
+                    fill="none"
+                    stroke="transparent"
+                    strokeWidth="12"
+                    className="pointer-events-auto cursor-crosshair"
+                    onClick={(e) => handleAddDotOnLine('filter', 'in', e)}
+                  />
+                </>
+              )}
 
-            {/* Cyan Volume Curves */}
-            <path d={overlayPaths.topVol} fill="none" stroke="#38BDF8" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-            <path d={overlayPaths.botVol} fill="none" stroke="#38BDF8" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-            <path d={overlayPaths.botVolBracket} fill="none" stroke="#38BDF8" strokeWidth="1.6" opacity="0.65" />
-            {overlayPaths.topVolBracket && (
-              <path d={overlayPaths.topVolBracket} fill="none" stroke="#38BDF8" strokeWidth="1.6" opacity="0.65" />
+              {/* Sage-Cream Vertical Playhead */}
+              <line
+                x1={Math.max(BLEED_WIDTH - 2, Math.min(BLEED_WIDTH + OVERLAP_BOX_WIDTH + 2, playheadX))}
+                y1={0}
+                x2={Math.max(BLEED_WIDTH - 2, Math.min(BLEED_WIDTH + OVERLAP_BOX_WIDTH + 2, playheadX))}
+                y2={SVG_HEIGHT}
+                stroke="#E4F0CC"
+                strokeWidth="2"
+                strokeLinecap="round"
+              />
+
+              {/* Draggable Custom Control Dots */}
+              {editableLayer && renderDotsForLayer(editableLayer)}
+            </svg>
+
+            {/* Empty waveform subtle hint */}
+            {!bufA && !bufB && !loadingAudio && !previewError && (
+              <span className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 px-3 py-1 rounded-md bg-[#0E0E0E]/85 text-[11px] text-zinc-400 whitespace-nowrap z-[3]">
+                Press Preview to load waveforms
+              </span>
             )}
-            <path
-              d={overlayPaths.topVol}
-              fill="none"
-              stroke="transparent"
-              strokeWidth="12"
-              className="pointer-events-auto cursor-crosshair"
-              onClick={(e) => handleAddDotOnLine('volume', 'out', e)}
-            />
-            <path
-              d={overlayPaths.botVol}
-              fill="none"
-              stroke="transparent"
-              strokeWidth="12"
-              className="pointer-events-auto cursor-crosshair"
-              onClick={(e) => handleAddDotOnLine('volume', 'in', e)}
-            />
+          </div>
 
-            {/* Yellow EQ Curves */}
-            {resolved.eqMode !== 'none' && (
-              <>
-                <path d={overlayPaths.topEq} fill="none" stroke="#FACC15" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-                <path d={overlayPaths.botEq} fill="none" stroke="#FACC15" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
-                <path
-                  d={overlayPaths.topEq}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth="12"
-                  className="pointer-events-auto cursor-crosshair"
-                  onClick={(e) => handleAddDotOnLine('eq', 'out', e)}
-                />
-                <path
-                  d={overlayPaths.botEq}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth="12"
-                  className="pointer-events-auto cursor-crosshair"
-                  onClick={(e) => handleAddDotOnLine('eq', 'in', e)}
-                />
-              </>
-            )}
-
-            {/* Magenta Filter Curves */}
-            {overlayPaths.topFilt && overlayPaths.botFilt && (
-              <>
-                <path d={overlayPaths.topFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                <path d={overlayPaths.botFilt} fill="none" stroke="#E855A0" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
-                <path
-                  d={overlayPaths.topFilt}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth="12"
-                  className="pointer-events-auto cursor-crosshair"
-                  onClick={(e) => handleAddDotOnLine('filter', 'out', e)}
-                />
-                <path
-                  d={overlayPaths.botFilt}
-                  fill="none"
-                  stroke="transparent"
-                  strokeWidth="12"
-                  className="pointer-events-auto cursor-crosshair"
-                  onClick={(e) => handleAddDotOnLine('filter', 'in', e)}
-                />
-              </>
-            )}
-
-            {/* Bright green vertical playhead line */}
-            <line
-              x1={Math.max(BLEED_WIDTH - 2, Math.min(BLEED_WIDTH + OVERLAP_BOX_WIDTH + 2, playheadX))}
-              y1={2}
-              x2={Math.max(BLEED_WIDTH - 2, Math.min(BLEED_WIDTH + OVERLAP_BOX_WIDTH + 2, playheadX))}
-              y2={196}
-              stroke="#1ED760"
-              strokeWidth="2.4"
-              strokeLinecap="round"
-            />
-
-            {/* Draggable Custom Control Dots */}
-            {editableLayer && renderDotsForLayer(editableLayer)}
-          </svg>
-
-          {/* Centered Floating Play / Pause Preview Button */}
-          <button
-            type="button"
-            onClick={() => void handleTogglePreview()}
-            aria-label={previewPlaying ? 'Pause transition preview' : 'Play transition preview'}
-            className="absolute left-1/2 top-[99px] -translate-x-1/2 -translate-y-1/2 w-[56px] h-[34px] rounded-xl bg-[#3A3A3A]/90 hover:bg-[#4A4A4A] border border-white/10 shadow-lg flex items-center justify-center text-white transition-colors cursor-pointer z-10"
-          >
-            {loadingAudio ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : previewPlaying ? (
-              <Pause className="w-4 h-4" fill="currentColor" />
-            ) : (
-              <Play className="w-4 h-4 ml-0.5" fill="currentColor" />
-            )}
-          </button>
-
-          {/* Subtle status caption when waveforms aren't loaded yet */}
-          {!bufA && !bufB && !loadingAudio && !previewError && (
-            <span className="pointer-events-none absolute left-1/2 top-[66px] -translate-x-1/2 text-[10px] text-zinc-400/90 whitespace-nowrap z-[3]">
-              Press play to load waveforms &amp; preview
-            </span>
-          )}
-
-          {/* Clickable Bottom-Center Bars Pill (cycles 4 / 8 / 16 bars and adjusts transition period) */}
-          <button
-            type="button"
-            onClick={handleCycleBars}
-            title={`Transition length: ${resolved.durationSec}s (tap to switch 4 / 8 / 16 bars)`}
-            className="absolute left-1/2 bottom-0 -translate-x-1/2 px-3.5 py-1 rounded-full bg-[#2A2A2A] hover:bg-[#383838] active:scale-95 border border-white/[0.08] text-xs font-medium text-white shadow-md z-20 whitespace-nowrap cursor-pointer transition-all"
-          >
-            {barsLabel}
-          </button>
+          {renderTrackRow(toTrack, toMeta, 'to')}
+          {editingMetaFor === 'to' && renderInlineMetaEditor('to')}
         </div>
 
         {/* Preview Error Banner */}
         {previewError && (
-          <p className="mx-4 text-[11px] text-red-400 text-center leading-snug">{previewError}</p>
+          <p className="mx-5 -mt-1 mb-2 text-[11px] text-red-400 leading-snug">{previewError}</p>
         )}
 
-        {/* Bottom Incoming Track Row */}
-        {renderTrackRow(toTrack, toMeta, 'to')}
-        {editingMetaFor === 'to' && renderInlineMetaEditor('to')}
-
-        {/* Divider with Centered "Presets" */}
-        <div className="flex items-center gap-3 px-4 pt-1">
-          <div className="h-px flex-1 bg-white/10" />
-          <span className="text-[11px] font-medium text-zinc-400">Presets</span>
-          <div className="h-px flex-1 bg-white/10" />
-        </div>
-
-        {/* Horizontal Scrollable Preset Strip */}
-        <div className="flex items-center gap-2 px-4 overflow-x-auto no-scrollbar pb-0.5">
-          {MIX_PRESETS.map((preset) => {
-            const active = activePresetId === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                onClick={() => handleSelectPreset(preset.id)}
-                className={`shrink-0 h-8 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                  active
-                    ? 'bg-white text-black'
-                    : 'bg-[#1D1D1D] text-zinc-200 hover:bg-[#2A2A2A]'
-                }`}
-              >
-                {preset.id === 'auto' && <Sparkles className="w-3 h-3" />}
-                <span>{preset.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Controls: Volume / EQ / Filter (with Spotify-style floating dropdown menus) + Beatmatching */}
-        <div ref={controlsAreaRef} className="relative flex flex-col gap-2 px-4">
-          {/* Volume Row + Floating Dropdown */}
-          <div className="relative">
+        {/* Transport & Length Strip */}
+        <div className="px-5 py-3 border-t border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={() => setOpenMenu((m) => (m === 'volume' ? null : 'volume'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
+              onClick={() => void handleTogglePreview()}
+              aria-label={previewPlaying ? 'Pause transition preview' : 'Play transition preview'}
+              className="h-9 px-4 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-semibold inline-flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-3.5 rounded-full bg-[#38BDF8]" />
-                <span className="text-xs font-medium text-white">Volume</span>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <span>{volumeLabel(resolved.volumeMode)}</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform ${
-                    openMenu === 'volume' ? 'rotate-180' : ''
-                  }`}
-                />
-              </div>
-            </button>
-
-            {openMenu === 'volume' && (
-              <div
-                role="menu"
-                aria-label="Volume transition curve"
-                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
-              >
-                {MIX_VOLUME_OPTIONS.map((opt) => {
-                  const active = resolved.volumeMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      role="menuitemradio"
-                      aria-checked={active}
-                      type="button"
-                      onClick={() => handleSelectVolumeMode(opt.id)}
-                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
-                        active ? 'text-[#1ED760]' : 'text-white'
-                      }`}
-                    >
-                      <span>{opt.label}</span>
-                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* EQ Row + Floating Dropdown */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'eq' ? null : 'eq'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-3.5 rounded-full bg-[#FACC15]" />
-                <span className="text-xs font-medium text-white">EQ</span>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <span>{eqLabel(resolved.eqMode)}</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform ${
-                    openMenu === 'eq' ? 'rotate-180' : ''
-                  }`}
-                />
-              </div>
-            </button>
-
-            {openMenu === 'eq' && (
-              <div
-                role="menu"
-                aria-label="EQ transition mode"
-                className="absolute right-0 top-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
-              >
-                {MIX_EQ_OPTIONS.map((opt) => {
-                  const active = resolved.eqMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      role="menuitemradio"
-                      aria-checked={active}
-                      type="button"
-                      onClick={() => handleSelectEqMode(opt.id as MixEqMode)}
-                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
-                        active ? 'text-[#1ED760]' : 'text-white'
-                      }`}
-                    >
-                      <span>{opt.label}</span>
-                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Filter Row + Floating Dropdown (Separates music from vocals) */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === 'filter' ? null : 'filter'))}
-              className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-white/[0.04] transition-colors"
-            >
-              <div className="flex items-center gap-2.5">
-                <span className="w-[3px] h-3.5 rounded-full bg-[#E855A0]" />
-                <span className="text-xs font-medium text-white">Filter</span>
-                <span className="text-[11px] text-zinc-500">Vocals / music</span>
-              </div>
-              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <span>{filterLabel(resolved.filterMode)}</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform ${
-                    openMenu === 'filter' ? 'rotate-180' : ''
-                  }`}
-                />
-              </div>
-            </button>
-
-            {openMenu === 'filter' && (
-              <div
-                role="menu"
-                aria-label="Vocal and music filter mode"
-                className="absolute right-0 bottom-[calc(100%+6px)] z-30 min-w-[190px] rounded-xl bg-[#282828] border border-white/[0.08] shadow-2xl py-1"
-              >
-                {MIX_FILTER_OPTIONS.map((opt) => {
-                  const active = resolved.filterMode === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      role="menuitemradio"
-                      aria-checked={active}
-                      type="button"
-                      onClick={() => handleSelectFilterMode(opt.id as MixFilterMode)}
-                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-4 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
-                        active ? 'text-[#1ED760]' : 'text-white'
-                      }`}
-                    >
-                      <span>{opt.label}</span>
-                      {active && <Check className="w-3.5 h-3.5 text-[#1ED760] shrink-0" />}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Beatmatching Toggle Row */}
-          <div className="w-full rounded-xl bg-[#1A1A1A] border border-white/[0.04] px-3.5 py-2.5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="text-xs font-medium text-white">Beatmatching</span>
-              {resolved.beatmatch && (
-                <span className="text-[11px] text-zinc-400 tabular-nums truncate">
-                  {hasBothBpms
-                    ? `${fromMeta!.bpm} → ${toMeta!.bpm} BPM`
-                    : 'Needs BPM'}
-                </span>
+              {loadingAudio ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : previewPlaying ? (
+                <Pause className="w-3.5 h-3.5" fill="currentColor" />
+              ) : (
+                <Play className="w-3.5 h-3.5" fill="currentColor" />
               )}
+              <span>{previewPlaying ? 'Pause' : 'Preview'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCycleBars}
+              title={`Transition length: ${resolved.durationSec}s (click to switch 4 / 8 / 16 bars)`}
+              className="h-9 px-3.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-white font-mono text-xs tabular-nums transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {barsLabel}
+              <span aria-hidden="true" className="mx-1.5 text-zinc-500">·</span>
+              <span className="text-zinc-300">{resolved.durationSec}s</span>
+            </button>
+          </div>
+
+          {/* Inline Beatmatching Control */}
+          <div className="flex items-center gap-3">
+            <div className="text-right leading-tight">
+              <p className="text-xs font-medium text-white">Beatmatching</p>
+              <p className="font-mono text-[10px] text-zinc-400 tabular-nums">
+                {hasBothBpms
+                  ? `${fromMeta!.bpm} → ${toMeta!.bpm} BPM`
+                  : 'Sync tempo'}
+              </p>
             </div>
             <button
               type="button"
@@ -1814,20 +1674,222 @@ export function MixTransitionPanel({
                 updateCustom({ beatmatch: !resolved.beatmatch });
               }}
               className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-                resolved.beatmatch ? 'bg-[#1ED760]' : 'bg-zinc-600/80'
+                resolved.beatmatch ? 'bg-[#E4F0CC]' : 'bg-white/[0.14]'
               }`}
             >
               <span
-                className={`inline-block h-4.5 w-4.5 transform rounded-full bg-white shadow transition-transform ${
-                  resolved.beatmatch ? 'translate-x-[22px]' : 'translate-x-[3px]'
+                className={`inline-block h-4.5 w-4.5 transform rounded-full shadow transition-transform ${
+                  resolved.beatmatch
+                    ? 'translate-x-[22px] bg-[#0E0E0E]'
+                    : 'translate-x-[3px] bg-white'
                 }`}
               />
             </button>
           </div>
         </div>
 
-        {/* Footer Actions: Reset (left) and Done (right) */}
-        <div className="flex items-center justify-between gap-2 px-4 pt-2 border-t border-white/[0.08]">
+        {/* Presets Strip */}
+        <div className="px-5 py-3 border-t border-white/[0.07] flex flex-col gap-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-zinc-300">Style</span>
+            <span className="text-[11px] text-zinc-500 truncate ml-3">
+              {getPresetMeta(activePresetId).shortDesc}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {MIX_PRESETS.map((preset) => {
+              const active = activePresetId === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => handleSelectPreset(preset.id)}
+                  className={`shrink-0 h-8 px-3.5 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#E4F0CC] text-[#0E0E0E]'
+                      : 'bg-white/[0.05] text-zinc-300 hover:bg-white/[0.1] hover:text-white'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 3-Column Shaping Console: Volume / EQ / Filter */}
+        <div
+          ref={controlsAreaRef}
+          className="relative px-5 py-3 border-t border-white/[0.07] grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+        >
+          {/* Volume Selector */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'volume' ? null : 'volume'))}
+              className={`w-full rounded-lg border px-3 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${
+                openMenu === 'volume'
+                  ? 'bg-white/[0.08] border-[#E4F0CC]/50'
+                  : 'bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-sm bg-[#E4F0CC] shrink-0" />
+                  <span className="text-[11px] font-medium text-zinc-400">Volume</span>
+                </div>
+                <p className="text-xs font-medium text-white truncate mt-1">
+                  {volumeLabel(resolved.volumeMode)}
+                </p>
+              </div>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform ${
+                  openMenu === 'volume' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {openMenu === 'volume' && (
+              <div
+                role="menu"
+                aria-label="Volume transition curve"
+                className="absolute left-0 right-0 bottom-[calc(100%+6px)] z-30 rounded-xl bg-[#181818] border border-white/[0.1] shadow-2xl py-1 max-h-60 overflow-y-auto no-scrollbar"
+              >
+                {MIX_VOLUME_OPTIONS.map((opt) => {
+                  const active = resolved.volumeMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
+                      type="button"
+                      onClick={() => handleSelectVolumeMode(opt.id)}
+                      className={`w-full px-3 py-2 flex items-center justify-between gap-3 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#E4F0CC]' : 'text-zinc-200'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-[#E4F0CC] shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* EQ Selector */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'eq' ? null : 'eq'))}
+              className={`w-full rounded-lg border px-3 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${
+                openMenu === 'eq'
+                  ? 'bg-white/[0.08] border-[#E8C48B]/50'
+                  : 'bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-sm bg-[#E8C48B] shrink-0" />
+                  <span className="text-[11px] font-medium text-zinc-400">EQ</span>
+                </div>
+                <p className="text-xs font-medium text-white truncate mt-1">
+                  {eqLabel(resolved.eqMode)}
+                </p>
+              </div>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform ${
+                  openMenu === 'eq' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {openMenu === 'eq' && (
+              <div
+                role="menu"
+                aria-label="EQ transition mode"
+                className="absolute left-0 right-0 bottom-[calc(100%+6px)] z-30 rounded-xl bg-[#181818] border border-white/[0.1] shadow-2xl py-1"
+              >
+                {MIX_EQ_OPTIONS.map((opt) => {
+                  const active = resolved.eqMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
+                      type="button"
+                      onClick={() => handleSelectEqMode(opt.id as MixEqMode)}
+                      className={`w-full px-3 py-2 flex items-center justify-between gap-3 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#E4F0CC]' : 'text-zinc-200'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-[#E4F0CC] shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Filter Selector */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setOpenMenu((m) => (m === 'filter' ? null : 'filter'))}
+              className={`w-full rounded-lg border px-3 py-2.5 flex items-center justify-between gap-2 text-left cursor-pointer transition-colors ${
+                openMenu === 'filter'
+                  ? 'bg-white/[0.08] border-[#9CC5E8]/50'
+                  : 'bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06]'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-sm bg-[#9CC5E8] shrink-0" />
+                  <span className="text-[11px] font-medium text-zinc-400">Filter</span>
+                </div>
+                <p className="text-xs font-medium text-white truncate mt-1">
+                  {filterLabel(resolved.filterMode)}
+                </p>
+              </div>
+              <ChevronDown
+                className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform ${
+                  openMenu === 'filter' ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {openMenu === 'filter' && (
+              <div
+                role="menu"
+                aria-label="Vocal and music filter mode"
+                className="absolute left-0 right-0 bottom-[calc(100%+6px)] z-30 rounded-xl bg-[#181818] border border-white/[0.1] shadow-2xl py-1"
+              >
+                {MIX_FILTER_OPTIONS.map((opt) => {
+                  const active = resolved.filterMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      role="menuitemradio"
+                      aria-checked={active}
+                      type="button"
+                      onClick={() => handleSelectFilterMode(opt.id as MixFilterMode)}
+                      className={`w-full px-3 py-2 flex items-center justify-between gap-3 text-xs font-medium text-left transition-colors hover:bg-white/[0.07] cursor-pointer ${
+                        active ? 'text-[#E4F0CC]' : 'text-zinc-200'
+                      }`}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-[#E4F0CC] shrink-0" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer Actions */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-white/[0.07]">
           <button
             type="button"
             onClick={() => {
@@ -1836,22 +1898,36 @@ export function MixTransitionPanel({
               setOpenMenu(null);
               onChange({ ...DEFAULT_TRANSITION });
             }}
-            className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs text-zinc-400 hover:text-white transition-colors cursor-pointer whitespace-nowrap"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Reset</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              stopPreview(false);
-              onClose();
-            }}
-            className="h-8 px-5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-colors cursor-pointer"
-          >
-            Done
-          </button>
+          <div className="flex items-center gap-2">
+            {onApplyToAll && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopPreview(false);
+                  onApplyToAll(transition);
+                }}
+                className="h-8 px-3.5 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] text-zinc-200 hover:text-white text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Apply to all
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                stopPreview(false);
+                onClose();
+              }}
+              className="h-8 px-5 rounded-lg bg-white hover:bg-zinc-200 text-black text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+            >
+              Done
+            </button>
+          </div>
         </div>
       </div>
     </div>

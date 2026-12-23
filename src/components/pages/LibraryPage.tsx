@@ -92,7 +92,6 @@ export function LibraryPage({
   onNavigate,
   onOpenSearch,
   onSelectPlaylist,
-  onOpenRemotePlaylist,
   onOpenArtist,
   onRemoveFromRecent,
   onClearAllRecent,

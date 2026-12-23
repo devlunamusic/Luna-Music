@@ -60,8 +60,6 @@ export function ProfileModal({
   onPlayTrack,
   onTogglePlay,
   onOpenAuth,
-  onSignOut,
-  onUpdateDisplayName,
   onNavigatePlaylists,
   monochromeArtwork = false,
 }: ProfileModalProps) {

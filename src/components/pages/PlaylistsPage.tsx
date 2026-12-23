@@ -47,13 +47,13 @@ function MixIcon({ className = 'w-4 h-4' }: { className?: string }) {
       className={className}
       fill="none"
       stroke="currentColor"
-      strokeWidth="2"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
     >
-      <path d="M3 7c4.5 0 5.5 10 9 10s4.5-10 9-10" />
-      <path d="M3 17c4.5 0 5.5-10 9-10s4.5 10 9 10" opacity="0.5" />
+      <circle cx="9.6" cy="14.4" r="7.5" strokeWidth="1.8" />
+      <circle cx="14.4" cy="9.6" r="7.5" strokeWidth="1.8" />
+      <path d="M9.2 11.2L11.2 9.2M10.6 13.4L13.4 10.6M12.8 14.8L14.8 12.8" strokeWidth="1.4" />
     </svg>
   );
 }

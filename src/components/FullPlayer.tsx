@@ -847,7 +847,7 @@ export function FullPlayer({
                       }
                       className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 transition-all cursor-pointer ${
                         isFullyDownloaded
-                          ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                          ? 'bg-white/20 text-white hover:bg-white/30'
                           : isDownloading
                             ? 'bg-white/20 text-white'
                             : 'bg-white/10 text-white/80 hover:bg-white/20 hover:text-white'

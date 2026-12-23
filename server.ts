@@ -1340,10 +1340,10 @@ async function resolveViaServerYtdlpInner(
     : [];
   const formatSelector =
     quality === 'saver'
-      ? 'worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a]'
+      ? 'worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a][abr<=64]'
       : quality === 'balanced'
-        ? 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=128]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a]'
-        : 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a]';
+        ? 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]'
+        : 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]';
 
   const isBotBlocked = (err: unknown): boolean => {
     if (!err || typeof err !== 'object') return false;
@@ -1464,7 +1464,7 @@ async function resolveViaServerYtdlpInner(
             '--socket-timeout',
             '8',
             '--max-filesize',
-            '48M',
+            '16M',
             ...fastJsArgs,
             ...extraArgs,
             '-f',
@@ -1691,7 +1691,7 @@ async function probeUpstreamAudioCandidate(
       const cl = Number(resp.headers.get('content-length') || 0);
       if (Number.isFinite(cl) && cl > 0) total = cl;
     }
-    const buf = Buffer.from(await resp.arrayBuffer());
+    const buf = await readResponseBytesCapped(resp, 16_384);
     if (buf.byteLength < 128) return null;
     // Strictly require MP4/M4A container (ftyp) with no video track
     if (buf.subarray(4, 8).toString('ascii') !== 'ftyp' || hasMp4VideoTrackBuffer(buf)) {
@@ -1705,6 +1705,34 @@ async function probeUpstreamAudioCandidate(
   } catch {
     return null;
   }
+}
+
+async function readResponseBytesCapped(resp: Response, maxBytes: number): Promise<Buffer> {
+  if (!resp.body) {
+    const ab = await resp.arrayBuffer();
+    return Buffer.from(ab.byteLength > maxBytes ? ab.slice(0, maxBytes) : ab);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const remaining = maxBytes - total;
+      if (value.byteLength > remaining) {
+        chunks.push(Buffer.from(value.subarray(0, remaining)));
+        total += remaining;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(Buffer.from(value));
+      total += value.byteLength;
+    }
+  } catch {
+    await reader.cancel().catch(() => {});
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
 async function resolveNewpipeStreamUncached(
@@ -2543,21 +2571,74 @@ async function createApp() {
         pages.push(usTrendingPage);
       }
 
-      const trackNodes = pages.flatMap((p) =>
-        collectNodesByKey(p, 'musicResponsiveListItemRenderer')
-      );
-      for (const node of trackNodes) {
-        const parsed = parseResponsiveTrack(node);
-        if (
-          parsed &&
-          parsed.durationSeconds > 0 &&
-          parsed.isAudio === true &&
-          !hasVideoTitleMarker(parsed.title) &&
-          !seenTracks.has(parsed.id)
-        ) {
-          seenTracks.add(parsed.id);
-          tracks.push(parsed);
+      const collectAudioTracksFromPages = (sourcePages: Record<string, unknown>[], strictAudioOnly: boolean) => {
+        const nodes = sourcePages.flatMap((p) =>
+          collectNodesByKey(p, 'musicResponsiveListItemRenderer')
+        );
+        for (const node of nodes) {
+          const parsed = parseResponsiveTrack(node);
+          if (
+            parsed &&
+            parsed.durationSeconds > 0 &&
+            (strictAudioOnly ? parsed.isAudio === true : parsed.isAudio !== false) &&
+            !hasVideoTitleMarker(parsed.title) &&
+            !seenTracks.has(parsed.id)
+          ) {
+            seenTracks.add(parsed.id);
+            tracks.push({
+              ...parsed,
+              isAudio: parsed.isAudio ?? true,
+            });
+          }
         }
+      };
+
+      collectAudioTracksFromPages(pages, true);
+
+      // If official ATV tracks are sparse, browse chart & featured playlists from this batch for more ATV tracks
+      if (batch <= 1 && tracks.length < 24) {
+        const candidatePlaylistIds: string[] = [];
+        const seenBrowseIds = new Set<string>([
+          'VLPL4fGSI1pDJn61unMfmrUSz68RT8IFFnks',
+          'VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM',
+        ]);
+        const addBrowseCandidate = (rawId: string | undefined) => {
+          if (!rawId || !PLAYLIST_ID_RE.test(rawId) || seenBrowseIds.has(rawId)) return;
+          seenBrowseIds.add(rawId);
+          candidatePlaylistIds.push(rawId);
+        };
+
+        try {
+          const chartMatches = JSON.stringify(pages[0] || {}).matchAll(/"browseId":"(VL[^"]+)"/g);
+          for (const m of chartMatches) {
+            addBrowseCandidate(m[1]);
+            if (candidatePlaylistIds.length >= 2) break;
+          }
+        } catch {
+          // ignore
+        }
+        for (const row of playlistRows) {
+          for (const pl of row.items.slice(0, 2)) {
+            if (pl.id.startsWith('VL')) {
+              addBrowseCandidate(pl.id);
+              if (candidatePlaylistIds.length >= 4) break;
+            }
+          }
+          if (candidatePlaylistIds.length >= 4) break;
+        }
+
+        if (candidatePlaylistIds.length > 0) {
+          const extraPages = await Promise.all(
+            candidatePlaylistIds.slice(0, 4).map((id) => fetchYtMusicBrowse(id).catch(emptyObj))
+          );
+          collectAudioTracksFromPages(extraPages, true);
+          pages.push(...extraPages);
+        }
+      }
+
+      // Include untagged song rows (e.g. chart items without explicit OMV video markers) if still below 20
+      if (tracks.length < 20) {
+        collectAudioTracksFromPages(pages, false);
       }
 
       // Safety top-up strictly from official audio songs if Home browse returned few audio-only tracks
@@ -2583,8 +2664,8 @@ async function createApp() {
         }
       }
 
-      // Music-only Piped fallback ONLY if YouTube Music returned zero tracks or zero playlists
-      if (tracks.length === 0 || (batch <= 1 && playlistRows.length === 0)) {
+      // Music-only Piped fallback if tracks are below 15 or playlists are missing
+      if (tracks.length < 15 || (batch <= 1 && playlistRows.length === 0)) {
         const musicMirrors = [
           ...(configuredBase ? [configuredBase] : []),
           'https://api.piped.private.coffee',
@@ -2594,7 +2675,7 @@ async function createApp() {
         const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
         const keyQuery = newpipeApiKey ? `&api_key=${encodeURIComponent(newpipeApiKey)}` : '';
 
-        if (tracks.length === 0) {
+        if (tracks.length < 15) {
           const mirrorQueries = [
             'Top Hits Music',
             'Trending Music Hits',
@@ -2710,6 +2791,27 @@ async function createApp() {
             }
           } catch {
             // no mirror playlists available
+          }
+        }
+      }
+
+      // Last-resort chart track top-up so the 15-slot For You grid never shows partial rows
+      // (all tracks resolve strictly to official audio streams prior to playback)
+      if (tracks.length < 15) {
+        const fallbackNodes = pages.flatMap((p) =>
+          collectNodesByKey(p, 'musicResponsiveListItemRenderer')
+        );
+        for (const node of fallbackNodes) {
+          if (tracks.length >= 25) break;
+          const parsed = parseResponsiveTrack(node);
+          if (
+            parsed &&
+            parsed.durationSeconds > 0 &&
+            !hasVideoTitleMarker(parsed.title) &&
+            !seenTracks.has(parsed.id)
+          ) {
+            seenTracks.add(parsed.id);
+            tracks.push(parsed);
           }
         }
       }
@@ -3580,7 +3682,7 @@ async function createApp() {
         }
       }
 
-      // 4. Piped mirrors /streams/:videoId (with optional NEWPIPE_API_KEY)
+      // 4. Piped mirrors /streams/:videoId raced concurrently (with optional NEWPIPE_API_KEY)
       if (tracks.length === 0) {
         const orderedMirrors = [
           ...(preset && PIPED_ALLOWLIST[preset] ? [PIPED_ALLOWLIST[preset]] : []),
@@ -3590,60 +3692,74 @@ async function createApp() {
         ].filter((u, idx, arr) => Boolean(u) && arr.indexOf(u) === idx);
 
         const keyQuery = newpipeApiKey ? `?api_key=${encodeURIComponent(newpipeApiKey)}` : '';
-        for (const base of orderedMirrors) {
-          try {
-            const pResp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
-              headers: newpipeHeaders,
-              signal: AbortSignal.timeout(5000),
-            });
-            if (!pResp.ok) continue;
-            const json = (await pResp.json()) as {
-              relatedStreams?: Array<{
-                url?: string;
-                title?: string;
-                uploaderName?: string;
-                duration?: number;
-                thumbnail?: string;
-                type?: string;
-              }>;
-            };
-            for (const s of json.relatedStreams || []) {
-              if (s.type && s.type !== 'stream') continue;
-              const match = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
-              const id = match?.[1];
-              if (!id) continue;
-              const dur = Number(s.duration || 0);
-              pushUnique({
-                id,
-                title: s.title?.trim() || 'Untitled Track',
-                artist: s.uploaderName?.trim() || 'Unknown Artist',
-                durationSeconds: dur,
-                durationLabel: formatSeconds(dur),
-                thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
-                source: 'newpipe',
+        try {
+          const mirrorTracks = await Promise.any(
+            orderedMirrors.map(async (base) => {
+              const pResp = await fetch(`${base}/streams/${encodeURIComponent(videoId)}${keyQuery}`, {
+                headers: newpipeHeaders,
+                signal: AbortSignal.timeout(3500),
               });
-            }
-            if (tracks.length > 0) {
-              resolvedSource = 'piped_related';
-              break;
-            }
-          } catch {
-            // try next mirror
-          }
+              if (!pResp.ok) throw new Error(`HTTP ${pResp.status}`);
+              const json = (await pResp.json()) as {
+                relatedStreams?: Array<{
+                  url?: string;
+                  title?: string;
+                  uploaderName?: string;
+                  duration?: number;
+                  thumbnail?: string;
+                  type?: string;
+                }>;
+              };
+              const list: NormalizedTrack[] = [];
+              for (const s of json.relatedStreams || []) {
+                if (s.type && s.type !== 'stream') continue;
+                const match = s.url?.match(/(?:v=|\/watch\?v=)([a-zA-Z0-9_-]{11})/);
+                const id = match?.[1];
+                if (!id || id === videoId) continue;
+                const dur = Number(s.duration || 0);
+                list.push({
+                  id,
+                  title: s.title?.trim() || 'Untitled Track',
+                  artist: s.uploaderName?.trim() || 'Unknown Artist',
+                  durationSeconds: dur,
+                  durationLabel: formatSeconds(dur),
+                  thumbnail: upgradeThumbnailUrl(s.thumbnail || '', id),
+                  source: 'newpipe',
+                });
+              }
+              if (list.length === 0) throw new Error('Empty relatedStreams');
+              return list;
+            })
+          );
+          for (const t of mirrorTracks) pushUnique(t);
+          if (tracks.length > 0) resolvedSource = 'piped_related';
+        } catch {
+          // no Piped relatedStreams available
         }
       }
 
       // 5. Top up only if total suggestions are below 10
       if (tracks.length < 10 && (hintArtist || hintTitle)) {
         try {
-          const cleanHintArtist = stripTopicSuffix(hintArtist);
-          const q = cleanHintArtist || hintTitle;
-          const searchRes = await fetchYtMusicSearch(q, 'songs');
-          for (const t of searchRes.tracks) {
-            pushUnique({
-              ...t,
-              isAudio: t.isAudio ?? true,
-            });
+          const cleanHintArtist = stripTopicSuffix(
+            hintArtist
+              .split('•')[0]
+              .split(/[,&]/)[0]
+              .replace(/\s+(feat\.|ft\.|featuring)\s+.*$/i, '')
+              .trim()
+          );
+          const q =
+            cleanHintArtist && !/^(unknown artist|various artists|artist)$/i.test(cleanHintArtist)
+              ? cleanHintArtist
+              : hintTitle;
+          if (q) {
+            const searchRes = await fetchYtMusicSearch(q, 'songs');
+            for (const t of searchRes.tracks) {
+              pushUnique({
+                ...t,
+                isAudio: t.isAudio ?? true,
+              });
+            }
           }
           if (tracks.length > 0 && resolvedSource === 'ytmusic_radio') {
             resolvedSource = 'ytmusic_radio_audio';
@@ -4914,13 +5030,21 @@ async function createApp() {
           await resp.body?.cancel().catch(() => {});
           return null;
         }
+        if (resp.status === 200 && start > 0) {
+          await resp.body?.cancel().catch(() => {});
+          return null;
+        }
         const rangeMeta =
           resp.status === 206 ? parseTotalFromContentRange(resp.headers.get('content-range')) : null;
-        const buf = Buffer.from(await resp.arrayBuffer());
+        const maxBytes =
+          resp.status === 206
+            ? Math.max(1, end - start + 1)
+            : 16 * 1024 * 1024;
+        const buf = await readResponseBytesCapped(resp, maxBytes);
         if (buf.byteLength === 0) return null;
         return {
           status: resp.status,
-          contentLengthHeader: resp.headers.get('content-length'),
+          contentLengthHeader: resp.status === 200 ? String(buf.byteLength) : resp.headers.get('content-length'),
           contentType: rawCt || candidate.mimeType || 'audio/mp4',
           buf,
           rangeMeta,
@@ -5131,13 +5255,20 @@ async function createApp() {
 
         // Upstream ignored Range and returned 200 OK full body from byte 0
         if (reqStart === 0) {
+          if (
+            firstChunk.buf.byteLength >= 16384 &&
+            firstChunk.buf.subarray(4, 8).toString('ascii') === 'ftyp' &&
+            !hasMp4VideoTrackBuffer(firstChunk.buf)
+          ) {
+            cacheServerAudioBuffer(videoId, firstChunk.buf, contentType);
+          }
           res.status(isPartialResponse ? 200 : firstChunk.status);
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.setHeader('Access-Control-Allow-Private-Network', 'true');
           res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
           res.setHeader('Content-Type', contentType);
           res.setHeader('Accept-Ranges', 'bytes');
-          if (firstChunk.contentLengthHeader) res.setHeader('Content-Length', firstChunk.contentLengthHeader);
+          res.setHeader('Content-Length', String(firstChunk.buf.byteLength));
           res.flushHeaders?.();
           await writeChunkWithBackpressure(firstChunk.buf);
           if (!res.writableEnded) res.end();
