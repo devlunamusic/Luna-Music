@@ -204,7 +204,6 @@ export function PlayerBar({
   onOpenArtist,
 }: PlayerBarProps) {
   const safeDuration = duration > 0 ? duration : 1;
-  const progressRatio = Math.max(0, Math.min(1, currentTime / safeDuration));
   const sleepActive = sleepTimerMode !== 'off';
   const sleepBadge = formatSleepBadge(sleepTimerMode, sleepTimerRemainingSec);
 
@@ -213,9 +212,20 @@ export function PlayerBar({
 
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingSeekRef = useRef(false);
+  const scrubTimeRef = useRef<number | null>(null);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
 
   const volumeTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingVolRef = useRef(false);
+
+  const displayedTime = scrubTime ?? currentTime;
+  const progressRatio = Math.max(0, Math.min(1, displayedTime / safeDuration));
+
+  useEffect(() => {
+    draggingSeekRef.current = false;
+    scrubTimeRef.current = null;
+    setScrubTime(null);
+  }, [currentTrack?.id]);
 
   useEffect(() => {
     if (!activePopover) return;
@@ -228,13 +238,14 @@ export function PlayerBar({
     return () => window.removeEventListener('mousedown', handleOutside);
   }, [activePopover]);
 
-  const updateSeekFromClientX = (clientX: number) => {
+  const calcSeekFromClientX = (clientX: number): number | null => {
     const el = seekTrackRef.current;
-    if (!el || !currentTrack) return;
+    if (!el || !currentTrack || duration <= 0) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
+    if (rect.width <= 0) return null;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSeek(ratio * safeDuration);
+    const maxTarget = safeDuration > 0.35 ? safeDuration - 0.15 : safeDuration;
+    return Math.max(0, Math.min(maxTarget, ratio * safeDuration));
   };
 
   const updateVolumeFromClientX = (clientX: number) => {
@@ -410,7 +421,7 @@ export function PlayerBar({
 
         <div className="w-full flex items-center gap-3">
           <span className="w-9 text-right font-mono text-[11px] text-[#9E9E9E] tabular-nums">
-            {formatTime(currentTime)}
+            {formatTime(displayedTime)}
           </span>
           <div
             ref={seekTrackRef}
@@ -419,13 +430,13 @@ export function PlayerBar({
             aria-label="Seek track position"
             aria-valuemin={0}
             aria-valuemax={Math.round(safeDuration)}
-            aria-valuenow={Math.round(currentTime)}
+            aria-valuenow={Math.round(displayedTime)}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
               if (!currentTrack) return;
               if (e.key === 'ArrowRight') {
                 e.preventDefault();
-                onSeek(Math.min(safeDuration, currentTime + 5));
+                onSeek(Math.min(safeDuration > 0.35 ? safeDuration - 0.15 : safeDuration, currentTime + 5));
               } else if (e.key === 'ArrowLeft') {
                 e.preventDefault();
                 onSeek(Math.max(0, currentTime - 5));
@@ -436,16 +447,40 @@ export function PlayerBar({
               if (!currentTrack) return;
               draggingSeekRef.current = true;
               e.currentTarget.setPointerCapture(e.pointerId);
-              updateSeekFromClientX(e.clientX);
+              const target = calcSeekFromClientX(e.clientX);
+              if (target !== null) {
+                scrubTimeRef.current = target;
+                setScrubTime(target);
+              }
             }}
             onPointerMove={(e) => {
-              if (draggingSeekRef.current) {
-                updateSeekFromClientX(e.clientX);
+              if (!draggingSeekRef.current) return;
+              const target = calcSeekFromClientX(e.clientX);
+              if (target !== null) {
+                scrubTimeRef.current = target;
+                setScrubTime(target);
               }
             }}
             onPointerUp={(e) => {
+              if (!draggingSeekRef.current) return;
               draggingSeekRef.current = false;
-              e.currentTarget.releasePointerCapture(e.pointerId);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              const target = calcSeekFromClientX(e.clientX) ?? scrubTimeRef.current;
+              scrubTimeRef.current = null;
+              setScrubTime(null);
+              if (target !== null) {
+                onSeek(target);
+              }
+            }}
+            onPointerCancel={(e) => {
+              draggingSeekRef.current = false;
+              scrubTimeRef.current = null;
+              setScrubTime(null);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
             }}
             className="flex-1 h-3.5 flex items-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/60 rounded"
           >

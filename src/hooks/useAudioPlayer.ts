@@ -2696,6 +2696,31 @@ export function useAudioPlayer(
         }
       };
 
+      const onSeeking = () => {
+        if (activeEngineRef.current !== 'html5' || activeDeckRef.current !== deckId) {
+          return;
+        }
+        clearDeckStallWatchdog();
+        if (audio.readyState < 3) {
+          setIsBuffering(true);
+        }
+        if (!audio.paused) {
+          armDeckStallWatchdog();
+        }
+      };
+
+      const onSeeked = () => {
+        if (activeEngineRef.current !== 'html5' || activeDeckRef.current !== deckId) {
+          return;
+        }
+        clearDeckStallWatchdog();
+        setIsBuffering(false);
+        const cur = audio.currentTime || 0;
+        if (cur > 0) {
+          lastPlaybackPosRef.current = { seq: playSeqRef.current, sec: cur };
+        }
+      };
+
       const onEnded = () => {
         if (activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
           clearDeckStallWatchdog();
@@ -2748,8 +2773,11 @@ export function useAudioPlayer(
       audio.addEventListener('pause', onPause);
       audio.addEventListener('waiting', onWaiting);
       audio.addEventListener('stalled', onStalled);
+      audio.addEventListener('seeking', onSeeking);
+      audio.addEventListener('seeked', onSeeked);
       audio.addEventListener('loadeddata', onCanPlay);
       audio.addEventListener('canplay', onCanPlay);
+      audio.addEventListener('canplaythrough', onCanPlay);
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
 
@@ -2759,8 +2787,11 @@ export function useAudioPlayer(
         audio.removeEventListener('pause', onPause);
         audio.removeEventListener('waiting', onWaiting);
         audio.removeEventListener('stalled', onStalled);
+        audio.removeEventListener('seeking', onSeeking);
+        audio.removeEventListener('seeked', onSeeked);
         audio.removeEventListener('loadeddata', onCanPlay);
         audio.removeEventListener('canplay', onCanPlay);
+        audio.removeEventListener('canplaythrough', onCanPlay);
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
         audio.pause();
@@ -3415,7 +3446,48 @@ export function useAudioPlayer(
       }
       const deck = getDeck(activeDeckRef.current);
       if (activeEngineRef.current === 'html5' && deck) {
-        deck.audio.currentTime = seconds;
+        const audioDur =
+          Number.isFinite(deck.audio.duration) && deck.audio.duration > 0
+            ? deck.audio.duration
+            : durationRef.current;
+        const maxSeekable =
+          audioDur > 0.35 ? audioDur - 0.15 : audioDur > 0 ? audioDur : seconds;
+        const clampedTarget = Math.max(0, Math.min(seconds, maxSeekable));
+        setCurrentTime(clampedTarget);
+
+        if (html5WatchdogTimerRef.current) {
+          window.clearTimeout(html5WatchdogTimerRef.current);
+          html5WatchdogTimerRef.current = null;
+        }
+        html5StallBaseTimeRef.current = null;
+
+        if (deck.audio.readyState === 0) {
+          pendingSeekRef.current = clampedTarget;
+          return;
+        }
+
+        let targetBuffered = false;
+        try {
+          for (let i = 0; i < deck.audio.buffered.length; i += 1) {
+            if (
+              clampedTarget >= deck.audio.buffered.start(i) &&
+              clampedTarget <= deck.audio.buffered.end(i)
+            ) {
+              targetBuffered = true;
+              break;
+            }
+          }
+        } catch {
+          // ignore buffered range inspection errors
+        }
+        if (!targetBuffered) {
+          setIsBuffering(true);
+        }
+        try {
+          deck.audio.currentTime = clampedTarget;
+        } catch {
+          pendingSeekRef.current = clampedTarget;
+        }
       } else if (activeEngineRef.current === 'yt') {
         if (ytPlayerRef.current && ytReadyRef.current && typeof ytPlayerRef.current.seekTo === 'function') {
           ytPlayerRef.current.seekTo(seconds, true);
@@ -3512,12 +3584,12 @@ export function useAudioPlayer(
       let mediaArt = currentTrack.thumbnail || '';
       if (mediaArt.includes('googleusercontent.com') || mediaArt.includes('ggpht.com')) {
         mediaArt = mediaArt.includes('=')
-          ? mediaArt.replace(/=[^/?#]+(?:[?#].*)?$/, '=w256-h256-l80-rj')
-          : `${mediaArt}=w256-h256-l80-rj`;
+          ? mediaArt.replace(/=[^/?#]+(?:[?#].*)?$/, '=w512-h512-l88-rj')
+          : `${mediaArt}=w512-h512-l88-rj`;
       } else {
         const ytMatch = mediaArt.match(/ytimg\.com\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
         if (ytMatch?.[1]) {
-          mediaArt = `https://i.ytimg.com/vi/${ytMatch[1]}/mqdefault.jpg`;
+          mediaArt = `https://i.ytimg.com/vi/${ytMatch[1]}/hqdefault.jpg`;
         }
       }
       navigator.mediaSession.metadata = new MediaMetadata({
@@ -3525,7 +3597,7 @@ export function useAudioPlayer(
         artist: currentTrack.artist,
         album: currentTrack.album || 'Luna Music',
         artwork: mediaArt
-          ? [{ src: mediaArt, sizes: '256x256', type: 'image/jpeg' }]
+          ? [{ src: mediaArt, sizes: '512x512', type: 'image/jpeg' }]
           : [],
       });
     } catch {

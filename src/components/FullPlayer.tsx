@@ -188,13 +188,22 @@ export function FullPlayer({
 
   const seekTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingSeekRef = useRef(false);
+  const scrubTimeRef = useRef<number | null>(null);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
   const volumeTrackRef = useRef<HTMLDivElement | null>(null);
   const draggingVolRef = useRef(false);
 
   const safeDuration = duration > 0 ? duration : currentTrack?.durationSeconds || 1;
-  const progressRatio = Math.max(0, Math.min(1, currentTime / safeDuration));
+  const displayedTime = scrubTime ?? currentTime;
+  const progressRatio = Math.max(0, Math.min(1, displayedTime / safeDuration));
 
   const currentTrackId = currentTrack?.id || '';
+
+  useEffect(() => {
+    draggingSeekRef.current = false;
+    scrubTimeRef.current = null;
+    setScrubTime(null);
+  }, [currentTrackId]);
   const offsetSeconds = currentTrackId ? offsetByTrack[currentTrackId] || 0 : 0;
 
   const activeCandidate = useMemo(() => {
@@ -522,13 +531,14 @@ export function FullPlayer({
     setOffsetByTrack((prev) => ({ ...prev, [currentTrack.id]: 0 }));
   };
 
-  const updateSeekFromClientX = (clientX: number) => {
+  const calcSeekFromClientX = (clientX: number): number | null => {
     const el = seekTrackRef.current;
-    if (!el) return;
+    if (!el || safeDuration <= 0) return null;
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0) return;
+    if (rect.width <= 0) return null;
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    onSeek(ratio * safeDuration);
+    const maxTarget = safeDuration > 0.35 ? safeDuration - 0.15 : safeDuration;
+    return Math.max(0, Math.min(maxTarget, ratio * safeDuration));
   };
 
   const updateVolumeFromClientX = (clientX: number) => {
@@ -889,11 +899,11 @@ export function FullPlayer({
                 aria-label="Seek track position"
                 aria-valuemin={0}
                 aria-valuemax={Math.round(safeDuration)}
-                aria-valuenow={Math.round(currentTime)}
+                aria-valuenow={Math.round(displayedTime)}
                 onKeyDown={(e) => {
                   if (e.key === 'ArrowRight') {
                     e.preventDefault();
-                    onSeek(Math.min(safeDuration, currentTime + 5));
+                    onSeek(Math.min(safeDuration > 0.35 ? safeDuration - 0.15 : safeDuration, currentTime + 5));
                   } else if (e.key === 'ArrowLeft') {
                     e.preventDefault();
                     onSeek(Math.max(0, currentTime - 5));
@@ -902,14 +912,40 @@ export function FullPlayer({
                 onPointerDown={(e) => {
                   draggingSeekRef.current = true;
                   e.currentTarget.setPointerCapture(e.pointerId);
-                  updateSeekFromClientX(e.clientX);
+                  const target = calcSeekFromClientX(e.clientX);
+                  if (target !== null) {
+                    scrubTimeRef.current = target;
+                    setScrubTime(target);
+                  }
                 }}
                 onPointerMove={(e) => {
-                  if (draggingSeekRef.current) updateSeekFromClientX(e.clientX);
+                  if (!draggingSeekRef.current) return;
+                  const target = calcSeekFromClientX(e.clientX);
+                  if (target !== null) {
+                    scrubTimeRef.current = target;
+                    setScrubTime(target);
+                  }
                 }}
                 onPointerUp={(e) => {
+                  if (!draggingSeekRef.current) return;
                   draggingSeekRef.current = false;
-                  e.currentTarget.releasePointerCapture(e.pointerId);
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
+                  const target = calcSeekFromClientX(e.clientX) ?? scrubTimeRef.current;
+                  scrubTimeRef.current = null;
+                  setScrubTime(null);
+                  if (target !== null) {
+                    onSeek(target);
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  draggingSeekRef.current = false;
+                  scrubTimeRef.current = null;
+                  setScrubTime(null);
+                  if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                    e.currentTarget.releasePointerCapture(e.pointerId);
+                  }
                 }}
                 className="w-full h-4 flex items-center cursor-pointer focus-visible:outline-none"
               >
@@ -922,7 +958,7 @@ export function FullPlayer({
               </div>
 
               <div className="flex items-center justify-between font-mono text-xs text-white/75 tabular-nums mt-0.5">
-                <span>{formatTime(currentTime)}</span>
+                <span>{formatTime(displayedTime)}</span>
                 <span>{formatTime(duration)}</span>
               </div>
             </div>

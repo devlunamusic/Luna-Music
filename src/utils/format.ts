@@ -115,7 +115,7 @@ export function upgradeThumbnailUrl(
   const unwrapped = unwrapImageProxyUrl(url);
   if (!unwrapped) {
     if (fallbackVideoId && /^[a-zA-Z0-9_-]{11}$/.test(fallbackVideoId)) {
-      const ytPreset = size === 'small' ? 'mqdefault.jpg' : 'hqdefault.jpg';
+      const ytPreset = size === 'large' ? 'sddefault.jpg' : 'hqdefault.jpg';
       return `https://i.ytimg.com/vi/${fallbackVideoId}/${ytPreset}`;
     }
     return '';
@@ -124,10 +124,10 @@ export function upgradeThumbnailUrl(
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
     const token =
       size === 'small'
-        ? 'w144-h144-l75-rj'
+        ? 'w240-h240-l85-rj'
         : size === 'large'
-          ? 'w480-h480-l80-rj'
-          : 'w320-h320-l78-rj';
+          ? 'w720-h720-l90-rj'
+          : 'w480-h480-l88-rj';
     return upgradeGoogleCdnUrl(unwrapped, token);
   }
 
@@ -139,8 +139,15 @@ export function upgradeThumbnailUrl(
     ytId &&
     (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))
   ) {
-    if (size === 'small') {
-      return `https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`;
+    if (
+      unwrapped.includes('/maxresdefault') ||
+      unwrapped.includes('/sddefault') ||
+      unwrapped.includes('/hq720')
+    ) {
+      return unwrapped;
+    }
+    if (size === 'large') {
+      return `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`;
     }
     return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   }
@@ -152,7 +159,7 @@ export function upgradeAvatarUrl(url?: string): string {
   const unwrapped = unwrapImageProxyUrl(url);
   if (!unwrapped) return '';
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 's240-c-k-c0x00ffffff-no-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 's512-c-k-c0x00ffffff-no-rj');
   }
   return unwrapped;
 }

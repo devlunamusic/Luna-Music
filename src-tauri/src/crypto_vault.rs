@@ -117,6 +117,7 @@ struct RemoteByteCacheEntry {
     created_ms: u64,
     last_upstream_ms: u64,
     last_upstream_end: u64,
+    burst_until_byte: u64,
 }
 
 static REMOTE_BYTE_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, RemoteByteCacheEntry>>> =
@@ -222,6 +223,7 @@ async fn cache_remote_chunk(
             created_ms: now,
             last_upstream_ms: 0,
             last_upstream_end: 0,
+            burst_until_byte: 262_144,
         });
     if entry.total_opt.is_none() {
         entry.total_opt = total_opt;
@@ -250,17 +252,14 @@ async fn pace_remote_upstream_if_needed(
     total_opt: Option<u64>,
     window_bytes: u64,
 ) {
-    const INITIAL_FAST_BUFFER_BYTES: u64 = 131_072;
-    const BASE_WINDOW_BYTES: u64 = 65_536;
-    const BASE_STEADY_INTERVAL_MS: u64 = 1_650;
+    const INITIAL_FAST_BUFFER_BYTES: u64 = 262_144;
+    const SEEK_BURST_BYTES: u64 = 262_144;
+    const BASE_WINDOW_BYTES: u64 = 131_072;
+    const BASE_STEADY_INTERVAL_MS: u64 = 2_200;
     let steady_interval_ms = (window_bytes
         .saturating_mul(BASE_STEADY_INTERVAL_MS)
         / BASE_WINDOW_BYTES)
-        .clamp(450, 2_400);
-
-    let is_initial = start < INITIAL_FAST_BUFFER_BYTES;
-    let is_tail_probe = total_opt
-        .map_or(false, |tot| tot > INITIAL_FAST_BUFFER_BYTES && start >= tot - INITIAL_FAST_BUFFER_BYTES);
+        .clamp(350, 2_600);
 
     let wait_ms = {
         let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -274,18 +273,34 @@ async fn pace_remote_upstream_if_needed(
                 created_ms: now,
                 last_upstream_ms: 0,
                 last_upstream_end: 0,
+                burst_until_byte: INITIAL_FAST_BUFFER_BYTES,
             });
+        let effective_total = total_opt.or(entry.total_opt);
+        let is_initial = start < INITIAL_FAST_BUFFER_BYTES;
+        let is_tail_probe = effective_total
+            .map_or(false, |tot| tot > 131_072 && start >= tot - 131_072);
         let is_seek_jump = entry.last_upstream_end > 0
-            && start.abs_diff(entry.last_upstream_end) > INITIAL_FAST_BUFFER_BYTES.saturating_mul(2);
+            && (start < entry.last_upstream_end.saturating_sub(8_192)
+                || start > entry.last_upstream_end.saturating_add(32_768));
 
-        let sleep_for = if is_initial || is_tail_probe || is_seek_jump || entry.last_upstream_ms == 0 {
+        if is_seek_jump {
+            entry.burst_until_byte = start.saturating_add(SEEK_BURST_BYTES);
+            entry.last_upstream_ms = now;
+        }
+
+        let sleep_for = if is_initial
+            || is_tail_probe
+            || is_seek_jump
+            || start < entry.burst_until_byte
+            || entry.last_upstream_ms == 0
+        {
             entry.last_upstream_ms = now;
             0
         } else {
             let next_allowed = entry.last_upstream_ms.saturating_add(steady_interval_ms);
             if next_allowed > now {
                 let d = (next_allowed - now).min(steady_interval_ms);
-                entry.last_upstream_ms = next_allowed;
+                entry.last_upstream_ms = now.saturating_add(d);
                 d
             } else {
                 entry.last_upstream_ms = now;
@@ -924,7 +939,7 @@ fn upgrade_google_cdn_url(raw: &str, eq_token: &str) -> String {
 fn normalize_avatar_url(raw: &str) -> String {
     let unwrapped = unwrap_proxy_image_url(raw);
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        return upgrade_google_cdn_url(&unwrapped, "s240-c-k-c0x00ffffff-no-rj");
+        return upgrade_google_cdn_url(&unwrapped, "s512-c-k-c0x00ffffff-no-rj");
     }
     unwrapped
 }
@@ -5853,9 +5868,9 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 base_client
             };
 
-            const INITIAL_SLICE_SIZE: u64 = 32_768;
-            const SLICE_SIZE: u64 = 65_536;
-            const STREAM_WINDOW_BYTES: u64 = 65_536;
+            const INITIAL_SLICE_SIZE: u64 = 65_536;
+            const SLICE_SIZE: u64 = 131_072;
+            const STREAM_WINDOW_BYTES: u64 = 131_072;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
@@ -5868,7 +5883,6 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             } else {
                 STREAM_WINDOW_BYTES
             };
-            let primary_total_hint = sources[0].content_length;
 
             let mut active_source: Option<LocalStreamSource> = None;
             let mut first_res: Option<UpstreamSliceResult> = None;
@@ -5876,6 +5890,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             // 1. Zero-network RAM range cache check (serves probes, seeks, and loops without re-downloading)
             let (cached_tot_opt, cached_hit_opt) =
                 get_cached_remote_range(track_id, start, STREAM_WINDOW_BYTES).await;
+            let primary_total_hint = sources[0].content_length.or(cached_tot_opt);
             if let Some(cached_slice) = cached_hit_opt {
                 if !cached_slice.is_empty() {
                     active_source = Some(sources[0].clone());
@@ -8391,12 +8406,18 @@ fn upgrade_playlist_thumb(raw: &str, fallback_video_id: Option<&str>) -> String 
         return String::new();
     }
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        return upgrade_google_cdn_url(&unwrapped, "w360-h360-l78-rj");
+        return upgrade_google_cdn_url(&unwrapped, "w720-h720-l90-rj");
     }
     let extracted_id = extract_yt_id_from_thumb_url(&unwrapped)
         .or_else(|| fallback_video_id.filter(|v| is_valid_yt_video_id(v)).map(|v| v.to_string()));
     if let Some(vid) = extracted_id {
         if unwrapped.contains("ytimg.com/vi/") || unwrapped.contains("ytimg.com/vi_webp/") {
+            if unwrapped.contains("/maxresdefault")
+                || unwrapped.contains("/sddefault")
+                || unwrapped.contains("/hq720")
+            {
+                return unwrapped;
+            }
             return format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
         }
     }

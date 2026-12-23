@@ -1634,6 +1634,8 @@ export async function cacheTrackArtwork(track: Track): Promise<boolean> {
   }
   if (ytId) {
     for (const ytUrl of [
+      `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`,
+      `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`,
       `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`,
       `https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`,
     ]) {

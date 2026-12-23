@@ -171,11 +171,18 @@ function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
     return '';
   }
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 'w360-h360-l78-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 'w720-h720-l90-rj');
   }
   const ytMatch = unwrapped.match(/ytimg\.com\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
   const ytId = ytMatch?.[1] || (fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId) ? fallbackVideoId : '');
   if (ytId && (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))) {
+    if (
+      unwrapped.includes('/maxresdefault') ||
+      unwrapped.includes('/sddefault') ||
+      unwrapped.includes('/hq720')
+    ) {
+      return unwrapped;
+    }
     return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   }
   return unwrapped;
@@ -185,7 +192,7 @@ function cleanArtistAvatarUrl(rawUrl: string): string {
   const unwrapped = unwrapImageProxyUrl(rawUrl);
   if (!unwrapped) return '';
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 's240-c-k-c0x00ffffff-no-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 's512-c-k-c0x00ffffff-no-rj');
   }
   return unwrapped;
 }
@@ -1182,6 +1189,7 @@ interface ServerRemoteByteCacheEntry {
   segments: Array<{ start: number; data: Buffer }>;
   lastUpstreamMs: number;
   lastUpstreamEnd: number;
+  burstUntilByte: number;
   expiresAt: number;
 }
 
@@ -1203,6 +1211,7 @@ function getOrCreateRemoteByteEntry(videoId: string): ServerRemoteByteCacheEntry
     segments: [],
     lastUpstreamMs: 0,
     lastUpstreamEnd: 0,
+    burstUntilByte: 262_144,
     expiresAt: now + 15 * 60 * 1000,
   };
   SERVER_REMOTE_BYTE_CACHE.set(videoId, created);
@@ -1289,33 +1298,45 @@ async function paceServerStreamUpstream(
   windowBytes: number,
   signal?: AbortSignal
 ): Promise<void> {
-  const INITIAL_FAST_BUFFER_BYTES = 131_072;
-  const BASE_WINDOW_BYTES = 65_536;
-  const BASE_STEADY_INTERVAL_MS = 1_650;
+  const INITIAL_FAST_BUFFER_BYTES = 262_144;
+  const SEEK_BURST_BYTES = 262_144;
+  const BASE_WINDOW_BYTES = 131_072;
+  const BASE_STEADY_INTERVAL_MS = 2_200;
   const steadyIntervalMs = Math.max(
-    450,
-    Math.min(2_400, Math.round((windowBytes * BASE_STEADY_INTERVAL_MS) / BASE_WINDOW_BYTES))
+    350,
+    Math.min(2_600, Math.round((windowBytes * BASE_STEADY_INTERVAL_MS) / BASE_WINDOW_BYTES))
   );
   const entry = getOrCreateRemoteByteEntry(videoId);
   const effectiveTotal = total ?? entry.total;
   const isInitial = start < INITIAL_FAST_BUFFER_BYTES;
   const isTailProbe =
     effectiveTotal !== null &&
-    effectiveTotal > INITIAL_FAST_BUFFER_BYTES &&
-    start >= effectiveTotal - INITIAL_FAST_BUFFER_BYTES;
+    effectiveTotal > 131_072 &&
+    start >= effectiveTotal - 131_072;
   const now = Date.now();
   const isSeekJump =
     entry.lastUpstreamEnd > 0 &&
-    Math.abs(start - entry.lastUpstreamEnd) > INITIAL_FAST_BUFFER_BYTES * 2;
+    (start < entry.lastUpstreamEnd - 8_192 || start > entry.lastUpstreamEnd + 32_768);
+
+  if (isSeekJump) {
+    entry.burstUntilByte = start + SEEK_BURST_BYTES;
+    entry.lastUpstreamMs = now;
+  }
 
   let waitMs = 0;
-  if (isInitial || isTailProbe || isSeekJump || entry.lastUpstreamMs === 0) {
+  if (
+    isInitial ||
+    isTailProbe ||
+    isSeekJump ||
+    start < entry.burstUntilByte ||
+    entry.lastUpstreamMs === 0
+  ) {
     entry.lastUpstreamMs = now;
   } else {
     const nextAllowed = entry.lastUpstreamMs + steadyIntervalMs;
     if (nextAllowed > now) {
       waitMs = Math.min(steadyIntervalMs, nextAllowed - now);
-      entry.lastUpstreamMs = nextAllowed;
+      entry.lastUpstreamMs = now + waitMs;
     } else {
       entry.lastUpstreamMs = now;
     }
@@ -5201,9 +5222,11 @@ async function createApp() {
 
     try {
       let clientClosed = false;
+      const reqAbortController = new AbortController();
       res.on('close', () => {
         if (!res.writableEnded) {
           clientClosed = true;
+          reqAbortController.abort();
         }
       });
 
@@ -5251,7 +5274,7 @@ async function createApp() {
             'User-Agent': candidate.userAgent || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
             Range: `bytes=${start}-${end}`,
           },
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.any([reqAbortController.signal, AbortSignal.timeout(timeoutMs)]),
         });
         if (!resp.ok && resp.status !== 206) {
           await resp.body?.cancel().catch(() => {});
@@ -5289,9 +5312,9 @@ async function createApp() {
         reqEnd: number | null,
         isPartialResponse: boolean
       ) => {
-        const PROBE_BYTES = isDownloadMode ? 131_072 : 65_536;
-        const CHUNK_BYTES = isDownloadMode ? 262_144 : 65_536;
-        const STREAM_WINDOW_BYTES = 65_536;
+        const PROBE_BYTES = 131_072;
+        const CHUNK_BYTES = isDownloadMode ? 262_144 : 131_072;
+        const STREAM_WINDOW_BYTES = 131_072;
         const firstEnd = reqEnd !== null ? Math.min(reqStart + PROBE_BYTES - 1, reqEnd) : reqStart + PROBE_BYTES - 1;
 
         let activeIdx = -1;
@@ -5354,7 +5377,7 @@ async function createApp() {
 
         if (!firstChunk) {
           if (!isDownloadMode) {
-            const pacerSignal = AbortSignal.timeout(3000);
+            const pacerSignal = AbortSignal.any([reqAbortController.signal, AbortSignal.timeout(3000)]);
             await paceServerStreamUpstream(
               videoId,
               reqStart,
@@ -5603,8 +5626,8 @@ async function createApp() {
               return res.end(slice);
             }
 
-            // Route bounded / open-ended playback ranges through streamBoundedChunks so pacing + 64KB windows + RAM cache apply consistently
-            const directProbeLimit = isDownloadMode ? 524_288 : 65_536;
+            // Route bounded / open-ended playback ranges through 128KB windows + seek-burst pacing + RAM cache
+            const directProbeLimit = isDownloadMode ? 524_288 : 131_072;
             if (reqEnd !== null && reqEnd - reqStart <= directProbeLimit) {
               const cachedProbe = getCachedServerRemoteRange(videoId, reqStart, reqEnd - reqStart + 1);
               if (cachedProbe && cachedProbe.total && cachedProbe.slice.byteLength === reqEnd - reqStart + 1) {
@@ -5619,7 +5642,8 @@ async function createApp() {
                 return res.end(cachedProbe.slice);
               }
               if (!isDownloadMode) {
-                await paceServerStreamUpstream(videoId, reqStart, null, reqEnd - reqStart + 1);
+                const pacerSignal = AbortSignal.any([reqAbortController.signal, AbortSignal.timeout(3000)]);
+                await paceServerStreamUpstream(videoId, reqStart, null, reqEnd - reqStart + 1, pacerSignal);
                 if (clientClosed || res.writableEnded) return;
               }
               for (const candidate of candidatesToTry) {

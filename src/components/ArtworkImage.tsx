@@ -72,8 +72,12 @@ function buildThumbnailCandidates(
   }
 
   if (ytId) {
-    if (size === 'small') {
-      pushUnique(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`);
+    if (size === 'large') {
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
+    } else if (size === 'medium') {
+      pushUnique(`https://i.ytimg.com/vi/${ytId}/sddefault.jpg`);
       pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
     } else {
       pushUnique(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`);
