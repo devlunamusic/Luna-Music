@@ -305,7 +305,7 @@ export function MixTransitionPanel({
   transition,
   monochromeArtwork,
   instancePreset = 'auto',
-  audioQuality = 'best',
+  audioQuality = 'balanced',
   isOffline = false,
   onChange,
   onApplyToAll,

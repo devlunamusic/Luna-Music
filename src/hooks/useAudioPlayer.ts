@@ -991,7 +991,12 @@ export function useAudioPlayer(
   );
 
   const preloadNextTrack = useCallback(
-    async (nextIdx: number, activeTrackIndex: number, seq: number) => {
+    async (
+      nextIdx: number,
+      activeTrackIndex: number,
+      seq: number,
+      preloadMode: 'auto' | 'metadata' = 'auto'
+    ) => {
       // Never touch the standby deck while it is actively fading out during a crossfade
       if (crossfadeInProgressRef.current) return;
       const nextTrackObj = queueRef.current[nextIdx];
@@ -1242,16 +1247,17 @@ export function useAudioPlayer(
           state.mode = 'html5';
           state.origin = 'newpipe_stream';
           state.streamUrl = info.streamProxyUrl;
-          assignAudioSource(standby.audio, info.streamProxyUrl);
+          assignAudioSource(standby.audio, info.streamProxyUrl, preloadMode);
           standby.audio.load();
           standby.audio.playbackRate = playbackRateRef.current;
           setDeckLevel(standbyId, 0);
 
-          directReady = await waitForStandbyReady(standby.audio, 2, 8000);
+          const minStandbyReadyState = preloadMode === 'metadata' ? 1 : 2;
+          directReady = await waitForStandbyReady(standby.audio, minStandbyReadyState, 8000);
           if (
             !directReady &&
             !standby.audio.error &&
-            (standby.audio.readyState >= 2 ||
+            (standby.audio.readyState >= minStandbyReadyState ||
               (standby.audio.readyState >= 1 && standby.audio.buffered.length > 0))
           ) {
             directReady = true;
@@ -1389,7 +1395,7 @@ export function useAudioPlayer(
                 audioEl.buffered.length > 0
                   ? audioEl.buffered.end(audioEl.buffered.length - 1)
                   : 0;
-              if (nowBufferedEnd > baseBufferedEnd + 0.25) {
+              if (nowBufferedEnd > baseBufferedEnd + 0.05) {
                 // Slow network is still actively buffering bytes; wait instead of re-downloading
                 armHtml5Watchdog();
                 return;
@@ -1398,7 +1404,7 @@ export function useAudioPlayer(
                 lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled during playback';
               void recoveryFnRef.current('html5');
             }
-          }, 10500);
+          }, 15000);
         };
 
         const tryPlayDirectUrl = async (url: string, isBlobUrl: boolean): Promise<boolean> => {
@@ -2116,7 +2122,7 @@ export function useAudioPlayer(
                   lastPlaybackErrorDetailRef.current || 'HTTP audio stream stalled before first frame';
                 void recoveryFnRef.current('html5');
               }
-            }, 8500);
+            }, 15000);
           }
 
           if (audioCtxRef.current?.state === 'suspended') {
@@ -2552,7 +2558,7 @@ export function useAudioPlayer(
           if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.15) {
             const nowBufferedEnd =
               audio.buffered.length > 0 ? audio.buffered.end(audio.buffered.length - 1) : 0;
-            if (nowBufferedEnd > baseBufferedEnd + 0.25) {
+            if (nowBufferedEnd > baseBufferedEnd + 0.05) {
               // Bytes are still actively arriving; avoid aborting and re-downloading the track
               armDeckStallWatchdog();
               return;
@@ -2565,7 +2571,7 @@ export function useAudioPlayer(
               void recoveryFnRef.current('html5');
             }
           }
-        }, 10000);
+        }, 15000);
       };
 
       const onTime = () => {
@@ -2614,8 +2620,8 @@ export function useAudioPlayer(
           !shuffleRef.current
         ) {
           const preloadLeadSec = autoMixOn
-            ? Math.max(20, fadeSec + 10)
-            : 12;
+            ? Math.max(12, fadeSec + 6)
+            : 7;
           if (dur > 0 && dur - cur <= preloadLeadSec) {
             const bgPre = preloadedRef.current;
             const bgNextTrack = queueRef.current[nextIdx];
@@ -2630,7 +2636,8 @@ export function useAudioPlayer(
               void preloadNextTrackRef.current(
                 nextIdx,
                 currentIndexRef.current,
-                playSeqRef.current
+                playSeqRef.current,
+                autoMixOn ? 'auto' : 'metadata'
               );
             }
           }

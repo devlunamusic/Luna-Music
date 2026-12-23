@@ -131,7 +131,7 @@ export function PlaylistsPage({
   onUpdateTrackMixMeta,
   monochromeArtwork,
   instancePreset = 'auto',
-  audioQuality = 'best',
+  audioQuality = 'balanced',
   isOffline = false,
   isLoggedIn,
   isCloudSynced,

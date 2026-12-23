@@ -165,6 +165,66 @@ function getVaultScope(uid?: string | null): string {
 
 const PREV_TOP_TRACK_IDS_KEY = 'luna_prev_top_track_ids_v1';
 const LAST_ACTIVE_SCOPE_KEY = 'luna_last_active_scope';
+const HOME_FEED_CACHE_KEY = 'luna_home_feed_cache_v1';
+const HOME_FEED_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+interface CachedHomeFeedSnapshot {
+  tracks: Track[];
+  playlistRows: PlaylistRow[];
+  playlists: PlaylistSummary[];
+  hasMore: boolean;
+  updatedAt: number;
+}
+
+function readHomeFeedCache(): CachedHomeFeedSnapshot | null {
+  try {
+    const raw = localStorage.getItem(HOME_FEED_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedHomeFeedSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const updatedAt = Number(parsed.updatedAt || 0);
+    if (!updatedAt || Date.now() - updatedAt > HOME_FEED_CACHE_TTL_MS) return null;
+    const tracks = Array.isArray(parsed.tracks) ? parsed.tracks : [];
+    const playlistRows = Array.isArray(parsed.playlistRows) ? parsed.playlistRows : [];
+    const playlists = Array.isArray(parsed.playlists) ? parsed.playlists : [];
+    if (tracks.length === 0 && playlistRows.length === 0 && playlists.length === 0) {
+      return null;
+    }
+    return {
+      tracks,
+      playlistRows,
+      playlists,
+      hasMore: Boolean(parsed.hasMore),
+      updatedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeHomeFeedCache(snapshot: Omit<CachedHomeFeedSnapshot, 'updatedAt'>): void {
+  try {
+    if (
+      snapshot.tracks.length === 0 &&
+      snapshot.playlistRows.length === 0 &&
+      snapshot.playlists.length === 0
+    ) {
+      return;
+    }
+    localStorage.setItem(
+      HOME_FEED_CACHE_KEY,
+      JSON.stringify({
+        tracks: snapshot.tracks.slice(0, 48),
+        playlistRows: snapshot.playlistRows.slice(0, 8),
+        playlists: snapshot.playlists.slice(0, 48),
+        hasMore: snapshot.hasMore,
+        updatedAt: Date.now(),
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
 
 interface PendingLikeRecord {
   track: Track;
@@ -645,13 +705,24 @@ export default function App() {
   settingsRef.current = settings;
   const [vaultReady, setVaultReady] = useState(false);
 
-  const [homeTracks, setHomeTracks] = useState<Track[]>([]);
-  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>([]);
-  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>([]);
-  const [homeLoading, setHomeLoading] = useState(true);
+  const [initialHomeCache] = useState<CachedHomeFeedSnapshot | null>(() => readHomeFeedCache());
+  const [homeTracks, setHomeTracks] = useState<Track[]>(() => initialHomeCache?.tracks ?? []);
+  const [homePlaylistRows, setHomePlaylistRows] = useState<PlaylistRow[]>(
+    () => initialHomeCache?.playlistRows ?? []
+  );
+  const [homePlaylists, setHomePlaylists] = useState<PlaylistSummary[]>(
+    () => initialHomeCache?.playlists ?? []
+  );
+  const [homeLoading, setHomeLoading] = useState(() => !initialHomeCache);
   const [homeLoadingMore, setHomeLoadingMore] = useState(false);
-  const [homeHasMore, setHomeHasMore] = useState(true);
+  const [homeHasMore, setHomeHasMore] = useState(() => initialHomeCache?.hasMore ?? true);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const homePlaylistRowsRef = useRef<PlaylistRow[]>(homePlaylistRows);
+  homePlaylistRowsRef.current = homePlaylistRows;
+  const homePlaylistsRef = useRef<PlaylistSummary[]>(homePlaylists);
+  homePlaylistsRef.current = homePlaylists;
+  const homeHasMoreRef = useRef<boolean>(homeHasMore);
+  homeHasMoreRef.current = homeHasMore;
   const hasHomeContentRef = useRef(false);
   hasHomeContentRef.current =
     homeTracks.length > 0 && (homePlaylistRows.length > 0 || homePlaylists.length > 0);
@@ -719,7 +790,7 @@ export default function App() {
   const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
   const personalizedSignatureRef = useRef<string | null>(null);
   const homeFeedSeqRef = useRef(0);
-  const chartHomeTracksRef = useRef<Track[]>([]);
+  const chartHomeTracksRef = useRef<Track[]>(initialHomeCache?.tracks ?? []);
   const personalizedHomeTracksRef = useRef<Track[]>([]);
   const homeTracksRef = useRef<Track[]>(homeTracks);
   homeTracksRef.current = homeTracks;
@@ -1721,7 +1792,14 @@ export default function App() {
             chartHomeTracksRef.current.length > 0
               ? chartHomeTracksRef.current
               : homeTracksRef.current;
-          setHomeTracks(mergeForYouHomeTracks(suggested, chartBase));
+          const merged = mergeForYouHomeTracks(suggested, chartBase);
+          setHomeTracks(merged);
+          writeHomeFeedCache({
+            tracks: merged,
+            playlistRows: homePlaylistRowsRef.current,
+            playlists: homePlaylistsRef.current,
+            hasMore: homeHasMoreRef.current,
+          });
         })
         .catch(() => {});
     }
@@ -1756,6 +1834,12 @@ export default function App() {
           setHomePlaylists(nextPlaylists);
           setHomeHasMore(Boolean(data.hasMore));
         }
+        writeHomeFeedCache({
+          tracks: merged.length > 0 ? merged : homeTracksRef.current,
+          playlistRows: hasCollections ? nextRows : homePlaylistRowsRef.current,
+          playlists: hasCollections ? nextPlaylists : homePlaylistsRef.current,
+          hasMore: hasCollections ? Boolean(data.hasMore) : homeHasMoreRef.current,
+        });
       } else if (!hasHomeContentRef.current) {
         setHomeTracks([]);
         setHomePlaylistRows([]);
@@ -1828,14 +1912,40 @@ export default function App() {
       setHomeLoading(false);
       return;
     }
-    if (localHistoryReadyScope !== storageScope) return;
-    void fetchHomeFeed(true);
-  }, [
-    effectiveOffline,
-    fetchHomeFeed,
-    localHistoryReadyScope,
-    storageScope,
-  ]);
+    void fetchHomeFeed(false);
+  }, [effectiveOffline, fetchHomeFeed]);
+
+  useEffect(() => {
+    if (effectiveOffline || localHistoryReadyScope !== storageScope) return;
+    const historySeeds = pickHistorySeedTracks(
+      recentTracksRef.current,
+      streamStatsRef.current,
+      likedEntriesRef.current
+    );
+    if (historySeeds.length === 0) return;
+    const seedSig = historySeeds.map((s) => s.id).join(',');
+    if (personalizedSignatureRef.current === seedSig) return;
+    personalizedSignatureRef.current = seedSig;
+    const expectedScope = storageScope;
+    void getPersonalizedTopTracks(historySeeds, settingsRef.current.instancePreset)
+      .then((suggested) => {
+        if (storageScopeRef.current !== expectedScope || suggested.length === 0) return;
+        personalizedHomeTracksRef.current = suggested;
+        const chartBase =
+          chartHomeTracksRef.current.length > 0
+            ? chartHomeTracksRef.current
+            : homeTracksRef.current;
+        const merged = mergeForYouHomeTracks(suggested, chartBase);
+        setHomeTracks(merged);
+        writeHomeFeedCache({
+          tracks: merged,
+          playlistRows: homePlaylistRowsRef.current,
+          playlists: homePlaylistsRef.current,
+          hasMore: homeHasMoreRef.current,
+        });
+      })
+      .catch(() => {});
+  }, [effectiveOffline, localHistoryReadyScope, storageScope]);
 
   useEffect(() => {
     if (!profileOpen || !cloudUid || effectiveOffline) return;

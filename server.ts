@@ -1585,7 +1585,7 @@ async function resolveNewpipeStream(
   videoId: string,
   preset = 'auto',
   forceFallback = false,
-  rawQuality: unknown = 'best'
+  rawQuality: unknown = 'balanced'
 ): Promise<ResolvedStreamInfo> {
   const quality = normalizeStreamQuality(rawQuality);
   const cacheKey = `${videoId}:${preset}:${quality}`;
@@ -1739,7 +1739,7 @@ async function resolveNewpipeStreamUncached(
   videoId: string,
   preset = 'auto',
   forceFallback = false,
-  quality: StreamQualityMode = 'best'
+  quality: StreamQualityMode = 'balanced'
 ): Promise<ResolvedStreamInfo> {
   const configuredBase = getConfiguredNewpipeBase();
   const newpipeApiKey = process.env.NEWPIPE_API_KEY?.trim() || '';
@@ -1791,6 +1791,8 @@ async function resolveNewpipeStreamUncached(
     const streams = (json.audioStreams || [])
       .filter((s) => {
         if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
+        const br = Number(s.bitrate || 0);
+        if (br > 220_000) return false;
         return (
           isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
@@ -1995,7 +1997,12 @@ async function resolveNewpipeStreamUncached(
           url?: string;
           mimeType?: string;
           bitrate?: number;
+          averageBitrate?: number;
           itag?: number;
+          width?: number;
+          height?: number;
+          fps?: number;
+          qualityLabel?: string;
           audioTrack?: { audioIsDefault?: boolean; displayName?: string };
         }>;
       };
@@ -2010,6 +2017,9 @@ async function resolveNewpipeStreamUncached(
     const audio = (pj.streamingData?.adaptiveFormats || [])
       .filter((f) => {
         if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
+        if (f.width || f.height || f.fps || f.qualityLabel) return false;
+        const br = Number(f.averageBitrate || f.bitrate || 0);
+        if (br > 220_000) return false;
         return isStrictM4aAudioMime(f.mimeType || '') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
       })
       .sort((a, b) => {
@@ -2076,6 +2086,8 @@ async function resolveNewpipeStreamUncached(
     const streams = (json.audioStreams || [])
       .filter((s) => {
         if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
+        const br = Number(s.bitrate || 0);
+        if (br > 220_000) return false;
         return (
           isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
@@ -2135,6 +2147,8 @@ async function resolveNewpipeStreamUncached(
         const rawFormats = (json.adaptiveFormats || [])
           .filter((f) => {
             if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
+            const br = Number(f.bitrate || 0);
+            if (br > 220_000) return false;
             return (
               isStrictM4aAudioMime(f.type || '') &&
               isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
@@ -2158,10 +2172,11 @@ async function resolveNewpipeStreamUncached(
     }
 
     if (streams.length > 0 || forceFallback) {
+      const invItag = quality === 'saver' ? '139' : '140';
       streams.push({
-        url: `${nodeUrl}/latest_version?id=${videoId}&itag=140&local=true`,
+        url: `${nodeUrl}/latest_version?id=${videoId}&itag=${invItag}&local=true`,
         type: 'audio/mp4',
-        bitrate: 128000,
+        bitrate: invItag === '139' ? 48000 : 128000,
       });
     }
 

@@ -1331,7 +1331,8 @@ export async function fetchQueueSuggestionsNative(
 export async function fetchHomeFeedNative(
   batch: number = 1,
   preset: string = 'auto',
-  customProxyUrl?: string
+  customProxyUrl?: string,
+  forceRefresh: boolean = false
 ): Promise<{
   tracks: Track[];
   playlists: Array<{ id: string; title: string; subtitle: string; thumbnail: string }>;
@@ -1369,6 +1370,7 @@ export async function fetchHomeFeedNative(
       batch,
       preset,
       customProxyUrl: customProxyUrl || null,
+      forceRefresh,
     });
 
     if (!res) return null;

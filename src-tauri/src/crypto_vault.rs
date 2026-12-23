@@ -124,6 +124,8 @@ static STANDARD_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<u64, (reqwest
     OnceLock::new();
 static HTTP1_IPV4_CLIENT_CACHE: OnceLock<tokio::sync::RwLock<HashMap<u64, (reqwest::Client, u64)>>> =
     OnceLock::new();
+static HOME_FEED_CACHE: OnceLock<tokio::sync::RwLock<HashMap<String, (HomeFeedResult, u64)>>> =
+    OnceLock::new();
 
 fn strip_topic_suffix(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -1557,7 +1559,7 @@ async fn download_audio_ranged(
 
                 let queue = Arc::new(tokio::sync::Mutex::new(ranges));
                 let ua_owned = ua_override.map(|s| s.to_string());
-                let worker_count = 4usize;
+                let worker_count = 2usize;
                 let mut handles = Vec::with_capacity(worker_count);
 
                 for _ in 0..worker_count {
@@ -1720,7 +1722,7 @@ async fn download_audio_googlevideo_chunked(
     }
 
     const CHUNK_SIZE: usize = 524_288; // 512 KB chunks avoid per-connection YouTube throttling
-    const WORKER_COUNT: usize = 4;
+    const WORKER_COUNT: usize = 2;
 
     let total_usize = total_len as usize;
     let mut assembled = vec![0u8; total_usize];
@@ -2132,6 +2134,13 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
     let mut candidates: Vec<(i64, String, String)> = Vec::new();
 
     for st in streams {
+        if st.get("videoOnly").and_then(|v| v.as_bool()) == Some(true)
+            || st.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || st.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || st.get("fps").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+        {
+            continue;
+        }
         let url = match st.get("url").and_then(|v| v.as_str()) {
             Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => u.to_string(),
             _ => continue,
@@ -2151,6 +2160,9 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
             continue;
         }
         let bitrate = st.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(128000);
+        if bitrate > 220_000 {
+            continue;
+        }
         candidates.push((bitrate, url, "audio/mp4".to_string()));
     }
 
@@ -2216,6 +2228,13 @@ async fn probe_invidious_node(
                 if let Some(adaptive) = json.get("adaptiveFormats").and_then(|v| v.as_array()) {
                     let mut candidates: Vec<(i64, String, String)> = Vec::new();
                     for fmt in adaptive {
+                        if fmt.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                            || fmt.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                            || fmt.get("fps").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+                            || fmt.get("qualityLabel").and_then(|v| v.as_str()).is_some()
+                        {
+                            continue;
+                        }
                         let mime_full = fmt
                             .get("type")
                             .and_then(|v| v.as_str())
@@ -2236,6 +2255,9 @@ async fn probe_invidious_node(
                             .and_then(|s| s.parse::<i64>().ok())
                             .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
                             .unwrap_or(128000);
+                        if bitrate > 220_000 {
+                            continue;
+                        }
                         candidates.push((bitrate, url, "audio/mp4".to_string()));
                     }
                     let score_for_quality = |br: i64| -> i64 {
@@ -2356,6 +2378,13 @@ fn pick_innertube_audio_candidates(
 
     let mut mp4_list: Vec<(i32, i64, InnertubeCandidate)> = Vec::new();
     for fmt in adaptive {
+        if fmt.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || fmt.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || fmt.get("fps").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || fmt.get("qualityLabel").and_then(|v| v.as_str()).is_some()
+        {
+            continue;
+        }
         let mime_full = fmt
             .get("mimeType")
             .and_then(|v| v.as_str())
@@ -2373,6 +2402,9 @@ fn pick_innertube_audio_candidates(
             .or_else(|| fmt.get("bitrate"))
             .and_then(|v| v.as_i64())
             .unwrap_or(128_000);
+        if bitrate > 220_000 {
+            continue;
+        }
         let content_length = fmt
             .get("contentLength")
             .and_then(|v| {
@@ -3677,7 +3709,14 @@ async fn try_ytdlp_stream_urls(
     let mut raw_cands: Vec<(String, String, Option<u64>)> = Vec::new();
     let is_strict_m4a_fmt = |obj: &serde_json::Value| -> bool {
         let vcodec = obj.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
-        if !vcodec.is_empty() && vcodec != "none" {
+        if (!vcodec.is_empty() && vcodec != "none")
+            || obj.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || obj.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0
+            || obj.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
+        {
+            return false;
+        }
+        if obj.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) > 220.0 {
             return false;
         }
         let acodec = obj.get("acodec").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
@@ -4558,6 +4597,7 @@ async fn download_audio_bytes_for_yt_id(
             tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, String), String>>(8);
         let mut dl_tx_opt = Some(dl_tx);
         let mut dl_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        let mut pending_racers: VecDeque<RaceCandidate> = VecDeque::new();
         let mut cand_open = true;
         let mut active_workers: usize = 0;
         let mut spawned_workers: usize = 0;
@@ -4568,22 +4608,85 @@ async fn download_audio_bytes_for_yt_id(
         let cand_deadline = wave1_start + Duration::from_millis(3800);
         let dl_deadline = wave1_start + Duration::from_millis(26_000);
 
+        let spawn_next_racer = |pending: &mut VecDeque<RaceCandidate>,
+                                tx_opt: &Option<tokio::sync::mpsc::Sender<Result<(Vec<u8>, String, String), String>>>,
+                                active: &mut usize,
+                                spawned: &mut usize,
+                                handles: &mut Vec<tokio::task::JoinHandle<()>>| {
+            if *active > 0 || *spawned >= 6 {
+                return;
+            }
+            let Some(ref tx_active) = *tx_opt else {
+                return;
+            };
+            let Some(racer) = pending.pop_front() else {
+                return;
+            };
+            *spawned += 1;
+            *active += 1;
+            let client = dl_client.clone();
+            let tx_d = tx_active.clone();
+            let h = tokio::spawn(async move {
+                let mut last_err = String::new();
+                for (url, mime, content_len) in racer.urls.into_iter().take(2) {
+                    if validate_external_url(&url, false).is_err() {
+                        continue;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(20),
+                        download_audio_url_full(
+                            &client,
+                            &url,
+                            false,
+                            Some(&mime),
+                            racer.ua_override.as_deref(),
+                            content_len,
+                            None,
+                            true,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok((bytes, _resolved_mime))) => {
+                            let detected_mime = sniff_audio_mime(&bytes, Some(&mime));
+                            let _ = tx_d
+                                .send(Ok((bytes, detected_mime, racer.provider.clone())))
+                                .await;
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            last_err = format!("{}: {e}", racer.provider);
+                        }
+                        Err(_) => {
+                            last_err = format!("{}: download timed out", racer.provider);
+                        }
+                    }
+                }
+                let _ = tx_d.send(Err(last_err)).await;
+            });
+            handles.push(h);
+        };
+
         loop {
-            if !cand_open && active_workers == 0 {
+            if !cand_open && active_workers == 0 && pending_racers.is_empty() {
                 break;
             }
             let now = tokio::time::Instant::now();
             if cand_open && now >= cand_deadline {
                 cand_open = false;
-                dl_tx_opt.take();
                 for h in resolver_handles.drain(..) {
                     h.abort();
                 }
-                if active_workers == 0 {
+                if pending_racers.is_empty() && active_workers == 0 {
+                    dl_tx_opt.take();
                     break;
                 }
             }
-            let active_deadline = if active_workers > 0 { dl_deadline } else { cand_deadline };
+            let active_deadline = if active_workers > 0 || !pending_racers.is_empty() {
+                dl_deadline
+            } else {
+                cand_deadline
+            };
             if now >= active_deadline {
                 break;
             }
@@ -4597,52 +4700,15 @@ async fn download_audio_bytes_for_yt_id(
                 maybe_cand = cand_rx.recv(), if cand_open => {
                     match maybe_cand {
                         Some(Ok(racer)) => {
-                            if spawned_workers < 6 {
-                                if let Some(ref tx_active) = dl_tx_opt {
-                                    spawned_workers += 1;
-                                    active_workers += 1;
-                                    let client = dl_client.clone();
-                                    let tx_d = tx_active.clone();
-                                    let h = tokio::spawn(async move {
-                                        let mut last_err = String::new();
-                                        for (url, mime, content_len) in racer.urls.into_iter().take(2) {
-                                            if validate_external_url(&url, false).is_err() {
-                                                continue;
-                                            }
-                                            match tokio::time::timeout(
-                                                Duration::from_secs(20),
-                                                download_audio_url_full(
-                                                    &client,
-                                                    &url,
-                                                    false,
-                                                    Some(&mime),
-                                                    racer.ua_override.as_deref(),
-                                                    content_len,
-                                                    None,
-                                                    true,
-                                                ),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok((bytes, _resolved_mime))) => {
-                                                    let detected_mime = sniff_audio_mime(&bytes, Some(&mime));
-                                                    let _ = tx_d
-                                                        .send(Ok((bytes, detected_mime, racer.provider.clone())))
-                                                        .await;
-                                                    return;
-                                                }
-                                                Ok(Err(e)) => {
-                                                    last_err = format!("{}: {e}", racer.provider);
-                                                }
-                                                Err(_) => {
-                                                    last_err = format!("{}: download timed out", racer.provider);
-                                                }
-                                            }
-                                        }
-                                        let _ = tx_d.send(Err(last_err)).await;
-                                    });
-                                    dl_handles.push(h);
-                                }
+                            if spawned_workers + pending_racers.len() < 6 {
+                                pending_racers.push_back(racer);
+                                spawn_next_racer(
+                                    &mut pending_racers,
+                                    &dl_tx_opt,
+                                    &mut active_workers,
+                                    &mut spawned_workers,
+                                    &mut dl_handles,
+                                );
                             }
                         }
                         Some(Err((is_bot, msg))) => {
@@ -4654,8 +4720,8 @@ async fn download_audio_bytes_for_yt_id(
                         }
                         None => {
                             cand_open = false;
-                            dl_tx_opt.take();
-                            if active_workers == 0 {
+                            if pending_racers.is_empty() && active_workers == 0 {
+                                dl_tx_opt.take();
                                 break;
                             }
                         }
@@ -4682,7 +4748,15 @@ async fn download_audio_bytes_for_yt_id(
                             if !err_msg.is_empty() {
                                 failures.push(err_msg);
                             }
-                            if !cand_open && active_workers == 0 {
+                            spawn_next_racer(
+                                &mut pending_racers,
+                                &dl_tx_opt,
+                                &mut active_workers,
+                                &mut spawned_workers,
+                                &mut dl_handles,
+                            );
+                            if !cand_open && active_workers == 0 && pending_racers.is_empty() {
+                                dl_tx_opt.take();
                                 break;
                             }
                         }
@@ -4691,7 +4765,7 @@ async fn download_audio_bytes_for_yt_id(
                         }
                         Err(_) => {
                             // If cand_deadline elapsed while downloads are active, continue loop to let dl_deadline govern
-                            if active_workers > 0 && tokio::time::Instant::now() < dl_deadline {
+                            if (active_workers > 0 || !pending_racers.is_empty()) && tokio::time::Instant::now() < dl_deadline {
                                 continue;
                             }
                             break;
@@ -4883,7 +4957,7 @@ pub async fn vault_download_liked_audio(
     }
 
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
-    let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
+    let quality_val = audio_quality.unwrap_or_else(|| "balanced".to_string());
     let skip_mirrors_flag = skip_mirrors.unwrap_or(false);
     let dl_client = get_cached_standard_client(65).await?;
     let api_client = get_cached_standard_client(10).await?;
@@ -5184,7 +5258,8 @@ async fn probe_stream_source(
                 let need = 8_192 - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
-                if chunk.len() >= 512 && is_likely_audio_header(&chunk) {
+                let is_mp4_ftyp = chunk.len() >= 8 && &chunk[4..8] == b"ftyp";
+                if !is_mp4_ftyp && chunk.len() >= 512 && is_likely_audio_header(&chunk) {
                     break;
                 }
             }
@@ -5430,134 +5505,6 @@ async fn fetch_upstream_slice_with_retry(
     })
 }
 
-async fn stream_concurrent_chunks_to_writer(
-    client: &reqwest::Client,
-    src: &LocalStreamSource,
-    sources: &[LocalStreamSource],
-    start_offset: u64,
-    end_incl: u64,
-    known_total: Option<u64>,
-    writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    ram_buf: &mut Option<Vec<u8>>,
-    offset: &mut u64,
-) -> Result<(), String> {
-    if start_offset > end_incl {
-        return Ok(());
-    }
-    const WARMUP_CHUNK: u64 = 98_304;
-    const STEADY_CHUNK: u64 = 131_072;
-    const CONCURRENCY: usize = 1;
-
-    let mut tasks: VecDeque<(usize, u64, u64)> = VecDeque::new();
-    let mut cur = start_offset;
-    let mut idx = 0usize;
-    while cur <= end_incl {
-        let csize = if idx < 2 { WARMUP_CHUNK } else { STEADY_CHUNK };
-        let cend = (cur.saturating_add(csize).saturating_sub(1)).min(end_incl);
-        tasks.push_back((idx, cur, cend));
-        cur = cend.saturating_add(1);
-        idx += 1;
-    }
-    let total_chunks = idx;
-    if total_chunks == 0 {
-        return Ok(());
-    }
-
-    let queue = Arc::new(tokio::sync::Mutex::new(tasks));
-    let shared_sources = Arc::new(sources.to_vec());
-    let worker_count = total_chunks.min(CONCURRENCY);
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<(usize, Result<Vec<u8>, String>)>(CONCURRENCY * 2);
-    let mut handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(worker_count);
-
-    for _ in 0..worker_count {
-        let c = client.clone();
-        let prim = src.clone();
-        let srcs = shared_sources.clone();
-        let q = queue.clone();
-        let tx_c = tx.clone();
-        handles.push(tokio::spawn(async move {
-            loop {
-                let next = {
-                    let mut guard = q.lock().await;
-                    guard.pop_front()
-                };
-                let Some((c_idx, s, e_incl)) = next else {
-                    break;
-                };
-                let res = fetch_upstream_slice_with_retry(
-                    &c,
-                    &prim,
-                    &srcs,
-                    known_total,
-                    s,
-                    e_incl,
-                )
-                .await
-                .map(|r| r.slice);
-                if tx_c.send((c_idx, res)).await.is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-    drop(tx);
-
-    let mut next_write_idx = 0usize;
-    let mut pending: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
-
-    while next_write_idx < total_chunks {
-        let Some((c_idx, res)) = rx.recv().await else {
-            for h in &handles {
-                h.abort();
-            }
-            return Err("Stream chunk workers exited early".to_string());
-        };
-        let chunk_data = match res {
-            Ok(d) if !d.is_empty() => d,
-            Ok(_) => {
-                for h in &handles {
-                    h.abort();
-                }
-                return Err("Empty upstream audio chunk".to_string());
-            }
-            Err(e) => {
-                for h in &handles {
-                    h.abort();
-                }
-                return Err(e);
-            }
-        };
-        pending.insert(c_idx, chunk_data);
-        while let Some(ordered_chunk) = pending.remove(&next_write_idx) {
-            let remaining = (end_incl.saturating_sub(*offset).saturating_add(1)) as usize;
-            let take_len = ordered_chunk.len().min(remaining);
-            if take_len > 0 {
-                if writer.write_all(&ordered_chunk[..take_len]).await.is_err() {
-                    for h in &handles {
-                        h.abort();
-                    }
-                    return Err("client_closed".to_string());
-                }
-                if let Some(ref mut v) = ram_buf {
-                    if v.len().saturating_add(take_len) <= MAX_AUDIO_BYTES {
-                        v.extend_from_slice(&ordered_chunk[..take_len]);
-                    } else {
-                        *ram_buf = None;
-                    }
-                }
-                *offset += take_len as u64;
-            }
-            next_write_idx += 1;
-        }
-        let _ = writer.flush().await;
-    }
-
-    for h in handles {
-        let _ = h.await;
-    }
-    Ok(())
-}
 
 async fn stream_open_range_to_writer(
     client: &reqwest::Client,
@@ -5890,12 +5837,18 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
 
             const INITIAL_SLICE_SIZE: u64 = 32_768;
             const SLICE_SIZE: u64 = 131_072;
-            const STREAM_WINDOW_BYTES: u64 = 262_144;
+            const STREAM_WINDOW_BYTES: u64 = 131_072;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
+            } else if let Some(req_end) = req_end_opt {
+                req_end
+                    .saturating_sub(start)
+                    .saturating_add(1)
+                    .min(STREAM_WINDOW_BYTES)
+                    .max(INITIAL_SLICE_SIZE)
             } else {
-                65_536
+                STREAM_WINDOW_BYTES
             };
             let primary_total_hint = sources[0].content_length;
 
@@ -6049,31 +6002,11 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.flush().await;
                     let mut offset = start + first_write_len as u64;
                     if offset <= clamped_end {
-                        let live_end = (offset + 131_072 - 1).min(clamped_end);
                         if let Err(e) = stream_open_range_to_writer(
                             &proxy_client,
                             &src,
                             offset,
-                            Some(live_end),
-                            &mut writer,
-                            &mut None,
-                            &mut offset,
-                        )
-                        .await
-                        {
-                            if e == "client_closed" {
-                                return;
-                            }
-                        }
-                    }
-                    if offset <= clamped_end {
-                        if let Err(e) = stream_concurrent_chunks_to_writer(
-                            &proxy_client,
-                            &src,
-                            &sources,
-                            offset,
-                            clamped_end,
-                            total_opt,
+                            Some(clamped_end),
                             &mut writer,
                             &mut None,
                             &mut offset,
@@ -6164,31 +6097,11 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             return;
                         }
                         if offset <= end_incl {
-                            let live_end = (offset + 131_072 - 1).min(end_incl);
                             if let Err(e) = stream_open_range_to_writer(
                                 &proxy_client,
                                 &src,
                                 offset,
-                                Some(live_end),
-                                &mut writer,
-                                &mut None,
-                                &mut offset,
-                            )
-                            .await
-                            {
-                                if e == "client_closed" {
-                                    return;
-                                }
-                            }
-                        }
-                        if offset <= end_incl {
-                            if let Err(e) = stream_concurrent_chunks_to_writer(
-                                &proxy_client,
-                                &src,
-                                &sources,
-                                offset,
-                                end_incl,
-                                Some(total),
+                                Some(end_incl),
                                 &mut writer,
                                 &mut None,
                                 &mut offset,
@@ -6390,31 +6303,11 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                 };
                 let mut offset = first_write_len as u64;
                 if total > 0 && offset <= window_end {
-                    let live_end = (offset + 131_072 - 1).min(window_end);
                     if let Err(e) = stream_open_range_to_writer(
                         &proxy_client,
                         &src,
                         offset,
-                        Some(live_end),
-                        &mut writer,
-                        &mut ram_buf,
-                        &mut offset,
-                    )
-                    .await
-                    {
-                        if e == "client_closed" {
-                            return;
-                        }
-                    }
-                }
-                if total > 0 && offset <= window_end {
-                    if let Err(e) = stream_concurrent_chunks_to_writer(
-                        &proxy_client,
-                        &src,
-                        &sources,
-                        offset,
-                        window_end,
-                        Some(total),
+                        Some(window_end),
                         &mut writer,
                         &mut ram_buf,
                         &mut offset,
@@ -7051,10 +6944,13 @@ async fn resolve_stream_info_internal(
             .await
             {
                 Ok(Some((_, list))) => list,
-                _ => vec![(
-                    format!("{inv_node}/latest_version?id={tid}&itag=140&local=true"),
-                    "audio/mp4".to_string(),
-                )],
+                _ => {
+                    let inv_itag = if q == "saver" { "139" } else { "140" };
+                    vec![(
+                        format!("{inv_node}/latest_version?id={tid}&itag={inv_itag}&local=true"),
+                        "audio/mp4".to_string(),
+                    )]
+                }
             };
             let group: Vec<LocalStreamSource> = candidates
                 .into_iter()
@@ -7461,7 +7357,7 @@ pub async fn vault_fetch_stream_blob(
 
     // 4. Final fallback if Remote sources failed full download (skip redundant retry if resolve already exhausted Wave 2 + yt-dlp)
     if resolve_res.is_ok() {
-        let quality_val = audio_quality.unwrap_or_else(|| "best".to_string());
+        let quality_val = audio_quality.unwrap_or_else(|| "balanced".to_string());
         let yt_setup_client = build_binary_download_client()?;
         match try_ytdlp_download(&yt_setup_client, id, &quality_val).await {
             Ok((bytes, mime, provider)) => {
@@ -9860,14 +9756,37 @@ pub async fn vault_fetch_home_feed(
     batch: Option<u32>,
     preset: Option<String>,
     _custom_proxy_url: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<HomeFeedResult, String> {
     let batch_num = batch.unwrap_or(1);
     let preset_val = preset.unwrap_or_else(|| "auto".to_string());
-    let client = build_http_client(12)?;
+    let bypass_cache = force_refresh.unwrap_or(false);
+    let cache_key = format!("{batch_num}:{preset_val}");
+    let home_cache = HOME_FEED_CACHE.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
+
+    if !bypass_cache {
+        let now = now_millis();
+        let guard = home_cache.read().await;
+        if let Some((cached, created_ms)) = guard.get(&cache_key) {
+            if now.saturating_sub(*created_ms) < 180_000 {
+                let mut cloned = cached.clone();
+                if cloned.tracks.len() > 1 {
+                    for i in (1..cloned.tracks.len()).rev() {
+                        let j = (OsRng.next_u64() as usize) % (i + 1);
+                        cloned.tracks.swap(i, j);
+                    }
+                }
+                return Ok(cloned);
+            }
+        }
+    }
+
+    let client = get_cached_standard_client(6).await?;
 
     let mut tracks: Vec<PlaylistTrackResult> = Vec::new();
     let mut seen_tracks: HashSet<String> = HashSet::new();
     let mut playlist_rows: Vec<HomePlaylistRow> = Vec::new();
+    let mut any_ytm_ok = false;
 
     if batch_num <= 1 {
         let (top_opt, moods_opt, charts_opt, fallback_pl_opt) = tokio::join!(
@@ -9876,6 +9795,11 @@ pub async fn vault_fetch_home_feed(
             fetch_ytm_browse_json(&client, "FEmusic_charts", None),
             fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None),
         );
+
+        any_ytm_ok = top_opt.is_some()
+            || moods_opt.is_some()
+            || charts_opt.is_some()
+            || fallback_pl_opt.is_some();
 
         let charts_extra_page = charts_opt.unwrap_or(serde_json::Value::Null);
         let viral_extra_page = fallback_pl_opt.unwrap_or(serde_json::Value::Null);
@@ -9962,44 +9886,48 @@ pub async fn vault_fetch_home_feed(
             ("Curated Mixes", None)
         };
 
-        let (pop_opt, chill_opt, dance_opt, fourth_opt) = tokio::join!(
-            async {
-                match pop_params.as_deref() {
-                    Some(p) => {
-                        fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                            .await
+        let (pop_opt, chill_opt, dance_opt, fourth_opt) = if any_ytm_ok {
+            tokio::join!(
+                async {
+                    match pop_params.as_deref() {
+                        Some(p) => {
+                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
+                                .await
+                        }
+                        None => None,
                     }
-                    None => None,
-                }
-            },
-            async {
-                match chill_params.as_deref() {
-                    Some(p) => {
-                        fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                            .await
+                },
+                async {
+                    match chill_params.as_deref() {
+                        Some(p) => {
+                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
+                                .await
+                        }
+                        None => None,
                     }
-                    None => None,
-                }
-            },
-            async {
-                match dance_params.as_deref() {
-                    Some(p) => {
-                        fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                            .await
+                },
+                async {
+                    match dance_params.as_deref() {
+                        Some(p) => {
+                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
+                                .await
+                        }
+                        None => None,
                     }
-                    None => None,
-                }
-            },
-            async {
-                match fourth_params.as_deref() {
-                    Some(p) => {
-                        fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                            .await
+                },
+                async {
+                    match fourth_params.as_deref() {
+                        Some(p) => {
+                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
+                                .await
+                        }
+                        None => None,
                     }
-                    None => None,
                 }
-            }
-        );
+            )
+        } else {
+            (None, None, None, None)
+        };
 
         let pop_page = pop_opt.unwrap_or(serde_json::Value::Null);
         let chill_page = chill_opt.unwrap_or(serde_json::Value::Null);
@@ -10080,7 +10008,7 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        if playlist_rows.len() < 4 {
+        if any_ytm_ok && playlist_rows.len() < 4 {
             let top_rows = extract_named_playlist_rows(&[&us_top_page]);
             for cand in pop_rows
                 .into_iter()
@@ -10101,7 +10029,7 @@ pub async fn vault_fetch_home_feed(
         }
 
         // Backfill missing curated playlist rows directly via YouTube Music playlist search
-        if playlist_rows.len() < 4 {
+        if any_ytm_ok && playlist_rows.len() < 4 {
             let existing_ids: HashSet<String> = playlist_rows.iter().map(|r| r.id.clone()).collect();
             let queries: Vec<(&str, &str, &str)> = [
                 ("row-pop-hits", "Pop Hits", "top pop hits playlist"),
@@ -10161,42 +10089,7 @@ pub async fn vault_fetch_home_feed(
                 }
             }
         }
-        if tracks.len() < 24 {
-            let mut extra_pls: Vec<String> = Vec::new();
-            for row in &playlist_rows {
-                for pl in row.items.iter().take(2) {
-                    if pl.id.starts_with("VL") && !extra_pls.contains(&pl.id) {
-                        extra_pls.push(pl.id.clone());
-                        if extra_pls.len() >= 2 {
-                            break;
-                        }
-                    }
-                }
-                if extra_pls.len() >= 2 {
-                    break;
-                }
-            }
-            for pl_id in extra_pls {
-                if tracks.len() >= 36 {
-                    break;
-                }
-                if let Some(pl_page) = fetch_ytm_browse_json(&client, &pl_id, None).await {
-                    let mut nodes = Vec::new();
-                    collect_objects_by_key(&pl_page, "musicResponsiveListItemRenderer", &mut nodes);
-                    for node in nodes {
-                        if let Some(parsed) = parse_ytm_responsive_item(node) {
-                            if parsed.duration_seconds > 0
-                                && parsed.is_audio == Some(true)
-                                && !has_video_title_marker(&parsed.title)
-                                && seen_tracks.insert(parsed.id.clone())
-                            {
-                                tracks.push(parsed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        // Extract untagged (non-video) tracks from already-fetched pages before triggering extra playlist round trips
         if tracks.len() < 20 {
             for page in &home_pages {
                 let mut nodes = Vec::new();
@@ -10217,9 +10110,62 @@ pub async fn vault_fetch_home_feed(
                 }
             }
         }
+        if any_ytm_ok && tracks.len() < 15 {
+            let mut extra_pls: Vec<String> = Vec::new();
+            for row in &playlist_rows {
+                for pl in row.items.iter().take(2) {
+                    if pl.id.starts_with("VL") && !extra_pls.contains(&pl.id) {
+                        extra_pls.push(pl.id.clone());
+                        if extra_pls.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if extra_pls.len() >= 2 {
+                    break;
+                }
+            }
+            if !extra_pls.is_empty() {
+                let pl0 = extra_pls.first().cloned();
+                let pl1 = extra_pls.get(1).cloned();
+                let (p0, p1) = tokio::join!(
+                    async {
+                        match pl0.as_deref() {
+                            Some(id) => fetch_ytm_browse_json(&client, id, None).await,
+                            None => None,
+                        }
+                    },
+                    async {
+                        match pl1.as_deref() {
+                            Some(id) => fetch_ytm_browse_json(&client, id, None).await,
+                            None => None,
+                        }
+                    }
+                );
+                for pl_page in [p0, p1].into_iter().flatten() {
+                    let mut nodes = Vec::new();
+                    collect_objects_by_key(&pl_page, "musicResponsiveListItemRenderer", &mut nodes);
+                    for node in nodes {
+                        if let Some(mut parsed) = parse_ytm_responsive_item(node) {
+                            if parsed.duration_seconds > 0
+                                && parsed.is_audio != Some(false)
+                                && !has_video_title_marker(&parsed.title)
+                                && seen_tracks.insert(parsed.id.clone())
+                            {
+                                if parsed.is_audio.is_none() {
+                                    parsed.is_audio = Some(true);
+                                }
+                                tracks.push(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if let Some(page) =
         fetch_ytm_browse_json(&client, "VLOLAK5uy_kNWGJvgWVqlt5LsFDL9Sdluly4M8TvGkM", None).await
     {
+        any_ytm_ok = true;
         let mut nodes = Vec::new();
         collect_objects_by_key(&page, "musicResponsiveListItemRenderer", &mut nodes);
         for node in nodes {
@@ -10235,8 +10181,13 @@ pub async fn vault_fetch_home_feed(
         }
     }
 
-    // Music-only Piped fallback for tracks if YouTube Music browse returned fewer than 15 tracks
-    if tracks.len() < 15 {
+    // Fast concurrent music-only Piped fallback for tracks & playlists when primary source came back thin
+    let need_piped_tracks = tracks.len() < 15;
+    let need_piped_playlists = batch_num <= 1 && playlist_rows.is_empty();
+    if need_piped_tracks || need_piped_playlists {
+        let piped_client = get_cached_standard_client(4)
+            .await
+            .unwrap_or_else(|_| client.clone());
         let queries = [
             "Top+Hits+Music",
             "Trending+Music+Hits",
@@ -10245,150 +10196,159 @@ pub async fn vault_fetch_home_feed(
         ];
         let picked_query = queries[(OsRng.next_u32() as usize) % queries.len()];
         for node in piped_nodes_for_preset(&preset_val) {
-            let endpoint = format!("{node}/search?q={picked_query}&filter=music_songs");
-            let Ok(resp) = client
-                .get(&endpoint)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
+            let need_songs_now = tracks.len() < 15;
+            let need_pls_now = batch_num <= 1 && playlist_rows.is_empty();
+            if !need_songs_now && !need_pls_now {
+                break;
             }
-            let Ok(json) = resp.json::<serde_json::Value>().await else {
-                continue;
-            };
-            let Some(items) = json.get("items").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            for item in items {
-                if let Some(item_type) = item.get("type").and_then(|v| v.as_str()) {
-                    if item_type != "stream" {
-                        continue;
+            let songs_url = format!("{node}/search?q={picked_query}&filter=music_songs");
+            let pls_url = format!("{node}/search?q=top+music+hits&filter=music_playlists");
+            let (songs_resp_opt, pls_resp_opt) = tokio::join!(
+                async {
+                    if !need_songs_now {
+                        return None;
+                    }
+                    let resp = piped_client
+                        .get(&songs_url)
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<serde_json::Value>().await.ok()
+                },
+                async {
+                    if !need_pls_now {
+                        return None;
+                    }
+                    let resp = piped_client
+                        .get(&pls_url)
+                        .header("Accept", "application/json")
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    resp.json::<serde_json::Value>().await.ok()
+                }
+            );
+
+            if let Some(json) = songs_resp_opt {
+                if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                    for item in items {
+                        if let Some(item_type) = item.get("type").and_then(|v| v.as_str()) {
+                            if item_type != "stream" {
+                                continue;
+                            }
+                        }
+                        let Some(url_str) = item.get("url").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let Some(vid) = extract_video_id_from_url(url_str) else {
+                            continue;
+                        };
+                        let dur_sec = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if dur_sec == 0 || !seen_tracks.insert(vid.clone()) {
+                            continue;
+                        }
+                        let raw_thumb = item
+                            .get("thumbnail")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        tracks.push(PlaylistTrackResult {
+                            id: vid.clone(),
+                            title: item
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Untitled")
+                                .trim()
+                                .to_string(),
+                            artist: item
+                                .get("uploaderName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Unknown Artist")
+                                .trim()
+                                .to_string(),
+                            album: None,
+                            duration_seconds: dur_sec,
+                            duration_label: format_seconds_label(dur_sec),
+                            thumbnail: upgrade_playlist_thumb(raw_thumb, Some(&vid)),
+                            source: "newpipe".to_string(),
+                            is_audio: Some(true),
+                        });
                     }
                 }
-                let Some(url_str) = item.get("url").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                let Some(vid) = extract_video_id_from_url(url_str) else {
-                    continue;
-                };
-                let dur_sec = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0);
-                if dur_sec == 0 || !seen_tracks.insert(vid.clone()) {
-                    continue;
-                }
-                let raw_thumb = item
-                    .get("thumbnail")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                tracks.push(PlaylistTrackResult {
-                    id: vid.clone(),
-                    title: item
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Untitled")
-                        .trim()
-                        .to_string(),
-                    artist: item
-                        .get("uploaderName")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Unknown Artist")
-                        .trim()
-                        .to_string(),
-                    album: None,
-                    duration_seconds: dur_sec,
-                    duration_label: format_seconds_label(dur_sec),
-                    thumbnail: upgrade_playlist_thumb(raw_thumb, Some(&vid)),
-                    source: "newpipe".to_string(),
-                    is_audio: Some(true),
-                });
             }
-            if tracks.len() >= 15 {
-                break;
+
+            if need_pls_now {
+                if let Some(json) = pls_resp_opt {
+                    if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
+                        let mut row_items: Vec<HomePlaylistSummary> = Vec::new();
+                        let mut seen_piped_pl: HashSet<String> = HashSet::new();
+                        for item in items {
+                            let raw_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            let pid = if let Some(idx) = raw_url.find("list=") {
+                                raw_url[idx + 5..]
+                                    .split('&')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                            } else {
+                                raw_url
+                                    .trim_start_matches("/playlist/")
+                                    .trim()
+                            };
+                            if pid.is_empty()
+                                || validate_playlist_id(pid).is_err()
+                                || !seen_piped_pl.insert(pid.to_string())
+                            {
+                                continue;
+                            }
+                            let title = item
+                                .get("name")
+                                .or_else(|| item.get("title"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if title.is_empty() {
+                                continue;
+                            }
+                            let subtitle = item
+                                .get("uploaderName")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Curated Playlist")
+                                .trim()
+                                .to_string();
+                            let raw_thumb =
+                                item.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("");
+                            row_items.push(HomePlaylistSummary {
+                                id: pid.to_string(),
+                                title,
+                                subtitle,
+                                thumbnail: upgrade_playlist_thumb(raw_thumb, None),
+                            });
+                            if row_items.len() >= 16 {
+                                break;
+                            }
+                        }
+                        if !row_items.is_empty() {
+                            playlist_rows.push(HomePlaylistRow {
+                                id: "row-pop-hits".to_string(),
+                                title: "Pop Hits".to_string(),
+                                items: row_items,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Music-only Piped fallback for curated playlists if playlist_rows is still empty on initial batch
-    if batch_num <= 1 && playlist_rows.is_empty() {
-        for node in piped_nodes_for_preset(&preset_val) {
-            let endpoint = format!("{node}/search?q=top+music+hits&filter=music_playlists");
-            let Ok(resp) = client
-                .get(&endpoint)
-                .header("Accept", "application/json")
-                .send()
-                .await
-            else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            let Ok(json) = resp.json::<serde_json::Value>().await else {
-                continue;
-            };
-            let Some(items) = json.get("items").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            let mut row_items: Vec<HomePlaylistSummary> = Vec::new();
-            let mut seen_piped_pl: HashSet<String> = HashSet::new();
-            for item in items {
-                let raw_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                let pid = if let Some(idx) = raw_url.find("list=") {
-                    raw_url[idx + 5..]
-                        .split('&')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                } else {
-                    raw_url
-                        .trim_start_matches("/playlist/")
-                        .trim()
-                };
-                if pid.is_empty() || validate_playlist_id(pid).is_err() || !seen_piped_pl.insert(pid.to_string()) {
-                    continue;
-                }
-                let title = item
-                    .get("name")
-                    .or_else(|| item.get("title"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                if title.is_empty() {
-                    continue;
-                }
-                let subtitle = item
-                    .get("uploaderName")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("Curated Playlist")
-                    .trim()
-                    .to_string();
-                let raw_thumb = item.get("thumbnail").and_then(|v| v.as_str()).unwrap_or("");
-                row_items.push(HomePlaylistSummary {
-                    id: pid.to_string(),
-                    title,
-                    subtitle,
-                    thumbnail: upgrade_playlist_thumb(raw_thumb, None),
-                });
-                if row_items.len() >= 16 {
-                    break;
-                }
-            }
-            if !row_items.is_empty() {
-                playlist_rows.push(HomePlaylistRow {
-                    id: "row-pop-hits".to_string(),
-                    title: "Pop Hits".to_string(),
-                    items: row_items,
-                });
-                break;
-            }
-        }
-    }
-
-    if tracks.len() < 15 {
+    if any_ytm_ok && tracks.len() < 15 {
         let (song_hits, _, _) = execute_ytm_search_json(&client, "Top Hits Songs", "songs").await;
         for mut t in song_hits {
             if t.duration_seconds > 0
@@ -10428,13 +10388,29 @@ pub async fn vault_fetch_home_feed(
         return Err("Unable to fetch live music feed".into());
     }
 
-    Ok(HomeFeedResult {
+    let result = HomeFeedResult {
         tracks,
         playlists,
         playlist_rows,
         has_more: false,
         source: "ytmusic_native".to_string(),
-    })
+    };
+
+    {
+        let mut guard = home_cache.write().await;
+        if guard.len() >= 12 {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(cache_key, (result.clone(), now_millis()));
+    }
+
+    Ok(result)
 }
 
 async fn futures_util_or_join_search<F>(

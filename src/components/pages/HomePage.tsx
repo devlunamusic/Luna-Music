@@ -412,21 +412,6 @@ export function HomePage({
               ))}
             </div>
           </div>
-        ) : loading ? (
-          <div className="flex flex-col gap-2.5">
-            <div className="h-8 w-28 bg-[#1C1C1C] rounded animate-pulse" />
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
-              {Array.from({ length: 15 }).map((_, i) => (
-                <div key={i} className="h-14 px-2 py-1.5 flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-md bg-[#1C1C1C] animate-pulse shrink-0" />
-                  <div className="flex-1 min-w-0 flex flex-col gap-1.5">
-                    <div className="h-3.5 w-3/4 bg-[#1C1C1C] rounded animate-pulse" />
-                    <div className="h-3 w-1/2 bg-[#1C1C1C] rounded animate-pulse" />
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
         ) : (
           <>
             <h2
@@ -436,7 +421,7 @@ export function HomePage({
               For You
             </h2>
 
-            {error ? (
+            {error && tracks.length === 0 ? (
               <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
                 <div>
                   <p className="text-sm font-medium text-white">Unable to fetch live feed</p>
@@ -450,17 +435,17 @@ export function HomePage({
                   Retry
                 </button>
               </div>
-            ) : tracks.length === 0 ? (
-              <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
-                No chart tracks returned. Try searching directly in Search.
-              </div>
-            ) : (
+            ) : tracks.length > 0 ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
                 {tracks.slice(0, 15).map((track) =>
                   renderCompactTrackRow(track, tracks, 'top')
                 )}
               </div>
-            )}
+            ) : !loading ? (
+              <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
+                No chart tracks returned. Try searching directly in Search.
+              </div>
+            ) : null}
           </>
         )}
       </section>
@@ -474,8 +459,8 @@ export function HomePage({
               {Array.from({ length: 8 }).map((_, i) => (
                 <div key={i} className="w-[197px] shrink-0 flex flex-col gap-1.5 p-1.5">
                   <div className="w-[183px] h-[183px] rounded-lg bg-[#1C1C1C] animate-pulse" />
-                  <div className="h-3.5 w-32 bg-[#1C1C1C] rounded animate-pulse mt-0.5" />
-                  <div className="h-3 w-20 bg-[#1C1C1C] rounded animate-pulse" />
+                  <div className="h-3.5 w-32 bg-[#1C1C1C] rounded animate-pulse" />
+                  <div className="h-3 w-24 bg-[#1C1C1C] rounded animate-pulse" />
                 </div>
               ))}
             </div>
@@ -533,7 +518,7 @@ export function HomePage({
                 </button>
               );
             })}
-              </div>
+            </div>
           </section>
         )
       )}

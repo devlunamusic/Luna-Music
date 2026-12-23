@@ -137,7 +137,7 @@ export async function getHomeFeed(
 }> {
   // 1. Tauri Desktop native YouTube Music / Piped resolver (zero CORS, direct local engine)
   if (isTauriRuntime()) {
-    const nativeFeed = await fetchHomeFeedNative(batch, preset);
+    const nativeFeed = await fetchHomeFeedNative(batch, preset, undefined, forceRefresh);
     if (
       nativeFeed &&
       (nativeFeed.tracks.length > 0 || nativeFeed.playlistRows.length > 0)
@@ -1416,6 +1416,9 @@ export async function getStreamInfo(
                 ) {
                   return false;
                 }
+                if ((s.bitrate || 0) > 220_000) {
+                  return false;
+                }
                 return (
                   m.startsWith('audio/') &&
                   !m.startsWith('video/') &&
@@ -1428,9 +1431,13 @@ export async function getStreamInfo(
                 const bb = b.bitrate || 0;
                 if (audioQuality === 'saver') return ab - bb;
                 if (audioQuality === 'balanced') {
-                  return Math.abs(ab - 80_000) - Math.abs(bb - 80_000);
+                  const aOver = ab > 136_000 ? 10_000_000 : 0;
+                  const bOver = bb > 136_000 ? 10_000_000 : 0;
+                  return (aOver + Math.abs(ab - 80_000)) - (bOver + Math.abs(bb - 80_000));
                 }
-                return bb - ab;
+                const aOverBest = ab > 165_000 ? 10_000_000 : 0;
+                const bOverBest = bb > 165_000 ? 10_000_000 : 0;
+                return (aOverBest - ab) - (bOverBest - bb);
               });
             for (const cand of streams.slice(0, 1)) {
               if (cand.url && (await probeBrowserAudioStreamUrl(cand.url))) {
@@ -1446,7 +1453,8 @@ export async function getStreamInfo(
             throw new Error('No reachable audio stream from current IP');
           }),
           ...invidiousNodes.map(async (nodeUrl) => {
-            const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+            const itag = audioQuality === 'saver' ? '139' : '140';
+            const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`;
             if (await probeBrowserAudioStreamUrl(proxyUrl)) {
               clientMirrorsBlockedUntil = 0;
               return {
