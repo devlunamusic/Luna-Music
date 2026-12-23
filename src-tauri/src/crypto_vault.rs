@@ -250,8 +250,13 @@ async fn pace_remote_upstream_if_needed(
     total_opt: Option<u64>,
     window_bytes: u64,
 ) {
-    const INITIAL_FAST_BUFFER_BYTES: u64 = 262_144;
-    const STEADY_INTERVAL_MS: u64 = 680;
+    const INITIAL_FAST_BUFFER_BYTES: u64 = 131_072;
+    const BASE_WINDOW_BYTES: u64 = 65_536;
+    const BASE_STEADY_INTERVAL_MS: u64 = 1_650;
+    let steady_interval_ms = (window_bytes
+        .saturating_mul(BASE_STEADY_INTERVAL_MS)
+        / BASE_WINDOW_BYTES)
+        .clamp(450, 2_400);
 
     let is_initial = start < INITIAL_FAST_BUFFER_BYTES;
     let is_tail_probe = total_opt
@@ -271,15 +276,15 @@ async fn pace_remote_upstream_if_needed(
                 last_upstream_end: 0,
             });
         let is_seek_jump = entry.last_upstream_end > 0
-            && start.abs_diff(entry.last_upstream_end) > INITIAL_FAST_BUFFER_BYTES;
+            && start.abs_diff(entry.last_upstream_end) > INITIAL_FAST_BUFFER_BYTES.saturating_mul(2);
 
         let sleep_for = if is_initial || is_tail_probe || is_seek_jump || entry.last_upstream_ms == 0 {
             entry.last_upstream_ms = now;
             0
         } else {
-            let next_allowed = entry.last_upstream_ms.saturating_add(STEADY_INTERVAL_MS);
+            let next_allowed = entry.last_upstream_ms.saturating_add(steady_interval_ms);
             if next_allowed > now {
-                let d = (next_allowed - now).min(STEADY_INTERVAL_MS);
+                let d = (next_allowed - now).min(steady_interval_ms);
                 entry.last_upstream_ms = next_allowed;
                 d
             } else {
@@ -919,7 +924,7 @@ fn upgrade_google_cdn_url(raw: &str, eq_token: &str) -> String {
 fn normalize_avatar_url(raw: &str) -> String {
     let unwrapped = unwrap_proxy_image_url(raw);
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        return upgrade_google_cdn_url(&unwrapped, "s800-c-k-c0x00ffffff-no-rj");
+        return upgrade_google_cdn_url(&unwrapped, "s240-c-k-c0x00ffffff-no-rj");
     }
     unwrapped
 }
@@ -2311,6 +2316,50 @@ fn is_playable_audio_mime(mime_lower: &str) -> bool {
     !UNSUPPORTED_CODECS.iter().any(|bad| mime_lower.contains(bad))
 }
 
+fn extract_url_itag(url: &str) -> Option<i64> {
+    for part in url.split(['?', '&']) {
+        if let Some(val) = part.strip_prefix("itag=") {
+            let digits = val.split('&').next().unwrap_or(val);
+            if let Ok(n) = digits.parse::<i64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn is_rejected_audio_itag(itag: Option<i64>, url: &str) -> bool {
+    let resolved = itag.or_else(|| extract_url_itag(url));
+    if let Some(n) = resolved {
+        // Reject known video, muxed, WebM/Opus, high-bitrate (>165kbps), and surround formats
+        if matches!(
+            n,
+            18 | 22 | 37 | 38 | 43..=46 | 59 | 78 | 82..=85 | 91..=96
+            | 133..=138 | 141 | 160 | 171 | 242..=248 | 250 | 251
+            | 256 | 258 | 271 | 278 | 298..=315 | 325 | 327 | 328
+            | 330..=337 | 394..=402
+        ) {
+            return true;
+        }
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.contains("sabr=1") || lower.contains("mime=video")
+}
+
+fn resolve_audio_bitrate(explicit: Option<i64>, itag: Option<i64>, url: &str) -> Option<i64> {
+    if let Some(br) = explicit.filter(|&b| b > 0) {
+        if br <= 200_000 {
+            return Some(br);
+        }
+        return None;
+    }
+    match itag.or_else(|| extract_url_itag(url)) {
+        Some(139) => Some(48_000),
+        Some(140) => Some(128_000),
+        _ => None,
+    }
+}
+
 fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(String, String)> {
     let Some(streams) = json.get("audioStreams").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -2326,7 +2375,7 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
             continue;
         }
         let url = match st.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !is_rejected_audio_itag(st.get("itag").and_then(|v| v.as_i64()), u) => u.to_string(),
             _ => continue,
         };
         let mime_full = st
@@ -2343,10 +2392,13 @@ fn pick_piped_audio_candidates(json: &serde_json::Value, quality: &str) -> Vec<(
         if !is_playable_audio_mime(&combined) {
             continue;
         }
-        let bitrate = st.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(128000);
-        if bitrate > 220_000 {
+        let Some(bitrate) = resolve_audio_bitrate(
+            st.get("bitrate").and_then(|v| v.as_i64()),
+            st.get("itag").and_then(|v| v.as_i64()),
+            &url,
+        ) else {
             continue;
-        }
+        };
         candidates.push((bitrate, url, "audio/mp4".to_string()));
     }
 
@@ -2427,21 +2479,23 @@ async fn probe_invidious_node(
                         if !is_playable_audio_mime(&mime_full) {
                             continue;
                         }
+                        let fmt_itag = fmt
+                            .get("itag")
+                            .and_then(|v| v.as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v.as_i64()));
                         let url = match fmt.get("url").and_then(|v| v.as_str()) {
-                            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => {
+                            Some(u) if u.starts_with("https://") && !is_rejected_audio_itag(fmt_itag, u) => {
                                 u.to_string()
                             }
                             _ => continue,
                         };
-                        let bitrate = fmt
+                        let explicit_br = fmt
                             .get("bitrate")
                             .and_then(|v| v.as_str())
                             .and_then(|s| s.parse::<i64>().ok())
-                            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()))
-                            .unwrap_or(128000);
-                        if bitrate > 220_000 {
+                            .or_else(|| fmt.get("bitrate").and_then(|v| v.as_i64()));
+                        let Some(bitrate) = resolve_audio_bitrate(explicit_br, fmt_itag, &url) else {
                             continue;
-                        }
+                        };
                         candidates.push((bitrate, url, "audio/mp4".to_string()));
                     }
                     let score_for_quality = |br: i64| -> i64 {
@@ -2577,18 +2631,18 @@ fn pick_innertube_audio_candidates(
         if !is_playable_audio_mime(&mime_full) {
             continue;
         }
+        let fmt_itag = fmt.get("itag").and_then(|v| v.as_i64());
         let url = match fmt.get("url").and_then(|v| v.as_str()) {
-            Some(u) if u.starts_with("https://") && !u.contains("sabr=1") && !u.to_ascii_lowercase().contains("mime=video") => u.to_string(),
+            Some(u) if u.starts_with("https://") && !is_rejected_audio_itag(fmt_itag, u) => u.to_string(),
             _ => continue,
         };
-        let bitrate = fmt
+        let explicit_br = fmt
             .get("averageBitrate")
             .or_else(|| fmt.get("bitrate"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(128_000);
-        if bitrate > 220_000 {
+            .and_then(|v| v.as_i64());
+        let Some(bitrate) = resolve_audio_bitrate(explicit_br, fmt_itag, &url) else {
             continue;
-        }
+        };
         let content_length = fmt
             .get("contentLength")
             .and_then(|v| {
@@ -2917,7 +2971,6 @@ async fn fetch_youtube_visitor_data_for_profile(
     let mut req = client
         .post(&endpoint)
         .header("Accept", "application/json")
-        .header("Accept-Encoding", "identity")
         .header("Content-Type", "application/json")
         .header("User-Agent", profile.user_agent)
         .header("X-Goog-Api-Format-Version", "2");
@@ -3032,7 +3085,6 @@ async fn fetch_innertube_player_candidates(
         let mut req = client
             .post(&endpoint)
             .header("Accept", "application/json")
-            .header("Accept-Encoding", "identity")
             .header("Content-Type", "application/json")
             .header("User-Agent", profile.user_agent)
             .header("X-Goog-Api-Format-Version", "2")
@@ -4339,6 +4391,19 @@ fn has_video_title_marker(raw: &str) -> bool {
         "music video",
         "lyric video",
         "visualizer",
+        "official mv",
+        "[mv]",
+        "(mv)",
+        " m/v",
+        "full video",
+        "hd video",
+        "4k video",
+        "(video)",
+        "[video]",
+        "performance video",
+        "dance video",
+        "live video",
+        "video clip",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -5126,12 +5191,14 @@ async fn probe_stream_source(
     src: &LocalStreamSource,
 ) -> Option<LocalStreamSource> {
     let parsed = validate_external_url(&src.url, src.allow_local).ok()?;
+    let probe_end: usize = if is_googlevideo_url(&parsed) { 16_383 } else { 8_191 };
+    let probe_range_hdr = format!("bytes=0-{probe_end}");
 
     let send_probe = |req_client: &reqwest::Client| {
         let mut req = req_client
             .get(parsed.clone())
             .header("Accept", "*/*")
-            .header("Range", "bytes=0-8191");
+            .header("Range", &probe_range_hdr);
         if let Some(ref ua) = src.user_agent {
             req = req.header("User-Agent", ua);
         }
@@ -5188,16 +5255,16 @@ async fn probe_stream_source(
     let resp_cl = resp.content_length();
 
     // Read fast so container header + initial frames are buffered in RAM before <audio> connects
-    let mut chunk: Vec<u8> = Vec::with_capacity(8_192);
+    let mut chunk: Vec<u8> = Vec::with_capacity(probe_end + 1);
     let read_deadline = tokio::time::Instant::now() + Duration::from_millis(900);
-    while chunk.len() < 8_192 {
+    while chunk.len() < probe_end + 1 {
         let remaining = read_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
         match tokio::time::timeout(remaining, resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
-                let need = 8_192 - chunk.len();
+                let need = (probe_end + 1) - chunk.len();
                 let take = piece.len().min(need);
                 chunk.extend_from_slice(&piece[..take]);
                 let is_mp4_ftyp = chunk.len() >= 8 && &chunk[4..8] == b"ftyp";
@@ -5453,6 +5520,7 @@ async fn stream_open_range_to_writer(
     src: &LocalStreamSource,
     start: u64,
     end_incl_opt: Option<u64>,
+    pace_track_id: Option<&str>,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     ram_buf: &mut Option<Vec<u8>>,
     offset: &mut u64,
@@ -5527,8 +5595,15 @@ async fn stream_open_range_to_writer(
 
     let max_to_write = end_incl_opt.map(|e| e.saturating_sub(start).saturating_add(1));
     let mut written_this_call: u64 = 0;
+    let mut unpaced_bytes: u64 = 0;
 
     loop {
+        if end_incl_opt.is_none() && unpaced_bytes >= 65_536 {
+            if let Some(tid) = pace_track_id {
+                pace_remote_upstream_if_needed(tid, *offset, None, unpaced_bytes).await;
+            }
+            unpaced_bytes = 0;
+        }
         match tokio::time::timeout(Duration::from_secs(5), resp.chunk()).await {
             Ok(Ok(Some(piece))) => {
                 if piece.is_empty() {
@@ -5556,6 +5631,7 @@ async fn stream_open_range_to_writer(
                 }
                 *offset += slice.len() as u64;
                 written_this_call += slice.len() as u64;
+                unpaced_bytes += slice.len() as u64;
                 if let Some(cap) = max_to_write {
                     if written_this_call >= cap {
                         return Ok(true);
@@ -5998,6 +6074,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             &src,
                             offset,
                             Some(clamped_end),
+                            None,
                             &mut writer,
                             &mut tail_buf,
                             &mut offset,
@@ -6113,6 +6190,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                 &src,
                                 offset,
                                 Some(end_incl),
+                                None,
                                 &mut writer,
                                 &mut tail_buf,
                                 &mut offset,
@@ -6232,6 +6310,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         &src,
                         offset,
                         None,
+                        Some(track_id),
                         &mut writer,
                         &mut ram_buf,
                         &mut offset,
@@ -6339,6 +6418,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         &src,
                         offset,
                         Some(window_end),
+                        None,
                         &mut writer,
                         &mut ram_buf,
                         &mut offset,
@@ -6812,16 +6892,13 @@ async fn resolve_stream_info_internal(
     let profiles = ordered_innertube_profiles().await;
     let in_it_cooldown = is_innertube_bot_cooldown_active();
     let (it_profiles, wave1_len): (Vec<InnertubeClientProfile>, usize) = if !in_it_cooldown && !api_key.is_empty() {
-        let mut selected: Vec<InnertubeClientProfile> = if force_fb {
-            profiles.into_iter().take(4).collect()
-        } else {
-            profiles.into_iter().take(4).collect()
-        };
-        let mut wave1: Vec<InnertubeClientProfile> = Vec::with_capacity(2);
+        let mut selected: Vec<InnertubeClientProfile> = profiles.into_iter().take(4).collect();
+        let target_w1 = if force_fb { 2 } else { 1 };
+        let mut wave1: Vec<InnertubeClientProfile> = Vec::with_capacity(target_w1);
         let mut wave2: Vec<InnertubeClientProfile> = Vec::with_capacity(selected.len());
-        let mut seen_clients: HashSet<&'static str> = HashSet::with_capacity(2);
+        let mut seen_clients: HashSet<&'static str> = HashSet::with_capacity(target_w1);
         for p in selected.drain(..) {
-            if wave1.len() < 2 && seen_clients.insert(p.client_name) {
+            if wave1.len() < target_w1 && seen_clients.insert(p.client_name) {
                 wave1.push(p);
             } else {
                 wave2.push(p);
@@ -6845,7 +6922,7 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered race: top 2 distinct Innertube clients launch at 0ms; backups & mirrors stagger by 1500ms
+    // 4. Staggered race: top 1 preferred Innertube client launches at 0ms; backup Innertube at 650ms; mirrors at 1500ms
     let it_count = it_profiles.len();
     let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
@@ -6865,7 +6942,13 @@ async fn resolve_stream_info_internal(
         let tid = sid_owned.clone();
         let q = quality_val.clone();
         let tx_c = race_tx.clone();
-        let delay = if idx < wave1_len { 0 } else { stagger_ms };
+        let delay = if idx < wave1_len {
+            0
+        } else if !force_fb && idx == wave1_len {
+            650
+        } else {
+            stagger_ms
+        };
         race_handles.push(tokio::spawn(async move {
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -8308,19 +8391,12 @@ fn upgrade_playlist_thumb(raw: &str, fallback_video_id: Option<&str>) -> String 
         return String::new();
     }
     if unwrapped.contains("googleusercontent.com") || unwrapped.contains("ggpht.com") {
-        return upgrade_google_cdn_url(&unwrapped, "w1080-h1080-l90-rj");
+        return upgrade_google_cdn_url(&unwrapped, "w360-h360-l78-rj");
     }
     let extracted_id = extract_yt_id_from_thumb_url(&unwrapped)
         .or_else(|| fallback_video_id.filter(|v| is_valid_yt_video_id(v)).map(|v| v.to_string()));
     if let Some(vid) = extracted_id {
         if unwrapped.contains("ytimg.com/vi/") || unwrapped.contains("ytimg.com/vi_webp/") {
-            let path_part = unwrapped.split(['?', '#']).next().unwrap_or(&unwrapped);
-            if path_part.contains("maxresdefault.") {
-                return format!("https://i.ytimg.com/vi/{vid}/maxresdefault.jpg");
-            }
-            if path_part.contains("sddefault.") {
-                return format!("https://i.ytimg.com/vi/{vid}/sddefault.jpg");
-            }
             return format!("https://i.ytimg.com/vi/{vid}/hqdefault.jpg");
         }
     }
@@ -9906,20 +9982,8 @@ pub async fn vault_fetch_home_feed(
 
         let pop_params = find_category_params(&["Pop", "Top Pop"]);
         let chill_params = find_category_params(&["Chill", "R&B & soul", "R&B"]);
-        let dance_params = find_category_params(&["Dance & electronic", "Dance", "Electronic"]);
-        let (fourth_title, fourth_params) = if let Some(p) = find_category_params(&["Hip-hop", "Hip hop"]) {
-            ("Hip-Hop Hits", Some(p))
-        } else if let Some(p) = find_category_params(&["Feel good"]) {
-            ("Feel Good", Some(p))
-        } else if let Some(p) = find_category_params(&["Workout", "Fitness"]) {
-            ("Workout", Some(p))
-        } else if let Some(p) = find_category_params(&["Party"]) {
-            ("Party Mix", Some(p))
-        } else {
-            ("Curated Mixes", None)
-        };
 
-        let (pop_opt, chill_opt, dance_opt, fourth_opt) = if any_ytm_ok {
+        let (pop_opt, chill_opt) = if any_ytm_ok {
             tokio::join!(
                 async {
                     match pop_params.as_deref() {
@@ -9938,34 +10002,14 @@ pub async fn vault_fetch_home_feed(
                         }
                         None => None,
                     }
-                },
-                async {
-                    match dance_params.as_deref() {
-                        Some(p) => {
-                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                                .await
-                        }
-                        None => None,
-                    }
-                },
-                async {
-                    match fourth_params.as_deref() {
-                        Some(p) => {
-                            fetch_ytm_browse_json(&client, "FEmusic_moods_and_genres_category", Some(p))
-                                .await
-                        }
-                        None => None,
-                    }
                 }
             )
         } else {
-            (None, None, None, None)
+            (None, None)
         };
 
         let pop_page = pop_opt.unwrap_or(serde_json::Value::Null);
         let chill_page = chill_opt.unwrap_or(serde_json::Value::Null);
-        let dance_page = dance_opt.unwrap_or(serde_json::Value::Null);
-        let fourth_page = fourth_opt.unwrap_or(serde_json::Value::Null);
 
         let mut used_titles: HashSet<String> = HashSet::new();
 
@@ -10006,51 +10050,14 @@ pub async fn vault_fetch_home_feed(
             }
         }
 
-        let dance_rows = extract_named_playlist_rows(&[&dance_page]);
-        if let Some(dance_row) = dance_rows
-            .iter()
-            .find(|r| {
-                let l = r.title.to_ascii_lowercase();
-                l.contains("dance") || l.contains("electronic")
-            })
-            .or_else(|| dance_rows.first())
-        {
-            if !dance_row.items.is_empty() {
-                used_titles.insert(dance_row.title.to_ascii_lowercase());
-                playlist_rows.push(HomePlaylistRow {
-                    id: "row-dance-electronic".to_string(),
-                    title: "Dance & Electronic".to_string(),
-                    items: dance_row.items.clone(),
-                });
-            }
-        }
-
-        let fourth_rows = extract_named_playlist_rows(&[&fourth_page]);
-        if let Some(fourth_row) = fourth_rows
-            .iter()
-            .find(|r| r.title.to_ascii_lowercase().contains("featured"))
-            .or_else(|| fourth_rows.first())
-        {
-            if !fourth_row.items.is_empty() {
-                used_titles.insert(fourth_row.title.to_ascii_lowercase());
-                playlist_rows.push(HomePlaylistRow {
-                    id: "row-genre-highlights".to_string(),
-                    title: fourth_title.to_string(),
-                    items: fourth_row.items.clone(),
-                });
-            }
-        }
-
-        if any_ytm_ok && playlist_rows.len() < 4 {
+        if any_ytm_ok && playlist_rows.len() < 2 {
             let top_rows = extract_named_playlist_rows(&[&us_top_page]);
             for cand in pop_rows
                 .into_iter()
                 .chain(chill_rows)
-                .chain(dance_rows)
-                .chain(fourth_rows)
                 .chain(top_rows)
             {
-                if playlist_rows.len() >= 4 {
+                if playlist_rows.len() >= 2 {
                     break;
                 }
                 let norm = cand.title.to_ascii_lowercase();
@@ -10062,17 +10069,15 @@ pub async fn vault_fetch_home_feed(
         }
 
         // Backfill missing curated playlist rows directly via YouTube Music playlist search
-        if any_ytm_ok && playlist_rows.len() < 4 {
+        if any_ytm_ok && playlist_rows.len() < 2 {
             let existing_ids: HashSet<String> = playlist_rows.iter().map(|r| r.id.clone()).collect();
             let queries: Vec<(&str, &str, &str)> = [
                 ("row-pop-hits", "Pop Hits", "top pop hits playlist"),
                 ("row-feel-good-rnb", "Feel-Good R&B", "feel good r&b chill playlist"),
-                ("row-dance-electronic", "Dance & Electronic", "dance electronic hits playlist"),
-                ("row-genre-highlights", "Chill & Focus", "chill beats focus playlist"),
             ]
             .into_iter()
             .filter(|(rid, _, _)| !existing_ids.contains(*rid))
-            .take(4 - playlist_rows.len())
+            .take(2 - playlist_rows.len())
             .collect();
 
             if !queries.is_empty() {
@@ -10086,7 +10091,7 @@ pub async fn vault_fetch_home_feed(
                 }
                 let results = futures_util_or_join_search(futs).await;
                 for (rid, rtitle, mut pls) in results {
-                    if !pls.is_empty() && playlist_rows.len() < 4 {
+                    if !pls.is_empty() && playlist_rows.len() < 2 {
                         pls.truncate(16);
                         playlist_rows.push(HomePlaylistRow {
                             id: rid.to_string(),
@@ -10104,8 +10109,6 @@ pub async fn vault_fetch_home_feed(
             &viral_extra_page,
             &pop_page,
             &chill_page,
-            &dance_page,
-            &fourth_page,
         ];
         for page in &home_pages {
             let mut nodes = Vec::new();

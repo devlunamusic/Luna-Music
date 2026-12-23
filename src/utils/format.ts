@@ -124,10 +124,10 @@ export function upgradeThumbnailUrl(
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
     const token =
       size === 'small'
-        ? 'w240-h240-l80-rj'
+        ? 'w144-h144-l75-rj'
         : size === 'large'
-          ? 'w720-h720-l85-rj'
-          : 'w480-h480-l82-rj';
+          ? 'w480-h480-l80-rj'
+          : 'w320-h320-l78-rj';
     return upgradeGoogleCdnUrl(unwrapped, token);
   }
 
@@ -152,7 +152,7 @@ export function upgradeAvatarUrl(url?: string): string {
   const unwrapped = unwrapImageProxyUrl(url);
   if (!unwrapped) return '';
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 's800-c-k-c0x00ffffff-no-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 's240-c-k-c0x00ffffff-no-rj');
   }
   return unwrapped;
 }

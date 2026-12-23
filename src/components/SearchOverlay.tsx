@@ -244,7 +244,11 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onPointerDown={() => prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio })}
+                  onPointerDown={(e) => {
+                    if (e.pointerType === 'mouse' && e.button === 0) {
+                      prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    }
+                  }}
                   onClick={() => {
                     onAddRecentSearch(track);
                     onPlayTrack(track, [track], { suggestQueue: true });

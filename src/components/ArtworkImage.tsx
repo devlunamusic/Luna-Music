@@ -181,6 +181,8 @@ export function ArtworkImage({
       <img
         src={displaySrc}
         alt={alt}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={advanceFallback}
         onLoad={(e) => {

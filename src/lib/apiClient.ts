@@ -1258,8 +1258,48 @@ export function hasVideoTitleMarker(raw?: string): boolean {
     lower.includes('official video') ||
     lower.includes('music video') ||
     lower.includes('lyric video') ||
-    lower.includes('visualizer')
+    lower.includes('visualizer') ||
+    lower.includes('official mv') ||
+    lower.includes('[mv]') ||
+    lower.includes('(mv)') ||
+    lower.includes(' m/v') ||
+    lower.includes('full video') ||
+    lower.includes('hd video') ||
+    lower.includes('4k video') ||
+    lower.includes('(video)') ||
+    lower.includes('[video]') ||
+    lower.includes('performance video') ||
+    lower.includes('dance video') ||
+    lower.includes('live video') ||
+    lower.includes('video clip')
   );
+}
+
+const CLIENT_REJECTED_AUDIO_ITAGS = new Set<number>([
+  18, 22, 37, 38, 43, 44, 45, 46, 59, 78, 82, 83, 84, 85, 91, 92, 93, 94, 95, 96,
+  133, 134, 135, 136, 137, 138, 141, 160, 171, 242, 243, 244, 245, 246, 247, 248,
+  250, 251, 256, 258, 271, 278, 298, 299, 302, 303, 308, 313, 315, 325, 327, 328,
+  330, 331, 332, 333, 334, 335, 336, 337, 394, 395, 396, 397, 398, 399, 400, 401, 402,
+]);
+
+function isRejectedClientAudioUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (lower.includes('sabr=1') || lower.includes('mime=video')) return true;
+  const m = url.match(/[?&]itag=(\d+)/i);
+  if (m && CLIENT_REJECTED_AUDIO_ITAGS.has(Number(m[1]))) return true;
+  return false;
+}
+
+function resolveClientAudioBitrate(rawBitrate: unknown, url: string): number | null {
+  const parsed = Number(rawBitrate || 0);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return parsed <= 200_000 ? parsed : null;
+  }
+  const m = url.match(/[?&]itag=(\d+)/i);
+  const itag = m ? Number(m[1]) : NaN;
+  if (itag === 139) return 48_000;
+  if (itag === 140) return 128_000;
+  return null;
 }
 
 export async function resolveOfficialAudioIdClient(track: Track): Promise<string> {
@@ -1397,7 +1437,7 @@ export async function getStreamInfo(
             };
             const streams = (json.audioStreams || [])
               .filter((s) => {
-                if (!s.url || s.url.includes('sabr=1')) return false;
+                if (!s.url || isRejectedClientAudioUrl(s.url)) return false;
                 const m = (s.mimeType || '').toLowerCase();
                 if (
                   m.includes('ec-3') ||
@@ -1416,19 +1456,18 @@ export async function getStreamInfo(
                 ) {
                   return false;
                 }
-                if ((s.bitrate || 0) > 220_000) {
+                if (!resolveClientAudioBitrate(s.bitrate, s.url)) {
                   return false;
                 }
                 return (
                   m.startsWith('audio/') &&
                   !m.startsWith('video/') &&
-                  !s.url.toLowerCase().includes('mime=video') &&
                   (m.includes('mp4') || m.includes('m4a') || m.includes('mp4a'))
                 );
               })
               .sort((a, b) => {
-                const ab = a.bitrate || 0;
-                const bb = b.bitrate || 0;
+                const ab = resolveClientAudioBitrate(a.bitrate, a.url || '') || 0;
+                const bb = resolveClientAudioBitrate(b.bitrate, b.url || '') || 0;
                 if (audioQuality === 'saver') return ab - bb;
                 if (audioQuality === 'balanced') {
                   const aOver = ab > 136_000 ? 10_000_000 : 0;
@@ -1453,15 +1492,17 @@ export async function getStreamInfo(
             throw new Error('No reachable audio stream from current IP');
           }),
           ...invidiousNodes.map(async (nodeUrl) => {
-            const itag = audioQuality === 'saver' ? '139' : '140';
-            const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`;
-            if (await probeBrowserAudioStreamUrl(proxyUrl)) {
-              clientMirrorsBlockedUntil = 0;
-              return {
-                playbackMode: 'direct' as const,
-                streamProxyUrl: proxyUrl,
-                provider: nodeUrl,
-              };
+            const itags = audioQuality === 'saver' ? ['139'] : audioQuality === 'balanced' ? ['139', '140'] : ['140'];
+            for (const itag of itags) {
+              const proxyUrl = `${nodeUrl}/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`;
+              if (await probeBrowserAudioStreamUrl(proxyUrl)) {
+                clientMirrorsBlockedUntil = 0;
+                return {
+                  playbackMode: 'direct' as const,
+                  streamProxyUrl: proxyUrl,
+                  provider: nodeUrl,
+                };
+              }
             }
             throw new Error('Invidious local proxy unavailable');
           }),
@@ -1630,19 +1671,22 @@ export async function getStreamAudioBlob(
         audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
       };
       const audioStreams = (json.audioStreams || []).filter((s) => {
-        if (!s.url || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
+        if (!s.url || isRejectedClientAudioUrl(s.url)) return false;
         const mime = (s.mimeType || '').toLowerCase();
         if (mime.startsWith('video/') || mime.includes('video/') || mime.includes('webm') || mime.includes('opus')) {
+          return false;
+        }
+        if (!resolveClientAudioBitrate(s.bitrate, s.url)) {
           return false;
         }
         return mime.startsWith('audio/') && (mime.includes('mp4') || mime.includes('m4a') || mime.includes('mp4a'));
       });
       audioStreams.sort((a, b) => {
-        const ab = a.bitrate || 0;
-        const bb = b.bitrate || 0;
+        const ab = resolveClientAudioBitrate(a.bitrate, a.url || '') || 0;
+        const bb = resolveClientAudioBitrate(b.bitrate, b.url || '') || 0;
         if (audioQuality === 'saver') return ab - bb;
         if (audioQuality === 'balanced') {
-          return Math.abs(ab - 112_000) - Math.abs(bb - 112_000);
+          return Math.abs(ab - 80_000) - Math.abs(bb - 80_000);
         }
         return bb - ab;
       });
@@ -1681,21 +1725,23 @@ export async function getStreamAudioBlob(
 
   // Last-resort single Invidious attempt (strictly audio-only M4A)
   try {
-    const itag = audioQuality === 'saver' ? '139' : '140';
-    const audioResp = await fetch(
-      `https://inv.nadeko.net/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
-      { signal: AbortSignal.timeout(9000) }
-    );
-    if (audioResp.ok) {
-      const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
-      if (!ct.startsWith('video/') && !ct.includes('video/') && !ct.includes('text/html') && !ct.includes('application/json')) {
-        const expectedLen = Number(audioResp.headers.get('content-length') || 0);
-        const buffer = await audioResp.arrayBuffer();
-        const u8 = new Uint8Array(buffer);
-        if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
-          const mime = sniffAudioMime(u8, 'audio/mp4');
-          if (mime === 'audio/mp4') {
-            return { ok: true as const, buffer, mimeType: mime };
+    const itags = audioQuality === 'saver' ? ['139'] : audioQuality === 'balanced' ? ['139', '140'] : ['140'];
+    for (const itag of itags) {
+      const audioResp = await fetch(
+        `https://inv.nadeko.net/latest_version?id=${encodeURIComponent(videoId)}&itag=${itag}&local=true`,
+        { signal: AbortSignal.timeout(9000) }
+      );
+      if (audioResp.ok) {
+        const ct = (audioResp.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('video/') && !ct.includes('video/') && !ct.includes('text/html') && !ct.includes('application/json')) {
+          const expectedLen = Number(audioResp.headers.get('content-length') || 0);
+          const buffer = await audioResp.arrayBuffer();
+          const u8 = new Uint8Array(buffer);
+          if (isValidAudioPayload(u8) && (expectedLen <= 0 || u8.byteLength === expectedLen)) {
+            const mime = sniffAudioMime(u8, 'audio/mp4');
+            if (mime === 'audio/mp4') {
+              return { ok: true as const, buffer, mimeType: mime };
+            }
           }
         }
       }

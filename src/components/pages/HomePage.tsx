@@ -223,7 +223,7 @@ export function HomePage({
       : playlistRows.length === 0 && playlists.length > 0
         ? [{ id: 'row-pop-hits', title: 'Pop Hits', items: playlists }]
         : []
-  ).slice(0, 4);
+  ).slice(0, 2);
 
   const visibleForYou = forYouTracks.slice(0, 10);
 
@@ -243,8 +243,10 @@ export function HomePage({
       >
         <button
           type="button"
-          onPointerDown={() => {
-            if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
+          onPointerDown={(e) => {
+            if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
+              prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
+            }
           }}
           onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, queue))}
           className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
@@ -487,8 +489,10 @@ export function HomePage({
                 <button
                   key={track.id}
                   type="button"
-                  onPointerDown={() => {
-                    if (!isCurrent) prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                  onPointerDown={(e) => {
+                    if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
+                      prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
+                    }
                   }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, visibleForYou))}
                   className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
@@ -529,7 +533,7 @@ export function HomePage({
       {/* Curated YouTube Music Playlist Collections */}
       {isOffline || loading ? (
         <div className="flex flex-col gap-7">
-          {Array.from({ length: 4 }).map((_, rIdx) => (
+          {Array.from({ length: 2 }).map((_, rIdx) => (
             <div key={rIdx} className="flex flex-col gap-2.5">
               <div className="h-7 w-44 bg-[#1C1C1C] rounded animate-pulse" />
               <div className="flex gap-1.5 overflow-hidden">

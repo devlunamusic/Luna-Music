@@ -797,6 +797,7 @@ export default function App() {
   const [recentSearches, setRecentSearches] = useState<Track[]>([]);
   const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
   const personalizedSignatureRef = useRef<string | null>(null);
+  const personalizedForScopeRef = useRef<string | null>(null);
   const homeFeedSeqRef = useRef(0);
   const chartHomeTracksRef = useRef<Track[]>(initialHomeCache?.tracks ?? []);
   const personalizedHomeTracksRef = useRef<Track[]>([]);
@@ -1252,8 +1253,11 @@ export default function App() {
     };
   }, []);
 
+  const currentUserUid = currentUser?.uid ?? null;
+
   useEffect(() => {
     if (!authReady || !vaultReady) return;
+    const activeUser = currentUserRef.current;
     let active = true;
     let redirectedScope = false;
     setLoadedScope(null);
@@ -1262,9 +1266,9 @@ export default function App() {
     (async () => {
       try {
         const [savedLiked, savedPlaylists, savedArtists, savedRecent, savedStats, savedSearches] = await Promise.all([
-          currentUser ? loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${storageScope}`) : Promise.resolve(null),
-          currentUser ? loadEncryptedState<UserPlaylist[]>(`user_playlists_${storageScope}`) : Promise.resolve(null),
-          currentUser ? loadEncryptedState<SubscribedArtist[]>(`subscribed_artists_${storageScope}`) : Promise.resolve(null),
+          activeUser ? loadEncryptedState<LikedTrackEntry[]>(`liked_tracks_${storageScope}`) : Promise.resolve(null),
+          activeUser ? loadEncryptedState<UserPlaylist[]>(`user_playlists_${storageScope}`) : Promise.resolve(null),
+          activeUser ? loadEncryptedState<SubscribedArtist[]>(`subscribed_artists_${storageScope}`) : Promise.resolve(null),
           loadEncryptedState<Track[]>(`recent_tracks_${storageScope}`),
           loadEncryptedState<StreamHistoryStat[]>(`stream_stats_${storageScope}`),
           loadEncryptedState<Track[]>(`recent_searches_${storageScope}`),
@@ -1272,7 +1276,7 @@ export default function App() {
         if (!active) return;
 
         const localLiked: LikedTrackEntry[] =
-          currentUser && Array.isArray(savedLiked)
+          activeUser && Array.isArray(savedLiked)
             ? savedLiked.map((entry) => ({
                 ...entry,
                 cacheStatus: 'none' as const,
@@ -1288,10 +1292,10 @@ export default function App() {
               }))
             : [];
         const localPlaylists =
-          currentUser && Array.isArray(savedPlaylists)
+          activeUser && Array.isArray(savedPlaylists)
             ? savedPlaylists.filter((pl) => !(pl.id === 'luna-late-night' && pl.tracks.length === 0))
             : [];
-        const localArtists = currentUser && Array.isArray(savedArtists) ? savedArtists : [];
+        const localArtists = activeUser && Array.isArray(savedArtists) ? savedArtists : [];
         const localRecent = Array.isArray(savedRecent) ? savedRecent : [];
         const localStats = Array.isArray(savedStats)
           ? savedStats
@@ -1339,24 +1343,24 @@ export default function App() {
           }
         }
 
-        if (!effectiveOffline && currentUser) {
-          const provider = currentUser.providerData.some((p) => p.providerId === 'google.com')
+        if (!effectiveOffline && activeUser) {
+          const provider = activeUser.providerData.some((p) => p.providerId === 'google.com')
             ? 'google'
             : 'google';
           try {
-            let resolvedCanonicalUid = effectiveAccountUid || currentUser.uid;
+            let resolvedCanonicalUid = effectiveAccountUid || activeUser.uid;
             let migratedLocalUid: string | undefined;
             try {
-              const profileRes = await ensureUserProfile(currentUser, provider);
+              const profileRes = await ensureUserProfile(activeUser, provider);
               if (!active) return;
               resolvedCanonicalUid = profileRes.canonicalUid;
               migratedLocalUid = profileRes.migratedFromLocalUid;
-              setCachedCanonicalUid(currentUser.uid, resolvedCanonicalUid);
+              setCachedCanonicalUid(activeUser.uid, resolvedCanonicalUid);
               if (
                 profileRes.displayName &&
-                currentUser.displayName !== profileRes.displayName
+                activeUser.displayName !== profileRes.displayName
               ) {
-                await currentUser.reload().catch(() => {});
+                await activeUser.reload().catch(() => {});
                 if (!active) return;
                 setProfileVersion((v) => v + 1);
               }
@@ -1558,6 +1562,7 @@ export default function App() {
               if (cloudSeeds.length > 0) {
                 const cloudSig = cloudSeeds.map((s) => s.id).join(',');
                 personalizedSignatureRef.current = cloudSig;
+                personalizedForScopeRef.current = storageScope;
                 const suggested = await Promise.race<Track[]>([
                   getPersonalizedTopTracks(
                     cloudSeeds,
@@ -1618,7 +1623,7 @@ export default function App() {
     };
   }, [
     authReady,
-    currentUser,
+    currentUserUid,
     effectiveAccountUid,
     effectiveOffline,
     refreshVaultStats,
@@ -1810,8 +1815,17 @@ export default function App() {
     );
     const seedSig = historySeeds.map((s) => s.id).join(',');
 
+    if (forceSpinner) {
+      personalizedForScopeRef.current = null;
+    }
+
     // Fetch personalized tracks concurrently once account/cloud sync for the active scope is complete
-    if (historySeeds.length > 0 && loadedScopeRef.current === expectedScope) {
+    if (
+      historySeeds.length > 0 &&
+      loadedScopeRef.current === expectedScope &&
+      (forceSpinner || personalizedForScopeRef.current !== expectedScope)
+    ) {
+      personalizedForScopeRef.current = expectedScope;
       void getPersonalizedTopTracks(historySeeds, settingsRef.current.instancePreset)
         .then((suggested) => {
           if (
@@ -1953,7 +1967,8 @@ export default function App() {
     if (
       effectiveOffline ||
       localHistoryReadyScope !== storageScope ||
-      (currentUser && loadedScope !== storageScope)
+      (currentUser && loadedScope !== storageScope) ||
+      personalizedForScopeRef.current === storageScope
     ) {
       return;
     }
@@ -1966,6 +1981,7 @@ export default function App() {
     const seedSig = historySeeds.map((s) => s.id).join(',');
     if (personalizedSignatureRef.current === seedSig) return;
     personalizedSignatureRef.current = seedSig;
+    personalizedForScopeRef.current = storageScope;
     const expectedScope = storageScope;
     void getPersonalizedTopTracks(historySeeds, settingsRef.current.instancePreset)
       .then((suggested) => {
@@ -1985,7 +2001,7 @@ export default function App() {
         });
       })
       .catch(() => {});
-  }, [currentUser, effectiveOffline, loadedScope, localHistoryReadyScope, storageScope]);
+  }, [currentUserUid, effectiveOffline, loadedScope, localHistoryReadyScope, storageScope]);
 
   useEffect(() => {
     if (!profileOpen || !cloudUid || effectiveOffline) return;

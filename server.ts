@@ -171,17 +171,11 @@ function upgradeThumbnailUrl(url: string, fallbackVideoId?: string): string {
     return '';
   }
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 'w544-h544-l80-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 'w360-h360-l78-rj');
   }
   const ytMatch = unwrapped.match(/ytimg\.com\/vi(?:_webp)?\/([a-zA-Z0-9_-]{11})\//);
   const ytId = ytMatch?.[1] || (fallbackVideoId && VIDEO_ID_RE.test(fallbackVideoId) ? fallbackVideoId : '');
   if (ytId && (unwrapped.includes('ytimg.com/vi/') || unwrapped.includes('ytimg.com/vi_webp/'))) {
-    if (/\/maxresdefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
-      return `https://i.ytimg.com/vi/${ytId}/maxresdefault.jpg`;
-    }
-    if (/\/sddefault\.(?:jpg|webp)(?:[?#]|$)/i.test(unwrapped)) {
-      return `https://i.ytimg.com/vi/${ytId}/sddefault.jpg`;
-    }
     return `https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`;
   }
   return unwrapped;
@@ -191,7 +185,7 @@ function cleanArtistAvatarUrl(rawUrl: string): string {
   const unwrapped = unwrapImageProxyUrl(rawUrl);
   if (!unwrapped) return '';
   if (unwrapped.includes('googleusercontent.com') || unwrapped.includes('ggpht.com')) {
-    return upgradeGoogleCdnUrl(unwrapped, 's320-c-k-c0x00ffffff-no-rj');
+    return upgradeGoogleCdnUrl(unwrapped, 's240-c-k-c0x00ffffff-no-rj');
   }
   return unwrapped;
 }
@@ -753,7 +747,20 @@ function hasVideoTitleMarker(raw: string): boolean {
     lower.includes('official video') ||
     lower.includes('music video') ||
     lower.includes('lyric video') ||
-    lower.includes('visualizer')
+    lower.includes('visualizer') ||
+    lower.includes('official mv') ||
+    lower.includes('[mv]') ||
+    lower.includes('(mv)') ||
+    lower.includes(' m/v') ||
+    lower.includes('full video') ||
+    lower.includes('hd video') ||
+    lower.includes('4k video') ||
+    lower.includes('(video)') ||
+    lower.includes('[video]') ||
+    lower.includes('performance video') ||
+    lower.includes('dance video') ||
+    lower.includes('live video') ||
+    lower.includes('video clip')
   );
 }
 
@@ -1127,10 +1134,210 @@ async function resolveInnertubeApiKey(videoId?: string): Promise<string> {
   return '';
 }
 
+const REJECTED_AUDIO_ITAGS = new Set<number>([
+  18, 22, 37, 38, 43, 44, 45, 46, 59, 78, 82, 83, 84, 85, 91, 92, 93, 94, 95, 96,
+  133, 134, 135, 136, 137, 138, 141, 160, 171, 242, 243, 244, 245, 246, 247, 248,
+  250, 251, 256, 258, 271, 278, 298, 299, 302, 303, 308, 313, 315, 325, 327, 328,
+  330, 331, 332, 333, 334, 335, 336, 337, 394, 395, 396, 397, 398, 399, 400, 401, 402,
+]);
+
+function extractItagFromUrl(rawUrl: string): number | null {
+  const m = rawUrl.match(/[?&]itag=(\d+)/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) ? n : null;
+}
+
+function isRejectedAudioCandidateUrl(url: string, explicitItag?: number): boolean {
+  const lower = url.toLowerCase();
+  if (lower.includes('sabr=1') || lower.includes('mime=video')) return true;
+  const itag = typeof explicitItag === 'number' && Number.isFinite(explicitItag)
+    ? explicitItag
+    : extractItagFromUrl(url);
+  if (itag !== null && REJECTED_AUDIO_ITAGS.has(itag)) return true;
+  return false;
+}
+
+function resolveAudioBitrateValue(rawBitrate: unknown, url: string, explicitItag?: number): number | null {
+  const parsed = Number(rawBitrate || 0);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    return parsed <= 200_000 ? parsed : null;
+  }
+  const itag = typeof explicitItag === 'number' && Number.isFinite(explicitItag)
+    ? explicitItag
+    : extractItagFromUrl(url);
+  if (itag === 139) return 48_000;
+  if (itag === 140) return 128_000;
+  return null;
+}
+
 const SERVER_AUDIO_BUFFER_CACHE = new Map<
   string,
   { buffer: Buffer; mimeType: string; expiresAt: number }
 >();
+
+interface ServerRemoteByteCacheEntry {
+  total: number | null;
+  mimeType: string;
+  segments: Array<{ start: number; data: Buffer }>;
+  lastUpstreamMs: number;
+  lastUpstreamEnd: number;
+  expiresAt: number;
+}
+
+const SERVER_REMOTE_BYTE_CACHE = new Map<string, ServerRemoteByteCacheEntry>();
+
+function getOrCreateRemoteByteEntry(videoId: string): ServerRemoteByteCacheEntry {
+  const now = Date.now();
+  const existing = SERVER_REMOTE_BYTE_CACHE.get(videoId);
+  if (existing && existing.expiresAt > now) {
+    return existing;
+  }
+  if (SERVER_REMOTE_BYTE_CACHE.size >= 8) {
+    const oldest = SERVER_REMOTE_BYTE_CACHE.keys().next().value;
+    if (oldest) SERVER_REMOTE_BYTE_CACHE.delete(oldest);
+  }
+  const created: ServerRemoteByteCacheEntry = {
+    total: null,
+    mimeType: 'audio/mp4',
+    segments: [],
+    lastUpstreamMs: 0,
+    lastUpstreamEnd: 0,
+    expiresAt: now + 15 * 60 * 1000,
+  };
+  SERVER_REMOTE_BYTE_CACHE.set(videoId, created);
+  return created;
+}
+
+function getCachedServerRemoteRange(
+  videoId: string,
+  start: number,
+  maxWindowBytes: number
+): { total: number | null; slice: Buffer; mimeType: string } | null {
+  const entry = SERVER_REMOTE_BYTE_CACHE.get(videoId);
+  if (!entry || entry.expiresAt <= Date.now()) return null;
+  for (const seg of entry.segments) {
+    const segEnd = seg.start + seg.data.byteLength;
+    if (start >= seg.start && start < segEnd) {
+      const rel = start - seg.start;
+      const take = Math.min(maxWindowBytes, seg.data.byteLength - rel);
+      if (take > 0) {
+        return {
+          total: entry.total,
+          slice: seg.data.subarray(rel, rel + take),
+          mimeType: entry.mimeType,
+        };
+      }
+    }
+  }
+  return null;
+}
+
+function cacheServerRemoteChunk(
+  videoId: string,
+  total: number | null,
+  mimeType: string,
+  start: number,
+  chunk: Buffer
+) {
+  if (chunk.byteLength === 0 || chunk.byteLength > 20 * 1024 * 1024) return;
+  const entry = getOrCreateRemoteByteEntry(videoId);
+  if (total && total > 0) entry.total = total;
+  if (mimeType) entry.mimeType = mimeType;
+  entry.expiresAt = Date.now() + 15 * 60 * 1000;
+
+  let totalCached = entry.segments.reduce((acc, s) => acc + s.data.byteLength, 0);
+  if (totalCached + chunk.byteLength > 32 * 1024 * 1024) {
+    entry.segments = [];
+  }
+  entry.segments.push({ start, data: Buffer.from(chunk) });
+  entry.segments.sort((a, b) => a.start - b.start);
+
+  const merged: Array<{ start: number; data: Buffer }> = [];
+  for (const seg of entry.segments) {
+    const last = merged[merged.length - 1];
+    if (last && seg.start <= last.start + last.data.byteLength) {
+      const overlap = last.start + last.data.byteLength - seg.start;
+      if (overlap < seg.data.byteLength) {
+        last.data = Buffer.concat([last.data, seg.data.subarray(overlap)]);
+      }
+    } else {
+      merged.push(seg);
+    }
+  }
+  entry.segments = merged;
+
+  if (
+    entry.total &&
+    entry.total > 0 &&
+    entry.total <= 55 * 1024 * 1024 &&
+    entry.segments.length === 1 &&
+    entry.segments[0].start === 0 &&
+    entry.segments[0].data.byteLength === entry.total
+  ) {
+    const fullBuf = entry.segments[0].data;
+    if (!hasMp4VideoTrackBuffer(fullBuf)) {
+      cacheServerAudioBuffer(videoId, fullBuf, entry.mimeType);
+    }
+  }
+}
+
+async function paceServerStreamUpstream(
+  videoId: string,
+  start: number,
+  total: number | null,
+  windowBytes: number,
+  signal?: AbortSignal
+): Promise<void> {
+  const INITIAL_FAST_BUFFER_BYTES = 131_072;
+  const BASE_WINDOW_BYTES = 65_536;
+  const BASE_STEADY_INTERVAL_MS = 1_650;
+  const steadyIntervalMs = Math.max(
+    450,
+    Math.min(2_400, Math.round((windowBytes * BASE_STEADY_INTERVAL_MS) / BASE_WINDOW_BYTES))
+  );
+  const entry = getOrCreateRemoteByteEntry(videoId);
+  const effectiveTotal = total ?? entry.total;
+  const isInitial = start < INITIAL_FAST_BUFFER_BYTES;
+  const isTailProbe =
+    effectiveTotal !== null &&
+    effectiveTotal > INITIAL_FAST_BUFFER_BYTES &&
+    start >= effectiveTotal - INITIAL_FAST_BUFFER_BYTES;
+  const now = Date.now();
+  const isSeekJump =
+    entry.lastUpstreamEnd > 0 &&
+    Math.abs(start - entry.lastUpstreamEnd) > INITIAL_FAST_BUFFER_BYTES * 2;
+
+  let waitMs = 0;
+  if (isInitial || isTailProbe || isSeekJump || entry.lastUpstreamMs === 0) {
+    entry.lastUpstreamMs = now;
+  } else {
+    const nextAllowed = entry.lastUpstreamMs + steadyIntervalMs;
+    if (nextAllowed > now) {
+      waitMs = Math.min(steadyIntervalMs, nextAllowed - now);
+      entry.lastUpstreamMs = nextAllowed;
+    } else {
+      entry.lastUpstreamMs = now;
+    }
+  }
+  entry.lastUpstreamEnd = start + windowBytes;
+
+  if (waitMs > 0 && !signal?.aborted) {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, waitMs);
+      if (signal) {
+        signal.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      }
+    });
+  }
+}
 
 function cacheServerAudioBuffer(videoId: string, buffer: Buffer, mimeType: string) {
   if (SERVER_AUDIO_BUFFER_CACHE.size >= 6 && !SERVER_AUDIO_BUFFER_CACHE.has(videoId)) {
@@ -1790,15 +1997,15 @@ async function resolveNewpipeStreamUncached(
     };
     const streams = (json.audioStreams || [])
       .filter((s) => {
-        if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
-        const br = Number(s.bitrate || 0);
-        if (br > 220_000) return false;
+        if (typeof s.url !== 'string' || isRejectedAudioCandidateUrl(s.url)) return false;
+        const br = resolveAudioBitrateValue(s.bitrate, s.url);
+        if (!br) return false;
         return (
           isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, node.url)
         );
       })
-      .sort((a, b) => compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality));
+      .sort((a, b) => compareStreamBitrateByQuality(resolveAudioBitrateValue(a.bitrate, a.url || '') || 0, resolveAudioBitrateValue(b.bitrate, b.url || '') || 0, quality));
 
     const best = streams[0];
     const probedSlice = best?.url
@@ -2016,10 +2223,10 @@ async function resolveNewpipeStreamUncached(
     }
     const audio = (pj.streamingData?.adaptiveFormats || [])
       .filter((f) => {
-        if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
+        if (typeof f.url !== 'string' || isRejectedAudioCandidateUrl(f.url, f.itag)) return false;
         if (f.width || f.height || f.fps || f.qualityLabel) return false;
-        const br = Number(f.averageBitrate || f.bitrate || 0);
-        if (br > 220_000) return false;
+        const br = resolveAudioBitrateValue(f.averageBitrate || f.bitrate, f.url, f.itag);
+        if (!br) return false;
         return isStrictM4aAudioMime(f.mimeType || '') && isAllowedUpstreamAudioUrl(f.url, configuredBase);
       })
       .sort((a, b) => {
@@ -2037,7 +2244,9 @@ async function resolveNewpipeStreamUncached(
         };
         const rankDiff = rankTrack(a.audioTrack) - rankTrack(b.audioTrack);
         if (rankDiff !== 0) return rankDiff;
-        return compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality);
+        const abr = resolveAudioBitrateValue(a.averageBitrate || a.bitrate, a.url || '', a.itag) || 0;
+        const bbr = resolveAudioBitrateValue(b.averageBitrate || b.bitrate, b.url || '', b.itag) || 0;
+        return compareStreamBitrateByQuality(abr, bbr, quality);
       });
 
     for (const cand of audio.slice(0, 2)) {
@@ -2083,18 +2292,18 @@ async function resolveNewpipeStreamUncached(
       thumbnailUrl?: string;
       audioStreams?: Array<{ url?: string; mimeType?: string; bitrate?: number }>;
     };
-    const streams = (json.audioStreams || [])
+    const streams_json = (json.audioStreams || [])
       .filter((s) => {
-        if (typeof s.url !== 'string' || s.url.includes('sabr=1') || s.url.toLowerCase().includes('mime=video')) return false;
-        const br = Number(s.bitrate || 0);
-        if (br > 220_000) return false;
+        if (typeof s.url !== 'string' || isRejectedAudioCandidateUrl(s.url)) return false;
+        const br = resolveAudioBitrateValue(s.bitrate, s.url);
+        if (!br) return false;
         return (
           isStrictM4aAudioMime(s.mimeType || '') &&
           isAllowedUpstreamAudioUrl(s.url, configuredBase, nodeUrl)
         );
       })
-      .sort((a, b) => compareStreamBitrateByQuality(a.bitrate || 0, b.bitrate || 0, quality));
-    for (const cand of streams.slice(0, 2)) {
+      .sort((a, b) => compareStreamBitrateByQuality(resolveAudioBitrateValue(a.bitrate, a.url || '') || 0, resolveAudioBitrateValue(b.bitrate, b.url || '') || 0, quality));
+    for (const cand of streams_json.slice(0, 2)) {
       if (raceSignal.aborted) throw new Error('Aborted');
       const probedSlice = cand.url
         ? await probeUpstreamAudioCandidate(cand.url, undefined, false, 1000, raceSignal)
@@ -2111,7 +2320,7 @@ async function resolveNewpipeStreamUncached(
           bitrate: cand.bitrate || 128000,
           playbackMode: 'direct' as const,
           provider: nodeUrl,
-          candidates: streams.slice(0, 4).map((s) => ({
+          candidates: streams_json.slice(0, 4).map((s) => ({
             url: s.url!,
             mimeType: 'audio/mp4',
             bitrate: s.bitrate || 128000,
@@ -2139,45 +2348,54 @@ async function resolveNewpipeStreamUncached(
           title?: string;
           author?: string;
           lengthSeconds?: number;
-          adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string | number }>;
+          adaptiveFormats?: Array<{ url?: string; type?: string; bitrate?: string | number; itag?: string | number }>;
         };
         if (json.title) title = json.title;
         if (json.author) uploader = json.author;
         durationSeconds = Number(json.lengthSeconds || 0);
         const rawFormats = (json.adaptiveFormats || [])
           .filter((f) => {
-            if (typeof f.url !== 'string' || f.url.includes('sabr=1') || f.url.toLowerCase().includes('mime=video')) return false;
-            const br = Number(f.bitrate || 0);
-            if (br > 220_000) return false;
+            const itagNum = typeof f.itag === 'number' ? f.itag : Number(f.itag || NaN);
+            const cleanItag = Number.isFinite(itagNum) ? itagNum : undefined;
+            if (typeof f.url !== 'string' || isRejectedAudioCandidateUrl(f.url, cleanItag)) return false;
+            const br = resolveAudioBitrateValue(f.bitrate, f.url, cleanItag);
+            if (!br) return false;
             return (
               isStrictM4aAudioMime(f.type || '') &&
               isAllowedUpstreamAudioUrl(f.url, configuredBase, nodeUrl)
             );
           })
-          .sort((a, b) =>
-            compareStreamBitrateByQuality(Number(a.bitrate || 0), Number(b.bitrate || 0), quality)
-          );
+          .sort((a, b) => {
+            const ai = typeof a.itag === 'number' ? a.itag : Number(a.itag || NaN);
+            const bi = typeof b.itag === 'number' ? b.itag : Number(b.itag || NaN);
+            const abr = resolveAudioBitrateValue(a.bitrate, a.url || '', Number.isFinite(ai) ? ai : undefined) || 0;
+            const bbr = resolveAudioBitrateValue(b.bitrate, b.url || '', Number.isFinite(bi) ? bi : undefined) || 0;
+            return compareStreamBitrateByQuality(abr, bbr, quality);
+          });
         for (const rf of rawFormats.slice(0, 2)) {
           if (rf.url) {
+            const ri = typeof rf.itag === 'number' ? rf.itag : Number(rf.itag || NaN);
             streams.push({
               url: rf.url,
               type: 'audio/mp4',
-              bitrate: Number(rf.bitrate || 128000),
+              bitrate: resolveAudioBitrateValue(rf.bitrate, rf.url, Number.isFinite(ri) ? ri : undefined) || 128000,
             });
           }
         }
       }
     } catch {
-      // probe single local proxy candidate below
+      // probe local proxy candidate below
     }
 
     if (streams.length > 0 || forceFallback) {
-      const invItag = quality === 'saver' ? '139' : '140';
-      streams.push({
-        url: `${nodeUrl}/latest_version?id=${videoId}&itag=${invItag}&local=true`,
-        type: 'audio/mp4',
-        bitrate: invItag === '139' ? 48000 : 128000,
-      });
+      const invItags = quality === 'saver' ? ['139'] : quality === 'balanced' ? ['139', '140'] : ['140'];
+      for (const invItag of invItags) {
+        streams.push({
+          url: `${nodeUrl}/latest_version?id=${videoId}&itag=${invItag}&local=true`,
+          type: 'audio/mp4',
+          bitrate: invItag === '139' ? 48000 : 128000,
+        });
+      }
     }
 
     for (const cand of streams) {
@@ -5071,8 +5289,9 @@ async function createApp() {
         reqEnd: number | null,
         isPartialResponse: boolean
       ) => {
-        const PROBE_BYTES = 131_072;
-        const CHUNK_BYTES = 131_072;
+        const PROBE_BYTES = isDownloadMode ? 131_072 : 65_536;
+        const CHUNK_BYTES = isDownloadMode ? 262_144 : 65_536;
+        const STREAM_WINDOW_BYTES = 65_536;
         const firstEnd = reqEnd !== null ? Math.min(reqStart + PROBE_BYTES - 1, reqEnd) : reqStart + PROBE_BYTES - 1;
 
         let activeIdx = -1;
@@ -5084,12 +5303,42 @@ async function createApp() {
           rangeMeta: { start: number; end: number; total: number } | null;
         } | null = null;
 
-        // Zero-wait fast path: reuse the initial 64 KB slice already captured during stream probing!
-        if (reqStart === 0 && info.initialSlice && info.initialSlice.buf.byteLength > 0 && info.initialSlice.total) {
+        // 0. Zero-network RAM segment cache check
+        const cachedSeg = getCachedServerRemoteRange(
+          videoId,
+          reqStart,
+          isDownloadMode ? 524_288 : STREAM_WINDOW_BYTES
+        );
+        if (cachedSeg && cachedSeg.slice.byteLength > 0 && cachedSeg.total) {
+          activeIdx = 0;
+          const cap = reqEnd !== null ? Math.min(reqEnd - reqStart + 1, cachedSeg.slice.byteLength) : cachedSeg.slice.byteLength;
+          const sliced = cachedSeg.slice.subarray(0, cap);
+          firstChunk = {
+            status: 206,
+            contentLengthHeader: String(cachedSeg.total),
+            contentType: cachedSeg.mimeType || 'audio/mp4',
+            buf: sliced,
+            rangeMeta: {
+              start: reqStart,
+              end: reqStart + sliced.byteLength - 1,
+              total: cachedSeg.total,
+            },
+          };
+        }
+
+        // 1. Zero-wait fast path: reuse the initial 16 KB slice captured during probing
+        if (!firstChunk && reqStart === 0 && info.initialSlice && info.initialSlice.buf.byteLength > 0 && info.initialSlice.total) {
           const matchedIdx = candidatesToTry.findIndex((c) => c.url === info.audioUrl);
           activeIdx = matchedIdx >= 0 ? matchedIdx : 0;
           const cap = reqEnd !== null ? Math.min(reqEnd + 1, info.initialSlice.buf.byteLength) : info.initialSlice.buf.byteLength;
           const sliced = info.initialSlice.buf.subarray(0, cap);
+          cacheServerRemoteChunk(
+            videoId,
+            info.initialSlice.total,
+            info.initialSlice.contentType || 'audio/mp4',
+            0,
+            sliced
+          );
           firstChunk = {
             status: 206,
             contentLengthHeader: String(info.initialSlice.total),
@@ -5104,12 +5353,32 @@ async function createApp() {
         }
 
         if (!firstChunk) {
+          if (!isDownloadMode) {
+            const pacerSignal = AbortSignal.timeout(3000);
+            await paceServerStreamUpstream(
+              videoId,
+              reqStart,
+              null,
+              firstEnd - reqStart + 1,
+              pacerSignal
+            );
+            if (clientClosed || res.writableEnded) return true;
+          }
           for (let i = 0; i < candidatesToTry.length; i++) {
             try {
               const resProbe = await fetchCandidateChunk(candidatesToTry[i], reqStart, firstEnd, 7500);
               if (resProbe) {
                 activeIdx = i;
                 firstChunk = resProbe;
+                if (resProbe.rangeMeta) {
+                  cacheServerRemoteChunk(
+                    videoId,
+                    resProbe.rangeMeta.total,
+                    resProbe.contentType,
+                    reqStart,
+                    resProbe.buf
+                  );
+                }
                 break;
               }
             } catch {
@@ -5127,7 +5396,6 @@ async function createApp() {
 
         if (firstChunk.rangeMeta && firstChunk.rangeMeta.start === reqStart) {
           const total = firstChunk.rangeMeta.total;
-          const STREAM_WINDOW_BYTES = 131_072; // 128 KB progressive playback startup window
           const rawEnd = reqEnd !== null ? Math.min(reqEnd, total - 1) : total - 1;
           const finalEnd =
             !isDownloadMode && rawEnd - reqStart + 1 > STREAM_WINDOW_BYTES
@@ -5184,6 +5452,10 @@ async function createApp() {
             let aborted = false;
 
             const fetchOneWindow = async (s: number, e: number): Promise<Buffer | null> => {
+              const segHit = getCachedServerRemoteRange(videoId, s, e - s + 1);
+              if (segHit && segHit.slice.byteLength === e - s + 1) {
+                return segHit.slice;
+              }
               const order = [
                 candidatesToTry[activeIdx],
                 candidatesToTry[activeIdx],
@@ -5195,9 +5467,18 @@ async function createApp() {
                   const fetched = await fetchCandidateChunk(cand, s, e, 4500);
                   if (fetched && fetched.buf.byteLength > 0) {
                     const expectedLen = e - s + 1;
-                    return fetched.buf.byteLength > expectedLen
-                      ? fetched.buf.subarray(0, expectedLen)
-                      : fetched.buf;
+                    const outBuf =
+                      fetched.buf.byteLength > expectedLen
+                        ? fetched.buf.subarray(0, expectedLen)
+                        : fetched.buf;
+                    cacheServerRemoteChunk(
+                      videoId,
+                      fetched.rangeMeta?.total ?? total,
+                      fetched.contentType || contentType,
+                      s,
+                      outBuf
+                    );
+                    return outBuf;
                   }
                 } catch {
                   // retry / failover
@@ -5322,12 +5603,38 @@ async function createApp() {
               return res.end(slice);
             }
 
-            // For small explicit ranges (e.g. probes <= 512 KB), proxy exact range fast
-            if (reqEnd !== null && reqEnd - reqStart <= 524_288) {
+            // Route bounded / open-ended playback ranges through streamBoundedChunks so pacing + 64KB windows + RAM cache apply consistently
+            const directProbeLimit = isDownloadMode ? 524_288 : 65_536;
+            if (reqEnd !== null && reqEnd - reqStart <= directProbeLimit) {
+              const cachedProbe = getCachedServerRemoteRange(videoId, reqStart, reqEnd - reqStart + 1);
+              if (cachedProbe && cachedProbe.total && cachedProbe.slice.byteLength === reqEnd - reqStart + 1) {
+                res.status(206);
+                res.setHeader('Access-Control-Allow-Origin', '*');
+                res.setHeader('Access-Control-Allow-Private-Network', 'true');
+                res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+                res.setHeader('Content-Type', cachedProbe.mimeType);
+                res.setHeader('Accept-Ranges', 'bytes');
+                res.setHeader('Content-Range', `bytes ${reqStart}-${reqEnd}/${cachedProbe.total}`);
+                res.setHeader('Content-Length', String(cachedProbe.slice.byteLength));
+                return res.end(cachedProbe.slice);
+              }
+              if (!isDownloadMode) {
+                await paceServerStreamUpstream(videoId, reqStart, null, reqEnd - reqStart + 1);
+                if (clientClosed || res.writableEnded) return;
+              }
               for (const candidate of candidatesToTry) {
                 try {
                   const fetched = await fetchCandidateChunk(candidate, reqStart, reqEnd, 8500);
                   if (fetched) {
+                    if (fetched.rangeMeta) {
+                      cacheServerRemoteChunk(
+                        videoId,
+                        fetched.rangeMeta.total,
+                        fetched.contentType,
+                        reqStart,
+                        fetched.buf
+                      );
+                    }
                     res.status(fetched.status);
                     res.setHeader('Access-Control-Allow-Origin', '*');
                     res.setHeader('Access-Control-Allow-Private-Network', 'true');
@@ -5350,7 +5657,6 @@ async function createApp() {
                 }
               }
             } else {
-              // Open-ended or large Range: stream from pre-probed initialSlice + parallel 512 KB chunks
               const served = await streamBoundedChunks(reqStart, reqEnd, true);
               if (served) return;
             }
