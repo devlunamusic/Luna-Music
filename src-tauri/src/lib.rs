@@ -29,8 +29,6 @@ pub fn run() {
             }
             tauri::async_runtime::spawn(async {
                 crypto_vault::prewarm_streaming_engine().await;
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                crypto_vault::prewarm_ytdlp_if_missing().await;
             });
             Ok(())
         })

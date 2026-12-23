@@ -32,7 +32,6 @@ static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
 static YTDLP_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static YTDLP_EXEC_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
-static DENO_INSTALL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static VISITOR_DATA_CACHE: OnceLock<tokio::sync::RwLock<HashMap<&'static str, (String, u64)>>> =
     OnceLock::new();
 static LAST_WORKING_INNERTUBE: OnceLock<tokio::sync::RwLock<Option<&'static str>>> =
@@ -51,7 +50,7 @@ fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
 
 fn ytdlp_exec_semaphore() -> Arc<tokio::sync::Semaphore> {
     YTDLP_EXEC_SEMAPHORE
-        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(3)))
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
         .clone()
 }
 
@@ -111,6 +110,191 @@ static LOCAL_STREAM_REGISTRY: OnceLock<tokio::sync::RwLock<HashMap<String, Cache
     OnceLock::new();
 static LOCAL_STREAM_QUALITY_MAP: OnceLock<tokio::sync::RwLock<HashMap<String, String>>> =
     OnceLock::new();
+
+struct RemoteByteCacheEntry {
+    total_opt: Option<u64>,
+    segments: Vec<(u64, Vec<u8>)>,
+    created_ms: u64,
+    last_upstream_ms: u64,
+    last_upstream_end: u64,
+}
+
+static REMOTE_BYTE_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, RemoteByteCacheEntry>>> =
+    OnceLock::new();
+
+fn insert_remote_cache_segment(segments: &mut Vec<(u64, Vec<u8>)>, start: u64, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let total_existing: usize = segments.iter().map(|(_, v)| v.len()).sum();
+    if total_existing.saturating_add(data.len()) > MAX_AUDIO_BYTES {
+        return;
+    }
+    segments.push((start, data.to_vec()));
+    segments.sort_by_key(|(s, _)| *s);
+    let mut merged: Vec<(u64, Vec<u8>)> = Vec::with_capacity(segments.len());
+    for (s, d) in segments.drain(..) {
+        let seg_end = s.saturating_add(d.len() as u64);
+        if let Some((ps, pd)) = merged.last_mut() {
+            let prev_end = ps.saturating_add(pd.len() as u64);
+            if s <= prev_end {
+                if seg_end > prev_end {
+                    let skip = (prev_end - s) as usize;
+                    pd.extend_from_slice(&d[skip..]);
+                }
+                continue;
+            }
+        }
+        merged.push((s, d));
+    }
+    *segments = merged;
+}
+
+fn read_remote_cache_prefix(
+    segments: &[(u64, Vec<u8>)],
+    start: u64,
+    max_len: u64,
+) -> Option<Vec<u8>> {
+    if max_len == 0 {
+        return None;
+    }
+    for (s, d) in segments {
+        let end_excl = s.saturating_add(d.len() as u64);
+        if *s <= start && start < end_excl {
+            let inner = (start - *s) as usize;
+            let avail = (d.len() - inner) as u64;
+            let take = avail.min(max_len) as usize;
+            if take > 0 {
+                return Some(d[inner..inner + take].to_vec());
+            }
+        }
+    }
+    None
+}
+
+async fn get_cached_remote_range(
+    track_id: &str,
+    start: u64,
+    max_len: u64,
+) -> (Option<u64>, Option<Vec<u8>>) {
+    let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().await;
+    let now = now_millis();
+    if let Some(entry) = guard.get(track_id) {
+        if now.saturating_sub(entry.created_ms) > 30 * 60 * 1000 {
+            guard.remove(track_id);
+            return (None, None);
+        }
+        return (
+            entry.total_opt,
+            read_remote_cache_prefix(&entry.segments, start, max_len),
+        );
+    }
+    (None, None)
+}
+
+async fn cache_remote_chunk(
+    track_id: &str,
+    total_opt: Option<u64>,
+    start: u64,
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return None;
+    }
+    let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().await;
+    let now = now_millis();
+    if guard.len() >= 8 && !guard.contains_key(track_id) {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, e)| e.created_ms)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest);
+        }
+    }
+    let entry = guard
+        .entry(track_id.to_string())
+        .or_insert_with(|| RemoteByteCacheEntry {
+            total_opt,
+            segments: Vec::new(),
+            created_ms: now,
+            last_upstream_ms: 0,
+            last_upstream_end: 0,
+        });
+    if entry.total_opt.is_none() {
+        entry.total_opt = total_opt;
+    }
+    insert_remote_cache_segment(&mut entry.segments, start, data);
+    if let Some(tot) = entry.total_opt {
+        if tot > 0
+            && tot <= MAX_AUDIO_BYTES as u64
+            && entry.segments.len() == 1
+            && entry.segments[0].0 == 0
+            && entry.segments[0].1.len() as u64 == tot
+        {
+            let full = entry.segments[0].1.clone();
+            if is_valid_audio_payload(&full) {
+                guard.remove(track_id);
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+async fn pace_remote_upstream_if_needed(
+    track_id: &str,
+    start: u64,
+    total_opt: Option<u64>,
+    window_bytes: u64,
+) {
+    const INITIAL_FAST_BUFFER_BYTES: u64 = 262_144;
+    const STEADY_INTERVAL_MS: u64 = 680;
+
+    let is_initial = start < INITIAL_FAST_BUFFER_BYTES;
+    let is_tail_probe = total_opt
+        .map_or(false, |tot| tot > INITIAL_FAST_BUFFER_BYTES && start >= tot - INITIAL_FAST_BUFFER_BYTES);
+
+    let wait_ms = {
+        let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().await;
+        let now = now_millis();
+        let entry = guard
+            .entry(track_id.to_string())
+            .or_insert_with(|| RemoteByteCacheEntry {
+                total_opt,
+                segments: Vec::new(),
+                created_ms: now,
+                last_upstream_ms: 0,
+                last_upstream_end: 0,
+            });
+        let is_seek_jump = entry.last_upstream_end > 0
+            && start.abs_diff(entry.last_upstream_end) > INITIAL_FAST_BUFFER_BYTES;
+
+        let sleep_for = if is_initial || is_tail_probe || is_seek_jump || entry.last_upstream_ms == 0 {
+            entry.last_upstream_ms = now;
+            0
+        } else {
+            let next_allowed = entry.last_upstream_ms.saturating_add(STEADY_INTERVAL_MS);
+            if next_allowed > now {
+                let d = (next_allowed - now).min(STEADY_INTERVAL_MS);
+                entry.last_upstream_ms = next_allowed;
+                d
+            } else {
+                entry.last_upstream_ms = now;
+                0
+            }
+        };
+        entry.last_upstream_end = start.saturating_add(window_bytes);
+        sleep_for
+    };
+
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+}
 static PREWARM_IN_FLIGHT: OnceLock<tokio::sync::Mutex<HashSet<String>>> = OnceLock::new();
 static IN_FLIGHT_STREAM_RESOLVES: OnceLock<
     tokio::sync::RwLock<
@@ -1559,7 +1743,7 @@ async fn download_audio_ranged(
 
                 let queue = Arc::new(tokio::sync::Mutex::new(ranges));
                 let ua_owned = ua_override.map(|s| s.to_string());
-                let worker_count = 2usize;
+                let worker_count = 1usize;
                 let mut handles = Vec::with_capacity(worker_count);
 
                 for _ in 0..worker_count {
@@ -1721,8 +1905,8 @@ async fn download_audio_googlevideo_chunked(
         return Err("GoogleVideo content length outside allowed audio bounds".into());
     }
 
-    const CHUNK_SIZE: usize = 524_288; // 512 KB chunks avoid per-connection YouTube throttling
-    const WORKER_COUNT: usize = 2;
+    const CHUNK_SIZE: usize = 524_288; // 512 KB chunks fetched sequentially to minimize burst data spikes
+    const WORKER_COUNT: usize = 1;
 
     let total_usize = total_len as usize;
     let mut assembled = vec![0u8; total_usize];
@@ -2489,6 +2673,8 @@ async fn fetch_innertube_api_key(client: &reqwest::Client, track_id: &str) -> St
     let mut urls: Vec<String> = Vec::new();
     if !track_id.is_empty() && validate_id(track_id).is_ok() {
         urls.push(format!("https://www.youtube.com/embed/{track_id}"));
+    } else {
+        urls.push("https://www.youtube.com/embed/M7lc1UVf-VE".to_string());
     }
     urls.push("https://music.youtube.com/".to_string());
     urls.push("https://www.youtube.com/".to_string());
@@ -3090,14 +3276,19 @@ async fn ensure_ytdlp_binary(client: &reqwest::Client) -> Result<PathBuf, String
         "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
     };
 
-    if let Ok(resp) = client
-        .get(release_url)
-        .header("Accept", "application/octet-stream")
-        .send()
-        .await
+    if let Ok(resp) = tokio::time::timeout(
+        Duration::from_secs(18),
+        client
+            .get(release_url)
+            .header("Accept", "application/octet-stream")
+            .send(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
     {
         if resp.status().is_success() {
-            if let Ok(bytes) = resp.bytes().await {
+            if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(45), resp.bytes()).await {
                 let valid_size = bytes.len() >= 1_000_000;
                 #[cfg(target_os = "windows")]
                 let valid_header = bytes.len() >= 2 && &bytes[..2] == b"MZ";
@@ -3159,124 +3350,6 @@ fn find_existing_js_runtime() -> Option<(&'static str, PathBuf)> {
     None
 }
 
-async fn ensure_js_runtime(client: &reqwest::Client) -> Option<(&'static str, PathBuf)> {
-    if let Some(existing) = find_existing_js_runtime() {
-        return Some(existing);
-    }
-
-    let deno_name = if cfg!(target_os = "windows") {
-        "deno.exe"
-    } else {
-        "deno"
-    };
-    let node_name = if cfg!(target_os = "windows") {
-        "node.exe"
-    } else {
-        "node"
-    };
-
-    let bin_dir = app_root_dir().ok()?.join("bin");
-    let _ = fs::create_dir_all(&bin_dir);
-    let local_deno = bin_dir.join(deno_name);
-
-    let lock = DENO_INSTALL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
-    let _guard = lock.lock().await;
-
-    if is_valid_exe_binary(&local_deno, 10_000_000) {
-        return Some(("deno", local_deno));
-    }
-
-    let deno_zip_url = if cfg!(target_os = "windows") {
-        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
-    } else if cfg!(target_os = "macos") {
-        if cfg!(target_arch = "aarch64") {
-            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip"
-        } else {
-            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip"
-        }
-    } else {
-        "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
-    };
-
-    if let Ok(resp) = client
-        .get(deno_zip_url)
-        .header("Accept", "application/octet-stream")
-        .send()
-        .await
-    {
-        if resp.status().is_success() {
-            if let Ok(bytes) = resp.bytes().await {
-                if bytes.len() >= 10_000_000 {
-                    let zip_tmp = bin_dir.join("deno.zip.tmp");
-                    if fs::write(&zip_tmp, &bytes).is_ok() {
-                        let mut tar_cmd = new_silent_std_command(Path::new("tar"));
-                        tar_cmd
-                            .arg("-xf")
-                            .arg(&zip_tmp)
-                            .arg("-C")
-                            .arg(&bin_dir)
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null());
-                        let mut tokio_tar = tokio::process::Command::from(tar_cmd);
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(30),
-                            tokio_tar.status(),
-                        )
-                        .await;
-
-                        #[cfg(target_os = "windows")]
-                        if !is_valid_exe_binary(&local_deno, 10_000_000) {
-                            let zip_ps = zip_tmp.to_string_lossy().replace('\'', "''");
-                            let dir_ps = bin_dir.to_string_lossy().replace('\'', "''");
-                            let mut ps_cmd = new_silent_std_command(Path::new("powershell"));
-                            ps_cmd
-                                .args([
-                                    "-NoProfile",
-                                    "-NonInteractive",
-                                    "-Command",
-                                    &format!(
-                                        "Expand-Archive -LiteralPath '{zip_ps}' -DestinationPath '{dir_ps}' -Force"
-                                    ),
-                                ])
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null());
-                            let mut tokio_ps = tokio::process::Command::from(ps_cmd);
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(30),
-                                tokio_ps.status(),
-                            )
-                            .await;
-                        }
-
-                        let _ = fs::remove_file(&zip_tmp);
-
-                        #[cfg(unix)]
-                        if local_deno.is_file() {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(
-                                &local_deno,
-                                fs::Permissions::from_mode(0o755),
-                            );
-                        }
-
-                        if is_valid_exe_binary(&local_deno, 10_000_000) {
-                            return Some(("deno", local_deno));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(sys_node) = find_binary_on_path(node_name, 10_000_000) {
-        return Some(("node", sys_node));
-    }
-
-    None
-}
-
 struct StagingDirGuard(PathBuf);
 
 impl Drop for StagingDirGuard {
@@ -3294,7 +3367,6 @@ pub async fn prewarm_streaming_engine() {
     let _ = ensure_local_stream_server().await;
     let _ = tokio::join!(
         get_cached_standard_client(0),
-        get_cached_standard_client(4),
         get_cached_standard_client(8),
         async {
             if has_ipv4_route() {
@@ -3305,29 +3377,8 @@ pub async fn prewarm_streaming_engine() {
     if let Ok(client) = get_cached_standard_client(8).await {
         let api_key = fetch_innertube_api_key(&client, "").await;
         if !api_key.is_empty() {
-            let _ = tokio::join!(
-                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[0], &api_key),
-                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[3], &api_key),
-                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[5], &api_key),
-                fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[8], &api_key),
-            );
+            let _ = fetch_youtube_visitor_data_for_profile(&client, &INNERTUBE_PROFILES[0], &api_key).await;
         }
-    }
-}
-
-pub async fn prewarm_ytdlp_if_missing() {
-    let Ok(client) = build_binary_download_client() else {
-        return;
-    };
-    if let Ok(bin_path) = ensure_ytdlp_binary(&client).await {
-        let mut warm_cmd = new_silent_std_command(&bin_path);
-        warm_cmd
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let mut tokio_warm = tokio::process::Command::from(warm_cmd);
-        let _ = tokio::time::timeout(Duration::from_secs(12), tokio_warm.status()).await;
     }
 }
 
@@ -3542,9 +3593,9 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a][abr<=64]",
-        "balanced" => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]",
-        _ => "bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]",
+        "saver" => "139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?80]/worstaudio[vcodec=none][ext=m4a][protocol^=http]",
+        "balanced" => "139/140/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?145]/worstaudio[vcodec=none][ext=m4a][protocol^=http][abr<=?165]/bestaudio[vcodec=none][ext=m4a][protocol^=http]",
+        _ => "140/139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?170]/bestaudio[vcodec=none][ext=m4a][protocol^=http]",
     }
 }
 
@@ -3671,7 +3722,7 @@ async fn try_ytdlp_stream_urls(
     }
     std_cmd.args([
         "--extractor-args",
-        "youtube:player_client=android_vr,ios,tv",
+        "youtube:player_client=android_vr,android_sdkless,ios,tv",
     ]);
     std_cmd
         .args(["-f", format_selector, "--dump-single-json", &watch_url])
@@ -3781,16 +3832,16 @@ async fn try_ytdlp_download(
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
     let sem = ytdlp_exec_semaphore();
-    let _ytdlp_permit = tokio::time::timeout(Duration::from_secs(20), sem.acquire_owned())
+    let _ytdlp_permit = tokio::time::timeout(Duration::from_secs(45), sem.acquire_owned())
         .await
         .map_err(|_| "yt-dlp is busy with another track".to_string())?
         .map_err(|_| "yt-dlp semaphore closed".to_string())?;
-    let bin_path = tokio::time::timeout(Duration::from_secs(8), ensure_ytdlp_binary(setup_client))
+    let bin_path = tokio::time::timeout(Duration::from_secs(45), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary download timed out".to_string())??;
-    let mut js_runtime = find_existing_js_runtime();
+    let js_runtime = find_existing_js_runtime();
 
-    // Download strictly audio-only stereo AAC (m4a/mp4) or Opus (webm) over progressive HTTPS (never video)
+    // Download strictly audio-only AAC/M4A over direct progressive HTTPS (never video or HLS MPEG-TS)
     let format_selector = ytdlp_format_selector(quality);
     let watch_url = format!("https://www.youtube.com/watch?v={track_id}");
 
@@ -3856,10 +3907,10 @@ async fn try_ytdlp_download(
 
     let build_args = |extra: &[&str],
                       rt: Option<&(&'static str, PathBuf)>,
-                      with_ejs: bool,
                       force_ipv4: bool|
      -> Vec<String> {
         let mut args: Vec<String> = vec![
+            "--ignore-config".into(),
             "--no-playlist".into(),
             "--newline".into(),
             "--no-mtime".into(),
@@ -3872,21 +3923,15 @@ async fn try_ytdlp_download(
             "--socket-timeout".into(),
             "10".into(),
             "--retries".into(),
-            "2".into(),
+            "1".into(),
             "--fragment-retries".into(),
-            "2".into(),
-            "-N".into(),
-            "2".into(),
+            "1".into(),
             "--max-filesize".into(),
             "16M".into(),
         ]);
         if let Some((kind, ref rt_path)) = rt {
             args.push("--js-runtimes".into());
             args.push(format!("{kind}:{}", rt_path.to_string_lossy()));
-            if with_ejs {
-                args.push("--remote-components".into());
-                args.push("ejs:github".into());
-            }
         }
         for e in extra {
             args.push((*e).to_string());
@@ -3902,17 +3947,16 @@ async fn try_ytdlp_download(
     let mut attempt_errors: Vec<String> = Vec::new();
     let mut saw_bot_check = false;
 
-    // Attempt 1: yt-dlp fast audio clients using OS default routing/proxy without remote EJS fetch delay
+    // Attempt 1: direct progressive audio clients with generous finish budget and no Deno/EJS multi-MB side-downloads
     let args1 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=android_vr,ios,tv,web_embedded",
+            "youtube:player_client=android_vr,android_sdkless,ios,tv",
         ],
         js_runtime.as_ref(),
         false,
-        false,
     );
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 22, 9).await?;
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 45, 14).await?;
     if att1.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3932,24 +3976,17 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(err1);
 
-    // Attempt 2: full client matrix with lazy JS runtime download if needed + optional IPv4 fallback
+    // Attempt 2: fallback client list + optional IPv4 route if Attempt 1 failed
     clear_staging(&tmp_dir);
-    if js_runtime.is_none() {
-        js_runtime = tokio::time::timeout(Duration::from_secs(14), ensure_js_runtime(setup_client))
-            .await
-            .ok()
-            .flatten();
-    }
     let args2 = build_args(
         &[
             "--extractor-args",
-            "youtube:player_client=ios,tv,web_embedded,mweb,web,android_vr",
+            "youtube:player_client=ios,tv_simply,web_embedded,mweb,android",
         ],
         js_runtime.as_ref(),
-        true,
         has_ipv4_route(),
     );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 18, 9).await?;
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 35, 12).await?;
     if att2.success {
         if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
             if let Ok(bytes) = fs::read(&target_file) {
@@ -3969,12 +4006,12 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(err2);
 
-    // Attempt 3: If IP triggered YouTube bot check, try cookies from locally installed browsers (Firefox prioritized on Windows)
+    // Attempt 3: If IP triggered YouTube bot check, try at most 1 local browser cookie profile
     if saw_bot_check {
-        for browser in detect_installed_cookie_browsers().into_iter().take(2) {
+        if let Some(browser) = detect_installed_cookie_browsers().into_iter().next() {
             clear_staging(&tmp_dir);
-            let args3 = build_args(&["--cookies-from-browser", browser], js_runtime.as_ref(), true, false);
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 18, 10).await {
+            let args3 = build_args(&["--cookies-from-browser", browser], js_runtime.as_ref(), false);
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 25, 10).await {
                 if att3.success {
                     if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
                         if let Ok(bytes) = fs::read(&target_file) {
@@ -4011,86 +4048,47 @@ async fn race_download_candidates(
     if racers.is_empty() {
         return Err(Vec::new());
     }
-    let total = racers.len();
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String), String>>(total);
-    let mut handles = Vec::with_capacity(total);
-
-    for racer in racers {
-        let client = dl_client.clone();
-        let tx_clone = tx.clone();
-        let ua_override = racer.ua_override.clone();
-        let h = tokio::spawn(async move {
-            let mut last_err = String::new();
-            for (url, mime, content_len) in racer.urls.into_iter().take(3) {
-                if validate_external_url(&url, false).is_err() {
-                    continue;
-                }
-                match tokio::time::timeout(
-                    Duration::from_secs(26),
-                    download_audio_url_full(
-                        &client,
-                        &url,
-                        false,
-                        Some(&mime),
-                        ua_override.as_deref(),
-                        content_len,
-                        None,
-                        true,
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok((bytes, _resolved_mime))) => {
-                        let _ = tx_clone
-                            .send(Ok((bytes, racer.provider.clone())))
-                            .await;
-                        return;
-                    }
-                    Ok(Err(e)) => {
-                        last_err = format!("{}: {e}", racer.provider);
-                    }
-                    Err(_) => {
-                        last_err = format!("{}: download timed out", racer.provider);
-                    }
-                }
-            }
-            if !last_err.is_empty() {
-                let _ = tx_clone.send(Err(last_err)).await;
-            }
-        });
-        handles.push(h);
-    }
-    drop(tx);
-
     let mut failures = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(max_wait_secs);
 
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let remaining = deadline - now;
-        match tokio::time::timeout(remaining, rx.recv()).await {
-            Ok(Some(Ok(win))) => {
-                for h in handles {
-                    h.abort();
+    for racer in racers {
+        for (url, mime, content_len) in racer.urls.into_iter().take(2) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(failures);
+            }
+            if validate_external_url(&url, false).is_err() {
+                continue;
+            }
+            let remaining = (deadline - now).min(Duration::from_secs(24));
+            match tokio::time::timeout(
+                remaining,
+                download_audio_url_full(
+                    dl_client,
+                    &url,
+                    false,
+                    Some(&mime),
+                    racer.ua_override.as_deref(),
+                    content_len,
+                    None,
+                    true,
+                ),
+            )
+            .await
+            {
+                Ok(Ok((bytes, _resolved_mime))) => {
+                    return Ok((bytes, racer.provider));
                 }
-                return Ok(win);
-            }
-            Ok(Some(Err(err_msg))) => {
-                failures.push(err_msg);
-            }
-            Ok(None) | Err(_) => {
-                break;
+                Ok(Err(e)) => {
+                    failures.push(format!("{}: {e}", racer.provider));
+                }
+                Err(_) => {
+                    failures.push(format!("{}: download timed out", racer.provider));
+                }
             }
         }
     }
 
-    for h in handles {
-        h.abort();
-    }
     Err(failures)
 }
 
@@ -4786,135 +4784,79 @@ async fn download_audio_bytes_for_yt_id(
         }
     }
 
-    // 4. Combined parallel race: yt-dlp (Deno/EJS + cookie fallback) + remaining Innertube profiles + Invidious mirrors
-    let (race_tx, mut race_rx) =
-        tokio::sync::mpsc::channel::<Result<(Vec<u8>, String, String), Vec<String>>>(3);
-
-    let yt_setup_client = build_binary_download_client().map_err(|e| vec![e])?;
-    let id_for_yt = source_id.to_string();
-    let quality_for_yt = quality_val.to_string();
-    let tx_yt = race_tx.clone();
-    let h_yt = tokio::spawn(async move {
-        let res = try_ytdlp_download(&yt_setup_client, &id_for_yt, &quality_for_yt)
-            .await
-            .map_err(|e| vec![e]);
-        let _ = tx_yt.send(res).await;
-    });
-
-    let skip_rest_it = is_innertube_bot_cooldown_active();
-    let id_for_it = source_id.to_string();
-    let quality_for_it = quality_val.to_string();
-    let api_key_for_it = api_key.clone();
-    let rest_owned: Vec<InnertubeClientProfile> = if skip_rest_it {
-        Vec::new()
-    } else {
-        rest_profiles.to_vec()
-    };
-    let api_client_it = api_client.clone();
-    let dl_client_it = dl_client.clone();
-    let tx_it = race_tx.clone();
-    let h_it = tokio::spawn(async move {
-        let mut errs: Vec<String> = Vec::new();
-        if !rest_owned.is_empty() {
-            let (winners, wave_errs) = resolve_innertube_wave(
-                &api_client_it,
-                &rest_owned,
-                &api_key_for_it,
-                &id_for_it,
-                &quality_for_it,
-            )
-            .await;
-            errs.extend(wave_errs);
-            let racers: Vec<RaceCandidate> = winners
-                .into_iter()
-                .filter_map(|(profile, candidates)| {
-                    let urls: Vec<(String, String, Option<u64>)> = candidates
-                        .into_iter()
-                        .take(2)
-                        .map(|c| (c.url, c.mime_type, c.content_length))
-                        .collect();
-                    if urls.is_empty() {
-                        None
-                    } else {
-                        Some(RaceCandidate {
-                            provider: format!("innertube_{}", profile.id),
-                            ua_override: Some(profile.user_agent.to_string()),
-                            urls,
-                        })
-                    }
-                })
-                .collect();
-            if !racers.is_empty() {
-                match race_download_candidates(&dl_client_it, racers, 28).await {
-                    Ok((bytes, provider)) => {
-                        if let Some(pid) = provider.strip_prefix("innertube_") {
-                            if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
-                                set_last_working_innertube(found.id).await;
-                            }
-                        }
-                        let detected_mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                        let _ = tx_it.send(Ok((bytes, detected_mime, provider))).await;
-                        return;
-                    }
-                    Err(race_errs) => errs.extend(race_errs),
+    // 4. Sequential fallback stages (avoid racing yt-dlp + multiple Innertube + 3 Invidious downloads simultaneously)
+    if !is_innertube_bot_cooldown_active() && !rest_profiles.is_empty() {
+        let (winners, wave_errs) = resolve_innertube_wave(
+            api_client,
+            rest_profiles,
+            &api_key,
+            source_id,
+            quality_val,
+        )
+        .await;
+        failures.extend(wave_errs);
+        let racers: Vec<RaceCandidate> = winners
+            .into_iter()
+            .filter_map(|(profile, candidates)| {
+                let urls: Vec<(String, String, Option<u64>)> = candidates
+                    .into_iter()
+                    .take(2)
+                    .map(|c| (c.url, c.mime_type, c.content_length))
+                    .collect();
+                if urls.is_empty() {
+                    None
+                } else {
+                    Some(RaceCandidate {
+                        provider: format!("innertube_{}", profile.id),
+                        ua_override: Some(profile.user_agent.to_string()),
+                        urls,
+                    })
                 }
+            })
+            .collect();
+        if !racers.is_empty() {
+            match race_download_candidates(dl_client, racers, 24).await {
+                Ok((bytes, provider)) => {
+                    if let Some(pid) = provider.strip_prefix("innertube_") {
+                        if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
+                            set_last_working_innertube(found.id).await;
+                        }
+                    }
+                    let detected_mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+                    return Ok((bytes, detected_mime, provider));
+                }
+                Err(race_errs) => failures.extend(race_errs),
             }
         }
-        let _ = tx_it.send(Err(errs)).await;
-    });
+    }
 
-    let h_inv = if !skip_mirrors_flag {
-        let id_for_inv = source_id.to_string();
-        let quality_for_inv = quality_val.to_string();
-        let dl_client_inv = dl_client.clone();
-        let tx_inv = race_tx.clone();
-        Some(tokio::spawn(async move {
-            let Ok(mirror_client) = get_cached_standard_client(6).await else {
-                let _ = tx_inv.send(Err(Vec::new())).await;
-                return;
-            };
-            match try_invidious_fallback_download(
+    if !skip_mirrors_flag {
+        if let Ok(mirror_client) = get_cached_standard_client(6).await {
+            if let Some((bytes, mime, provider)) = try_invidious_fallback_download(
                 &mirror_client,
-                &dl_client_inv,
-                &id_for_inv,
-                &quality_for_inv,
+                dl_client,
+                source_id,
+                quality_val,
             )
             .await
             {
-                Some((bytes, mime, provider)) => {
-                    let _ = tx_inv.send(Ok((bytes, mime, provider))).await;
-                }
-                None => {
-                    let _ = tx_inv
-                        .send(Err(vec!["Invidious download unavailable".to_string()]))
-                        .await;
-                }
-            }
-        }))
-    } else {
-        None
-    };
-
-    drop(race_tx);
-
-    while let Some(res) = race_rx.recv().await {
-        match res {
-            Ok((bytes, mime, provider)) => {
-                h_yt.abort();
-                h_it.abort();
-                if let Some(hi) = h_inv {
-                    hi.abort();
-                }
-                let _ = h_yt.await;
-                let cleanup_id = source_id.to_string();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    cleanup_track_tmp_dirs(&cleanup_id);
-                });
                 return Ok((bytes, mime, provider));
             }
-            Err(errs) => failures.extend(errs),
+            failures.push("Invidious download unavailable".to_string());
         }
+    }
+
+    let yt_setup_client = build_binary_download_client().map_err(|e| vec![e])?;
+    match try_ytdlp_download(&yt_setup_client, source_id, quality_val).await {
+        Ok((bytes, mime, provider)) => {
+            let cleanup_id = source_id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cleanup_track_tmp_dirs(&cleanup_id);
+            });
+            return Ok((bytes, mime, provider));
+        }
+        Err(e) => failures.push(e),
     }
 
     Err(failures)
@@ -5836,8 +5778,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             };
 
             const INITIAL_SLICE_SIZE: u64 = 32_768;
-            const SLICE_SIZE: u64 = 131_072;
-            const STREAM_WINDOW_BYTES: u64 = 131_072;
+            const SLICE_SIZE: u64 = 65_536;
+            const STREAM_WINDOW_BYTES: u64 = 65_536;
             let (start, req_end_opt) = req_range.unwrap_or((0, None));
             let first_slice_cap = if start == 0 && req_end_opt.is_none() {
                 INITIAL_SLICE_SIZE
@@ -5855,10 +5797,32 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             let mut active_source: Option<LocalStreamSource> = None;
             let mut first_res: Option<UpstreamSliceResult> = None;
 
-            // Fast-path: serve already-probed 0..64KB prefix immediately with zero upstream wait!
-            if start == 0 && !sources.is_empty() {
+            // 1. Zero-network RAM range cache check (serves probes, seeks, and loops without re-downloading)
+            let (cached_tot_opt, cached_hit_opt) =
+                get_cached_remote_range(track_id, start, STREAM_WINDOW_BYTES).await;
+            if let Some(cached_slice) = cached_hit_opt {
+                if !cached_slice.is_empty() {
+                    active_source = Some(sources[0].clone());
+                    first_res = Some(UpstreamSliceResult {
+                        total_opt: cached_tot_opt.or(sources[0].content_length),
+                        slice: cached_slice,
+                        mime_type: sources[0].mime_type.clone(),
+                        full_body_for_cache: None,
+                    });
+                }
+            }
+
+            // 2. Fast-path: serve already-probed 0..8KB prefix immediately with zero upstream wait!
+            if first_res.is_none() && start == 0 && !sources.is_empty() {
                 if let Some(ref prefix_arc) = sources[0].prefetched_prefix {
                     if !prefix_arc.is_empty() {
+                        let _ = cache_remote_chunk(
+                            track_id,
+                            sources[0].content_length,
+                            0,
+                            prefix_arc.as_ref(),
+                        )
+                        .await;
                         active_source = Some(sources[0].clone());
                         let slice_data = match req_end_opt {
                             Some(e) => {
@@ -5878,6 +5842,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
             }
 
             if first_res.is_none() {
+                pace_remote_upstream_if_needed(track_id, start, primary_total_hint, first_slice_cap)
+                    .await;
                 for (idx, src) in sources.iter().enumerate() {
                     if start > 0 && idx > 0 {
                         if let (Some(len0), Some(len_i)) = (primary_total_hint, src.content_length) {
@@ -5907,6 +5873,25 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     .await
                     {
                         if !slice_res.slice.is_empty() {
+                            if let Some(full) = cache_remote_chunk(
+                                track_id,
+                                slice_res.total_opt.or(src.content_length),
+                                start,
+                                &slice_res.slice,
+                            )
+                            .await
+                            {
+                                upsert_stream_registry(
+                                    track_id,
+                                    CachedStreamEntry::Bytes {
+                                        data: Arc::new(full),
+                                        mime_type: slice_res.mime_type.clone(),
+                                        provider: provider.clone(),
+                                        created_ms: now_millis(),
+                                    },
+                                )
+                                .await;
+                            }
                             active_source = Some(src.clone());
                             first_res = Some(slice_res);
                             break;
@@ -6001,6 +5986,12 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     let _ = writer.flush().await;
                     let mut offset = start + first_write_len as u64;
+                    let tail_start = offset;
+                    let mut tail_buf: Option<Vec<u8>> = if offset <= clamped_end {
+                        Some(Vec::with_capacity((clamped_end - offset + 1) as usize))
+                    } else {
+                        None
+                    };
                     if offset <= clamped_end {
                         if let Err(e) = stream_open_range_to_writer(
                             &proxy_client,
@@ -6008,7 +5999,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             offset,
                             Some(clamped_end),
                             &mut writer,
-                            &mut None,
+                            &mut tail_buf,
                             &mut offset,
                         )
                         .await
@@ -6035,9 +6026,26 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                 if writer.write_all(&next_res.slice[..take_len]).await.is_err() {
                                     return;
                                 }
+                                if let Some(ref mut v) = tail_buf {
+                                    v.extend_from_slice(&next_res.slice[..take_len]);
+                                }
                                 offset += take_len as u64;
                             }
                             _ => break,
+                        }
+                    }
+                    if let Some(tail) = tail_buf {
+                        if let Some(full) = cache_remote_chunk(track_id, total_opt, tail_start, &tail).await {
+                            upsert_stream_registry(
+                                track_id,
+                                CachedStreamEntry::Bytes {
+                                    data: Arc::new(full),
+                                    mime_type: resolved_mime,
+                                    provider,
+                                    created_ms: now_millis(),
+                                },
+                            )
+                            .await;
                         }
                     }
                     let _ = writer.flush().await;
@@ -6071,6 +6079,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.flush().await;
 
                     let mut offset = start + first_write_len as u64;
+                    let tail_start = offset;
+                    let mut tail_buf: Option<Vec<u8>> = None;
                     if offset <= end_incl {
                         let ram_hit = {
                             let reg = LOCAL_STREAM_REGISTRY
@@ -6096,6 +6106,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                             let _ = writer.shutdown().await;
                             return;
                         }
+                        tail_buf = Some(Vec::with_capacity((end_incl - offset + 1) as usize));
                         if offset <= end_incl {
                             if let Err(e) = stream_open_range_to_writer(
                                 &proxy_client,
@@ -6103,7 +6114,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                 offset,
                                 Some(end_incl),
                                 &mut writer,
-                                &mut None,
+                                &mut tail_buf,
                                 &mut offset,
                             )
                             .await
@@ -6133,9 +6144,27 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                     return;
                                 }
                                 let _ = writer.flush().await;
+                                if let Some(ref mut v) = tail_buf {
+                                    v.extend_from_slice(&next_res.slice[..take_len]);
+                                }
                                 offset += take_len as u64;
                             }
                             _ => break,
+                        }
+                    }
+
+                    if let Some(tail) = tail_buf {
+                        if let Some(full) = cache_remote_chunk(track_id, Some(total), tail_start, &tail).await {
+                            upsert_stream_registry(
+                                track_id,
+                                CachedStreamEntry::Bytes {
+                                    data: Arc::new(full),
+                                    mime_type: resolved_mime,
+                                    provider,
+                                    created_ms: now_millis(),
+                                },
+                            )
+                            .await;
                         }
                     }
 
@@ -6155,6 +6184,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     let _ = writer.flush().await;
                     let mut offset = start + first_bytes.len() as u64;
                     loop {
+                        pace_remote_upstream_if_needed(track_id, offset, None, SLICE_SIZE).await;
                         let next_end = offset + SLICE_SIZE - 1;
                         match fetch_upstream_slice_with_retry(
                             &proxy_client,
@@ -6171,6 +6201,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                                     return;
                                 }
                                 let _ = writer.flush().await;
+                                let _ = cache_remote_chunk(track_id, None, offset, &next_res.slice).await;
                                 offset += next_res.slice.len() as u64;
                             }
                             _ => break,
@@ -6213,6 +6244,7 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     }
                     if !clean_eof {
                         loop {
+                            pace_remote_upstream_if_needed(track_id, offset, None, SLICE_SIZE).await;
                             let next_end = offset + SLICE_SIZE - 1;
                             match fetch_upstream_slice_with_retry(
                                 &proxy_client,
@@ -6294,14 +6326,13 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                     return;
                 }
                 let _ = writer.flush().await;
-                let mut ram_buf: Option<Vec<u8>> = if !use_partial && total <= MAX_AUDIO_BYTES as u64 && first_write_len as u64 <= total {
-                    let mut v = Vec::with_capacity(total as usize);
-                    v.extend_from_slice(&first_bytes[..first_write_len]);
-                    Some(v)
+                let mut offset = first_write_len as u64;
+                let tail_start = offset;
+                let mut ram_buf: Option<Vec<u8>> = if total <= MAX_AUDIO_BYTES as u64 && offset <= window_end {
+                    Some(Vec::new())
                 } else {
                     None
                 };
-                let mut offset = first_write_len as u64;
                 if total > 0 && offset <= window_end {
                     if let Err(e) = stream_open_range_to_writer(
                         &proxy_client,
@@ -6345,8 +6376,8 @@ async fn handle_local_stream_connection(stream: tokio::net::TcpStream, expected_
                         _ => break,
                     }
                 }
-                if let Some(full_bytes) = ram_buf {
-                    if full_bytes.len() as u64 == total && is_valid_audio_payload(&full_bytes) {
+                if let Some(tail) = ram_buf {
+                    if let Some(full_bytes) = cache_remote_chunk(track_id, Some(total), tail_start, &tail).await {
                         upsert_stream_registry(
                             track_id,
                             CachedStreamEntry::Bytes {
@@ -6814,7 +6845,7 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered race: top 2 distinct Innertube clients launch at 0ms; backups & mirrors stagger by 800ms
+    // 4. Staggered race: top 2 distinct Innertube clients launch at 0ms; backups & mirrors stagger by 1500ms
     let it_count = it_profiles.len();
     let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
     let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
@@ -6824,7 +6855,7 @@ async fn resolve_stream_info_internal(
     let stagger_ms: u64 = if force_fb || in_it_cooldown || it_count == 0 {
         0
     } else {
-        800
+        1500
     };
 
     for (idx, profile) in it_profiles.into_iter().enumerate() {
@@ -7128,10 +7159,10 @@ async fn resolve_stream_info_internal(
         });
     }
 
-    // 5. Try fast yt-dlp URL extraction first if binary wasn't ready yet during the race, then fall back to local download rescue
+    // 5. Try fast yt-dlp URL extraction first if binary wasn't ready yet during the race; full download rescue only on forced fallback
     if let Some(ref setup_client_ref) = yt_setup_client {
         if !yt_ready {
-            match try_ytdlp_stream_urls(setup_client_ref, &probe_client, sid, &quality_val, 10).await {
+            match try_ytdlp_stream_urls(setup_client_ref, &probe_client, sid, &quality_val, 12).await {
                 Ok(sources) => {
                     let mime = sources[0].mime_type.clone();
                     let entry = CachedStreamEntry::Remote {
@@ -7155,32 +7186,34 @@ async fn resolve_stream_info_internal(
                 Err(e) => errs.push(e),
             }
         }
-        if is_resolve_superseded(active_seq) {
-            return Err("Stream request superseded by newer track".into());
-        }
-        match try_ytdlp_download(setup_client_ref, sid, &quality_val).await {
-            Ok((bytes, mime, provider)) => {
-                let cleanup_id = sid.to_string();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    cleanup_track_tmp_dirs(&cleanup_id);
-                });
-                let entry = CachedStreamEntry::Bytes {
-                    data: Arc::new(bytes),
-                    mime_type: mime.clone(),
-                    provider: provider.clone(),
-                    created_ms: now_millis(),
-                };
-                upsert_stream_registry_with_quality(id, entry, Some(&quality_val)).await;
-                return Ok(NativeStreamInfoResult {
-                    playback_mode: "direct".to_string(),
-                    stream_url: Some(local_url),
-                    mime_type: mime,
-                    duration_seconds: 0,
-                    provider,
-                });
+        if force_fb {
+            if is_resolve_superseded(active_seq) {
+                return Err("Stream request superseded by newer track".into());
             }
-            Err(e) => errs.push(e),
+            match try_ytdlp_download(setup_client_ref, sid, &quality_val).await {
+                Ok((bytes, mime, provider)) => {
+                    let cleanup_id = sid.to_string();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        cleanup_track_tmp_dirs(&cleanup_id);
+                    });
+                    let entry = CachedStreamEntry::Bytes {
+                        data: Arc::new(bytes),
+                        mime_type: mime.clone(),
+                        provider: provider.clone(),
+                        created_ms: now_millis(),
+                    };
+                    upsert_stream_registry_with_quality(id, entry, Some(&quality_val)).await;
+                    return Ok(NativeStreamInfoResult {
+                        playback_mode: "direct".to_string(),
+                        stream_url: Some(local_url),
+                        mime_type: mime,
+                        duration_seconds: 0,
+                        provider,
+                    });
+                }
+                Err(e) => errs.push(e),
+            }
         }
     }
 

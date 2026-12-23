@@ -401,9 +401,9 @@ export function HomePage({
         </div>
       )}
 
-      {/* Top Tracks — Compact 3-Column Grid */}
-      <section className="flex flex-col gap-2.5 pt-1">
-        {isOffline ? (
+      {/* Top Tracks — Compact 3-Column Grid (waits for loading so For You appears together with other sections without its own skeleton) */}
+      {isOffline ? (
+        <section className="flex flex-col gap-2.5 pt-1">
           <div aria-hidden="true" className="flex flex-col gap-2.5">
             <div className="h-8" />
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
@@ -412,43 +412,43 @@ export function HomePage({
               ))}
             </div>
           </div>
-        ) : (
-          <>
-            <h2
-              className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
-              style={{ fontFamily: 'var(--font-display)' }}
-            >
-              For You
-            </h2>
+        </section>
+      ) : !loading ? (
+        <section className="flex flex-col gap-2.5 pt-1">
+          <h2
+            className="text-[1.6rem] leading-tight tracking-tight font-semibold text-white"
+            style={{ fontFamily: 'var(--font-display)' }}
+          >
+            For You
+          </h2>
 
-            {error && tracks.length === 0 ? (
-              <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
-                <div>
-                  <p className="text-sm font-medium text-white">Unable to fetch live feed</p>
-                  <p className="text-xs text-zinc-400 mt-1">{error}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={onRefresh}
-                  className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
-                >
-                  Retry
-                </button>
+          {error && tracks.length === 0 ? (
+            <div className="p-5 rounded-lg border border-zinc-800 bg-[#1A1A1A] flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium text-white">Unable to fetch live feed</p>
+                <p className="text-xs text-zinc-400 mt-1">{error}</p>
               </div>
-            ) : tracks.length > 0 ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
-                {tracks.slice(0, 15).map((track) =>
-                  renderCompactTrackRow(track, tracks, 'top')
-                )}
-              </div>
-            ) : !loading ? (
-              <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
-                No chart tracks returned. Try searching directly in Search.
-              </div>
-            ) : null}
-          </>
-        )}
-      </section>
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="h-9 px-4 rounded-md bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          ) : tracks.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-x-6 gap-y-1">
+              {tracks.slice(0, 15).map((track) =>
+                renderCompactTrackRow(track, tracks, 'top')
+              )}
+            </div>
+          ) : (
+            <div className="p-8 rounded-lg border border-zinc-900 bg-[#1A1A1A] text-center text-sm text-zinc-400">
+              No chart tracks returned. Try searching directly in Search.
+            </div>
+          )}
+        </section>
+      ) : null}
 
       {/* Personalized For You (visible only when signed in or YouTube data active, online, and after 10 played songs) */}
       {(hasPersonalHistory ?? isLoggedIn) && !isOffline && forYouTracks.length >= 10 && (

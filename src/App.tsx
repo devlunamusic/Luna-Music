@@ -137,7 +137,7 @@ import {
 const DEFAULT_SETTINGS: AppSettings = {
   offlineMode: false,
   audioQuality: 'balanced',
-  downloadQuality: 'best',
+  downloadQuality: 'balanced',
   autoMix: false,
   crossfadeSeconds: 4,
   crossfadeCurve: 'equal_power',
@@ -2695,7 +2695,7 @@ export default function App() {
     void (async () => {
       try {
         let cursor = 0;
-        const workers = Array.from({ length: Math.min(2, incomplete.length) }, async () => {
+        const workers = Array.from({ length: 1 }, async () => {
           while (
             cursor < incomplete.length &&
             bulkDownloadRunIdRef.current === runId &&

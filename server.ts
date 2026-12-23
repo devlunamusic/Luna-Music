@@ -1340,10 +1340,10 @@ async function resolveViaServerYtdlpInner(
     : [];
   const formatSelector =
     quality === 'saver'
-      ? 'worstaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=64]/worstaudio[vcodec=none][ext=m4a][abr<=64]'
+      ? '139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?80]/worstaudio[vcodec=none][ext=m4a][protocol^=http]'
       : quality === 'balanced'
-        ? 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=135]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]'
-        : 'bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160][protocol^=http]/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][abr<=160]/worstaudio[vcodec=none][ext=m4a][abr<=160]';
+        ? '139/140/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?145]/worstaudio[vcodec=none][ext=m4a][protocol^=http][abr<=?165]/bestaudio[vcodec=none][ext=m4a][protocol^=http]'
+        : '140/139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?170]/bestaudio[vcodec=none][ext=m4a][protocol^=http]';
 
   const isBotBlocked = (err: unknown): boolean => {
     if (!err || typeof err !== 'object') return false;

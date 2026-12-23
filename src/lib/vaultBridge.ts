@@ -396,7 +396,7 @@ export async function downloadAndCacheTrackAudio(
   }
 
   // Web preview fallback via stream proxy
-  const blobRes = await getStreamAudioBlob(cleanId, preset);
+  const blobRes = await getStreamAudioBlob(cleanId, preset, false, audioQuality);
   if (!blobRes.ok || !blobRes.buffer) {
     return {
       ok: false,
