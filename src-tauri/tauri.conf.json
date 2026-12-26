@@ -21,11 +21,11 @@
         "shadow": false,
         "resizable": true,
         "backgroundColor": "#000000",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults,BackForwardCache,Translate,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=256 --disk-cache-size=26214400 --media-cache-size=16777216 --disable-extensions --disable-component-update"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults,BackForwardCache,Translate,OptimizationHints,MediaRouter,Vulkan --enable-features=CalculateNativeWinOcclusion --disable-gpu-rasterization --disable-accelerated-2d-canvas --disable-gpu-memory-buffer-video-frames --disable-gpu-shader-disk-cache --gpu-rasterization-msaa-sample-count=0 --force-gpu-mem-available-mb=64 --max-active-webgl-contexts=1 --js-flags=--max-old-space-size=256 --disk-cache-size=26214400 --media-cache-size=16777216 --disable-extensions --disable-component-update"
       }
     ],
     "security": {
-      "csp": "default-src 'self' https: data: blob:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: http: ws: wss:; frame-src https://www.youtube.com https://www.youtube-nocookie.com https://*.firebaseapp.com https://accounts.google.com 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.youtube.com https://s.ytimg.com https://apis.google.com https://www.gstatic.com"
+      "csp": "default-src 'self' https: data: blob:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: http: ws: wss:; frame-src https://www.youtube.com https://www.youtube-nocookie.com 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.youtube.com https://s.ytimg.com"
     }
   },
   "bundle": {

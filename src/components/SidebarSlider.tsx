@@ -1,6 +1,5 @@
 import { Fragment } from 'react';
-import { Download, User as UserIcon } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import { Download } from 'lucide-react';
 import type { PageId } from '../types/music';
 
 interface SidebarSliderProps {
@@ -8,10 +7,6 @@ interface SidebarSliderProps {
   searchOpen: boolean;
   onSelectPage: (page: PageId) => void;
   onOpenSearch: () => void;
-  user: User | null;
-  onOpenAuth: () => void;
-  profileOpen: boolean;
-  onToggleProfile: () => void;
 }
 
 
@@ -94,13 +89,7 @@ export function SidebarSlider({
   searchOpen,
   onSelectPage,
   onOpenSearch,
-  user,
-  onOpenAuth: _onOpenAuth,
-  profileOpen,
-  onToggleProfile,
 }: SidebarSliderProps) {
-  const initial = (user?.displayName || user?.email || 'U').trim().charAt(0).toUpperCase();
-
   return (
     <aside
       aria-label="Primary navigation"
@@ -162,37 +151,6 @@ export function SidebarSlider({
             );
           })}
         </nav>
-      </div>
-
-
-      {/* Bottom-left User Profile Slot aligned horizontally with the 74px floating miniplayer */}
-      <div className="w-full h-[74px] flex items-center justify-center shrink-0">
-        <button
-          type="button"
-          onClick={onToggleProfile}
-          title={
-            user
-              ? `${user.displayName || user.email || 'Profile'} • Listening Stats`
-              : 'User Profile & Listening Stats'
-          }
-          aria-label="User Profile and Listening Stats"
-          aria-expanded={profileOpen}
-          className={`relative w-9 h-9 rounded-lg flex items-center justify-center transition-all duration-150 cursor-pointer overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 ${
-            profileOpen
-              ? 'bg-[#242424] text-white'
-              : user
-                ? 'bg-[#242424] text-white hover:bg-[#2C2C2C]'
-                : 'bg-[#141414] text-[#A0A0A0] hover:text-white hover:bg-[#1E1E1E]'
-          }`}
-        >
-          {user ? (
-            <span className="text-sm font-semibold text-white leading-none select-none">
-              {initial}
-            </span>
-          ) : (
-            <UserIcon className="w-4 h-4" />
-          )}
-        </button>
       </div>
     </aside>
   );

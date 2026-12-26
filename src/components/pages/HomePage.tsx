@@ -15,7 +15,6 @@ interface HomePageProps {
   tracks: Track[];
   playlistRows: PlaylistRow[];
   playlists: PlaylistSummary[];
-  isLoggedIn: boolean;
   hasPersonalHistory?: boolean;
   forYouTracks: Track[];
   loading: boolean;
@@ -36,10 +35,10 @@ interface HomePageProps {
   userPlaylists: UserPlaylist[];
   onAddToPlaylist: (playlistId: string, track: Track) => void;
   onOpenRemotePlaylist: (playlist: PlaylistSummary) => void;
-  onOpenAuth?: () => void;
   monochromeArtwork: boolean;
   audioQuality?: AppSettings['audioQuality'];
   instancePreset?: AppSettings['instancePreset'];
+  snowfallPaused?: boolean;
 }
 
 function useDragScroll(hasMore: boolean, loadingMore: boolean, onFetchMore: () => void) {
@@ -155,7 +154,6 @@ export function HomePage({
   tracks,
   playlistRows,
   playlists,
-  isLoggedIn,
   hasPersonalHistory,
   forYouTracks,
   loading,
@@ -176,8 +174,8 @@ export function HomePage({
   userPlaylists,
   onAddToPlaylist,
   onOpenRemotePlaylist,
-  onOpenAuth,
   monochromeArtwork,
+  snowfallPaused = false,
 }: HomePageProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -309,18 +307,7 @@ export function HomePage({
             <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-zinc-800 mt-1">
               Add to Playlist
             </p>
-            {!isLoggedIn ? (
-              <button
-                type="button"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  onOpenAuth?.();
-                }}
-                className="w-full text-left px-2.5 py-1.5 rounded text-xs text-white hover:bg-[#262626] cursor-pointer"
-              >
-                Sign in to use playlists
-              </button>
-            ) : userPlaylists.length === 0 ? (
+            {userPlaylists.length === 0 ? (
               <p className="px-2.5 py-1.5 text-xs text-zinc-400">No playlists yet</p>
             ) : (
               userPlaylists.map((pl) => {
@@ -370,7 +357,7 @@ export function HomePage({
       />
 
       {/* Subtle December Snowfall Atmosphere */}
-      <DecemberSnowfall />
+      <DecemberSnowfall paused={snowfallPaused} />
 
       <div className="relative z-10 w-full px-5 lg:px-7 py-4 flex flex-col gap-7">
       {isOffline && (
@@ -448,7 +435,7 @@ export function HomePage({
       )}
 
       {/* Personalized Jump back in (no skeleton shown for For You; Jump back in shows skeleton while loading and real tracks together with all sections) */}
-      {(hasPersonalHistory ?? isLoggedIn) && !isOffline && (
+      {hasPersonalHistory && !isOffline && (
         loading ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="h-7 w-36 bg-[#1C1C1C] rounded animate-pulse" />
@@ -462,7 +449,7 @@ export function HomePage({
               ))}
             </div>
           </section>
-        ) : forYouTracks.length >= 10 ? (
+        ) : forYouTracks.length > 0 ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="flex items-center justify-between gap-4">
               <h2

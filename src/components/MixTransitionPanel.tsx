@@ -1405,7 +1405,7 @@ export function MixTransitionPanel({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/82 p-3"
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           stopPreview(false);

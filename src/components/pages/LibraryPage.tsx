@@ -55,8 +55,6 @@ interface LibraryPageProps {
   onOpenArtist?: (artist: { id?: string; name: string }) => void;
   onRemoveFromRecent?: (trackId: string) => void;
   onClearAllRecent?: () => void;
-  isLoggedIn?: boolean;
-  onOpenAuth?: () => void;
   monochromeArtwork: boolean;
 }
 
@@ -95,8 +93,6 @@ export function LibraryPage({
   onOpenArtist,
   onRemoveFromRecent,
   onClearAllRecent,
-  isLoggedIn = true,
-  onOpenAuth,
   monochromeArtwork,
 }: LibraryPageProps) {
   const [filterText, setFilterText] = useState('');
@@ -124,10 +120,7 @@ export function LibraryPage({
     return () => window.removeEventListener('mousedown', onDown);
   }, [openMenuId]);
 
-  const visibleLikedEntries = useMemo(
-    () => (isLoggedIn ? likedEntries : []),
-    [isLoggedIn, likedEntries]
-  );
+  const visibleLikedEntries = likedEntries;
 
   const cachedOfflineCount = downloadedEntries.filter((e) =>
     isTrackFullyDownloaded(e)
@@ -160,10 +153,7 @@ export function LibraryPage({
     return out;
   }, [downloadedTracks, likedTracks, recentTracks, userPlaylists]);
 
-  const visiblePlaylists = useMemo(
-    () => (isLoggedIn ? userPlaylists : []),
-    [isLoggedIn, userPlaylists]
-  );
+  const visiblePlaylists = userPlaylists;
 
   const displayedPlaylistCount = visiblePlaylists.length;
 
@@ -382,9 +372,7 @@ export function LibraryPage({
                         <p className="text-sm font-medium text-white truncate">Liked songs</p>
                         <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
                           <span className="truncate">
-                            {isLoggedIn
-                              ? `${visibleLikedEntries.length} ${visibleLikedEntries.length === 1 ? 'track' : 'tracks'}`
-                              : 'Sign in to view liked songs'}
+                            {`${visibleLikedEntries.length} ${visibleLikedEntries.length === 1 ? 'track' : 'tracks'}`}
                           </span>
                         </p>
                       </div>
@@ -476,9 +464,7 @@ export function LibraryPage({
                         <p className="text-sm font-medium text-white truncate">Playlists</p>
                         <p className="text-xs text-[#9E9E9E] truncate mt-0.5 flex items-center gap-1.5">
                           <span className="truncate">
-                            {isLoggedIn
-                              ? `${displayedPlaylistCount} ${displayedPlaylistCount === 1 ? 'playlist' : 'playlists'}`
-                              : 'Sign in to view playlists'}
+                            {`${displayedPlaylistCount} ${displayedPlaylistCount === 1 ? 'playlist' : 'playlists'}`}
                           </span>
                         </p>
                       </div>
@@ -518,21 +504,10 @@ export function LibraryPage({
                   <div>
                     <p className="text-sm font-medium text-white">No subscribed artists yet</p>
                     <p className="text-xs text-zinc-400 mt-0.5">
-                      {isLoggedIn
-                        ? 'Open any artist page and click Subscribe to save them to your account database.'
-                        : 'Sign in to load and save your subscribed artists across sessions.'}
+                      Open any artist page and click Subscribe to save them to your library on this device.
                     </p>
                   </div>
                 </div>
-                {!isLoggedIn && onOpenAuth && (
-                  <button
-                    type="button"
-                    onClick={onOpenAuth}
-                    className="h-8 px-4 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 transition-colors cursor-pointer shrink-0 w-fit"
-                  >
-                    Sign in
-                  </button>
-                )}
               </div>
             ) : filteredArtists.length === 0 ? (
               <div className="p-6 rounded-2xl bg-black/35 border border-white/[0.06] text-center text-xs text-zinc-400">
@@ -765,18 +740,7 @@ export function LibraryPage({
                             <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-white/10 mt-1">
                               Add to playlist
                             </p>
-                            {!isLoggedIn ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  onOpenAuth?.();
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-white hover:bg-white/10 cursor-pointer"
-                              >
-                                Sign in to use playlists
-                              </button>
-                            ) : userPlaylists.length === 0 ? (
+                            {userPlaylists.length === 0 ? (
                               <p className="px-2.5 py-1.5 text-xs text-zinc-500">
                                 No local playlists yet
                               </p>

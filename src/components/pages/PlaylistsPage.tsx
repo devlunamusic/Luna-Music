@@ -88,9 +88,6 @@ interface PlaylistsPageProps {
   instancePreset?: AppSettings['instancePreset'];
   audioQuality?: AppSettings['audioQuality'];
   isOffline?: boolean;
-  isLoggedIn: boolean;
-  isCloudSynced: boolean;
-  onOpenAuth: () => void;
 }
 
 type TrackSortMode = 'order' | 'title' | 'artist';
@@ -133,9 +130,6 @@ export function PlaylistsPage({
   instancePreset = 'auto',
   audioQuality = 'balanced',
   isOffline = false,
-  isLoggedIn,
-  isCloudSynced,
-  onOpenAuth,
 }: PlaylistsPageProps) {
   const [activePanel, setActivePanel] = useState<'none' | 'create' | 'import'>('none');
   const [newName, setNewName] = useState('');
@@ -168,12 +162,6 @@ export function PlaylistsPage({
     () => playlists.find((p) => p.id === selectedPlaylistId) || null,
     [playlists, selectedPlaylistId]
   );
-
-  useEffect(() => {
-    if (!isLoggedIn && activePanel !== 'none') {
-      setActivePanel('none');
-    }
-  }, [isLoggedIn, activePanel]);
 
   useEffect(() => {
     setFilterText('');
@@ -815,18 +803,7 @@ export function PlaylistsPage({
                             <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-white/10 mt-1">
                               Add to playlist
                             </p>
-                            {!isLoggedIn ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  onOpenAuth();
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-xs text-white hover:bg-white/10 cursor-pointer"
-                              >
-                                Sign in to add to playlists
-                              </button>
-                            ) : playlists.length === 0 ? (
+                            {playlists.length === 0 ? (
                               <p className="px-2.5 py-1.5 text-xs text-zinc-500">
                                 No playlists yet
                               </p>
@@ -998,9 +975,7 @@ export function PlaylistsPage({
         ? 'Mixed playlist'
         : activeLocal.sourceType === 'youtube_import'
           ? 'Imported from YouTube'
-          : isCloudSynced
-            ? 'Personal cloud playlist'
-            : 'Personal playlist',
+          : 'Personal local playlist',
       onBack: () => onSelectPlaylist(null),
       onDeleteLocal: () => {
         onDeletePlaylist(activeLocal.id);
@@ -1077,17 +1052,11 @@ export function PlaylistsPage({
                 Playlists
               </h1>
               <p className="text-xs sm:text-sm text-zinc-300/85 mt-1 font-normal">
-                {!isLoggedIn ? (
-                  'Sign in to create and save playlists'
-                ) : (
-                  <>
-                    {playlists.length} {playlists.length === 1 ? 'playlist' : 'playlists'}
-                    {' · '}
-                    {totalOverviewTracks} {totalOverviewTracks === 1 ? 'track' : 'tracks'}
-                    {' · '}
-                    {isCloudSynced ? 'Synced to your account' : 'Personal local vault'}
-                  </>
-                )}
+                {playlists.length} {playlists.length === 1 ? 'playlist' : 'playlists'}
+                {' · '}
+                {totalOverviewTracks} {totalOverviewTracks === 1 ? 'track' : 'tracks'}
+                {' · '}
+                Saved locally on this device
               </p>
             </div>
           </section>
@@ -1123,15 +1092,11 @@ export function PlaylistsPage({
               <button
                 type="button"
                 onClick={() => {
-                  if (!isLoggedIn) {
-                    onOpenAuth();
-                    return;
-                  }
                   setImportFeedback(null);
                   setActivePanel((p) => (p === 'create' ? 'none' : 'create'));
                 }}
                 className={`h-9 px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  isLoggedIn && activePanel === 'create'
+                  activePanel === 'create'
                     ? 'bg-white text-black'
                     : 'bg-white/10 hover:bg-white/15 text-white'
                 }`}
@@ -1143,15 +1108,11 @@ export function PlaylistsPage({
               <button
                 type="button"
                 onClick={() => {
-                  if (!isLoggedIn) {
-                    onOpenAuth();
-                    return;
-                  }
                   setImportFeedback(null);
                   setActivePanel((p) => (p === 'import' ? 'none' : 'import'));
                 }}
                 className={`h-9 px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  isLoggedIn && activePanel === 'import'
+                  activePanel === 'import'
                     ? 'bg-white text-black'
                     : 'bg-white/10 hover:bg-white/15 text-white'
                 }`}
@@ -1187,7 +1148,7 @@ export function PlaylistsPage({
           </div>
 
           {/* Inline Create Playlist Form */}
-          {isLoggedIn && activePanel === 'create' && (
+          {activePanel === 'create' && (
             <form
               onSubmit={handleCreate}
               className="p-4 sm:p-5 rounded-2xl bg-black/45 border border-white/[0.08] flex flex-col sm:flex-row gap-3 items-stretch sm:items-end"
@@ -1246,7 +1207,7 @@ export function PlaylistsPage({
           )}
 
           {/* Inline Personal YouTube Playlist Importer */}
-          {isLoggedIn && activePanel === 'import' && (
+          {activePanel === 'import' && (
             <form
               onSubmit={(e) => void handleImportSubmit(e)}
               className="p-4 sm:p-5 rounded-2xl bg-black/45 border border-white/[0.08] flex flex-col gap-3"
@@ -1311,19 +1272,6 @@ export function PlaylistsPage({
                 </button>
               </div>
 
-              {!isCloudSynced && (
-                <div className="flex items-center justify-between gap-3 pt-1 text-[11px] text-zinc-400">
-                  <span>Connect online to sync imported playlists to your cloud database.</span>
-                  <button
-                    type="button"
-                    onClick={onOpenAuth}
-                    className="text-white hover:underline font-medium shrink-0 cursor-pointer"
-                  >
-                    Account
-                  </button>
-                </div>
-              )}
-
               {importFeedback && (
                 <p
                   className={`text-xs ${
@@ -1337,24 +1285,7 @@ export function PlaylistsPage({
           )}
 
           {/* Rounded Dark Playlist List Container matching LikedPage */}
-          {!isLoggedIn ? (
-            <div className="p-12 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col items-center text-center gap-4">
-              <ListMusic className="w-9 h-9 text-zinc-500" strokeWidth={1.5} />
-              <div>
-                <p className="text-base font-medium text-white">Sign in to create playlists</p>
-                <p className="text-xs text-zinc-400 mt-1 max-w-md">
-                  Sign in or create an account to build personal playlists, save mixes, and import playlists directly from YouTube.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="h-9 px-5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
-              >
-                Sign in
-              </button>
-            </div>
-          ) : playlists.length === 0 ? (
+          {playlists.length === 0 ? (
             <div className="p-12 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col items-center text-center gap-4">
               <ListMusic className="w-9 h-9 text-zinc-500" strokeWidth={1.5} />
               <div>

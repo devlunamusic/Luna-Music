@@ -26,8 +26,6 @@ interface LikedPageProps {
   likedMap: Map<string, LikedTrackEntry>;
   downloadedMap?: Map<string, LikedTrackEntry>;
   isOffline: boolean;
-  isLoggedIn: boolean;
-  onOpenAuth: () => void;
   currentTrackId?: string;
   isPlaying: boolean;
   onPlayTrack: (track: Track, queue?: Track[]) => void;
@@ -58,8 +56,6 @@ export function LikedPage({
   likedMap,
   downloadedMap,
   isOffline,
-  isLoggedIn,
-  onOpenAuth,
   currentTrackId,
   isPlaying,
   onPlayTrack,
@@ -95,10 +91,7 @@ export function LikedPage({
     return () => window.removeEventListener('mousedown', onDown);
   }, [openMenuId]);
 
-  const visibleEntries = useMemo(
-    () => (isLoggedIn ? likedEntries : []),
-    [isLoggedIn, likedEntries]
-  );
+  const visibleEntries = likedEntries;
 
   const filteredEntries = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -196,15 +189,9 @@ export function LikedPage({
                 Liked songs
               </h1>
               <p className="text-xs sm:text-sm text-zinc-300/85 mt-1 font-normal">
-                {isLoggedIn ? (
-                  <>
-                    {visibleEntries.length} {visibleEntries.length === 1 ? 'track' : 'tracks'}
-                    {' · '}
-                    {totalDurationLabel}
-                  </>
-                ) : (
-                  'Sign in to view and sync your liked songs'
-                )}
+                {visibleEntries.length} {visibleEntries.length === 1 ? 'track' : 'tracks'}
+                {' · '}
+                {totalDurationLabel}
               </p>
             </div>
           </section>
@@ -274,24 +261,7 @@ export function LikedPage({
           </div>
 
           {/* Rounded Dark Track List Container */}
-          {!isLoggedIn ? (
-            <div className="p-12 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col items-center text-center gap-4">
-              <Heart className="w-9 h-9 text-zinc-500" strokeWidth={1.5} />
-              <div>
-                <p className="text-base font-medium text-white">Sign in to view liked songs</p>
-                <p className="text-xs text-zinc-400 mt-1 max-w-md">
-                  Sign in or create an account to save and sync your liked songs across sessions.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={onOpenAuth}
-                className="h-9 px-5 rounded-lg bg-white text-black text-xs font-semibold hover:bg-zinc-200 cursor-pointer"
-              >
-                Sign in
-              </button>
-            </div>
-          ) : visibleEntries.length === 0 ? (
+          {visibleEntries.length === 0 ? (
             <div className="p-12 rounded-2xl bg-black/35 border border-white/[0.06] flex flex-col items-center text-center gap-4">
               <Heart className="w-9 h-9 text-zinc-500" strokeWidth={1.5} />
               <div>

@@ -68,9 +68,11 @@ function drawCrystal(
   ctx.restore();
 }
 
-export function DecemberSnowfall() {
+export function DecemberSnowfall({ paused = false }: { paused?: boolean }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -167,7 +169,7 @@ export function DecemberSnowfall() {
       canvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const targetCount = Math.max(14, Math.min(30, Math.round((width * height) / 36000)));
+      const targetCount = Math.max(10, Math.min(20, Math.round((width * height) / 48000)));
       if (flakes.length === 0) {
         flakes = Array.from({ length: targetCount }, () => createFlake(true));
       } else {
@@ -194,12 +196,17 @@ export function DecemberSnowfall() {
     };
 
     const tick = (now: number) => {
-      if (document.hidden || motionQuery?.matches) {
+      if (document.hidden || pausedRef.current || motionQuery?.matches) {
         rafId = null;
         return;
       }
 
-      const dt = lastTime > 0 ? Math.min(0.05, (now - lastTime) / 1000) : 0.016;
+      if (lastTime > 0 && now - lastTime < 42) {
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+
+      const dt = lastTime > 0 ? Math.min(0.08, (now - lastTime) / 1000) : 0.042;
       lastTime = now;
       const timeSec = now / 1000;
       const windSwell = Math.sin(timeSec * 0.22) * 3.5;
@@ -265,7 +272,7 @@ export function DecemberSnowfall() {
         clearCanvas();
         return;
       }
-      if (document.hidden || rafId !== null) return;
+      if (document.hidden || pausedRef.current || rafId !== null) return;
       lastTime = 0;
       rafId = window.requestAnimationFrame(tick);
     };
@@ -282,12 +289,15 @@ export function DecemberSnowfall() {
     observer?.observe(host);
 
     const onVisibility = () => {
-      if (document.hidden) {
+      if (document.hidden || pausedRef.current) {
         stopLoop();
       } else {
         startLoop();
       }
     };
+
+    const onWindowBlur = () => stopLoop();
+    const onWindowFocus = () => startLoop();
 
     const onMotionChange = () => {
       if (motionQuery?.matches) {
@@ -299,15 +309,19 @@ export function DecemberSnowfall() {
     };
 
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('focus', onWindowFocus);
     motionQuery?.addEventListener('change', onMotionChange);
 
     return () => {
       stopLoop();
       observer?.disconnect();
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
       motionQuery?.removeEventListener('change', onMotionChange);
     };
-  }, []);
+  }, [paused]);
 
   return (
     <div

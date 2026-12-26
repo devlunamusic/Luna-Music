@@ -249,6 +249,7 @@ export function FullPlayer({
   const [offsetByTrack, setOffsetByTrack] = useState<Record<string, number>>({});
   const [ambientCachedSrc, setAmbientCachedSrc] = useState<string>('');
   const [ambientCandidateIdx, setAmbientCandidateIdx] = useState(0);
+  const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [romanizeEnabled, setRomanizeEnabled] = useState<boolean>(() => loadRomanizePreference());
   const [romanizedCacheEntry, setRomanizedCacheEntry] = useState<{
     trackId: string;
@@ -712,16 +713,24 @@ export function FullPlayer({
             role="dialog"
             aria-modal="true"
             aria-label={`Now Playing ${currentTrack.title}`}
-            style={{ willChange: 'transform, opacity' }}
             className="luna-immersive-dark fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none shadow-[0_-24px_64px_rgba(0,0,0,0.85)]"
           >
-      {/* Dynamic Artwork-Derived Ambient Background */}
+      {/* Dynamic Artwork-Derived Ambient Background (tiny 24x24 upscaled canvas eliminates heavy GPU blur passes) */}
       <div aria-hidden="true" className="absolute inset-0 pointer-events-none overflow-hidden">
+        <canvas
+          ref={ambientCanvasRef}
+          width={24}
+          height={24}
+          className={`w-full h-full object-cover opacity-80 ${
+            monochromeArtwork ? 'grayscale' : 'saturate-150'
+          }`}
+        />
         {activeAmbientSrc && (
           <img
             key={`${currentTrack.id}-${ambientCandidateIdx}`}
             src={activeAmbientSrc}
             alt=""
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => {
               if (!ambientCachedSrc) {
@@ -729,18 +738,30 @@ export function FullPlayer({
               }
             }}
             onLoad={(e) => {
+              const img = e.currentTarget;
               if (
                 !ambientCachedSrc &&
                 activeAmbientSrc.includes('ytimg.com/vi/') &&
-                e.currentTarget.naturalWidth === 120 &&
-                e.currentTarget.naturalHeight === 90
+                img.naturalWidth === 120 &&
+                img.naturalHeight === 90
               ) {
                 setAmbientCandidateIdx((prev) => prev + 1);
+                return;
+              }
+              const canvas = ambientCanvasRef.current;
+              const ctx = canvas?.getContext('2d');
+              if (canvas && ctx) {
+                try {
+                  ctx.imageSmoothingEnabled = true;
+                  ctx.imageSmoothingQuality = 'high';
+                  ctx.clearRect(0, 0, 24, 24);
+                  ctx.drawImage(img, 0, 0, 24, 24);
+                } catch {
+                  // ignore canvas draw errors
+                }
               }
             }}
-            className={`w-full h-full object-cover scale-125 blur-[92px] opacity-80 ${
-              monochromeArtwork ? 'grayscale' : 'saturate-150'
-            }`}
+            className="hidden"
           />
         )}
         <div className="absolute inset-0 bg-gradient-to-br from-black/30 via-[#16120E]/40 to-black/65" />
@@ -761,7 +782,7 @@ export function FullPlayer({
 
         {/* Top-Center Lyrics Provider & Offset Bar */}
         <div className="relative">
-          <div className="h-9 px-3.5 rounded-xl bg-black/40 backdrop-blur-md border border-white/10 flex items-center gap-2.5 text-xs text-white/90 shadow-lg">
+          <div className="h-9 px-3.5 rounded-xl bg-black/60 border border-white/15 flex items-center gap-2.5 text-xs text-white/90 shadow-lg">
             <span className="flex items-center gap-1.5 font-medium text-white whitespace-nowrap">
               <button
                 type="button"

@@ -38,8 +38,6 @@ interface ArtistPageProps {
   onAddToPlaylist: (playlistId: string, track: Track) => void;
   onOpenRemotePlaylist: (playlist: PlaylistSummary) => void;
   onOpenArtist: (artist: { id?: string; name: string }) => void;
-  isLoggedIn: boolean;
-  onOpenAuth: () => void;
   monochromeArtwork: boolean;
   isSubscribed?: boolean;
   onToggleSubscribe?: () => void;
@@ -63,8 +61,6 @@ export function ArtistPage({
   onAddToPlaylist,
   onOpenRemotePlaylist,
   onOpenArtist,
-  isLoggedIn,
-  onOpenAuth,
   monochromeArtwork,
   isSubscribed = false,
   onToggleSubscribe,
@@ -425,18 +421,7 @@ export function ArtistPage({
                             <p className="px-2.5 pt-2 pb-1 text-[11px] text-zinc-500 border-t border-zinc-800 mt-1">
                               Add to Playlist
                             </p>
-                            {!isLoggedIn ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuId(null);
-                                  onOpenAuth();
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded text-xs text-white hover:bg-[#262626] cursor-pointer"
-                              >
-                                Sign in to use playlists
-                              </button>
-                            ) : userPlaylists.length === 0 ? (
+                            {userPlaylists.length === 0 ? (
                               <p className="px-2.5 py-1.5 text-xs text-zinc-400">No playlists yet</p>
                             ) : (
                               userPlaylists.map((pl) => {

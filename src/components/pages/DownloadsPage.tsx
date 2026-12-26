@@ -32,8 +32,6 @@ interface DownloadsPageProps {
   isOffline: boolean;
   offlineModeEnabled: boolean;
   onToggleOfflineMode: () => void;
-  isLoggedIn: boolean;
-  onOpenAuth: () => void;
   currentTrackId?: string;
   isPlaying: boolean;
   onPlayTrack: (track: Track, queue?: Track[]) => void;
