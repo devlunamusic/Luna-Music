@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -49,6 +49,8 @@ static INNERTUBE_API_KEY_CACHE: OnceLock<tokio::sync::RwLock<Option<(String, u64
     OnceLock::new();
 
 static ACTIVE_STAGING_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_YTDLP_PID: AtomicU32 = AtomicU32::new(0);
+static LAST_WORKING_YTDLP_COOKIE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn active_staging_dirs() -> &'static Mutex<HashSet<String>> {
     ACTIVE_STAGING_DIRS.get_or_init(|| Mutex::new(HashSet::new()))
@@ -58,6 +60,20 @@ fn ytdlp_exec_semaphore() -> Arc<tokio::sync::Semaphore> {
     YTDLP_EXEC_SEMAPHORE
         .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
         .clone()
+}
+
+fn last_working_ytdlp_cookie() -> &'static Mutex<Option<String>> {
+    LAST_WORKING_YTDLP_COOKIE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_cached_ytdlp_cookie() -> Option<String> {
+    last_working_ytdlp_cookie().lock().ok().and_then(|g| g.clone())
+}
+
+fn set_cached_ytdlp_cookie(val: Option<String>) {
+    if let Ok(mut g) = last_working_ytdlp_cookie().lock() {
+        *g = val;
+    }
 }
 
 fn is_resolve_superseded(expected_seq: Option<u64>) -> bool {
@@ -3168,7 +3184,7 @@ fn is_innertube_bot_cooldown_active() -> bool {
 }
 
 fn note_innertube_bot_block() {
-    let until = now_millis().saturating_add(15_000);
+    let until = now_millis().saturating_add(120_000);
     INNERTUBE_BOT_COOLDOWN_UNTIL
         .get_or_init(|| AtomicU64::new(0))
         .store(until, Ordering::Relaxed);
@@ -3570,12 +3586,24 @@ struct YtdlpAttemptOutcome {
 struct YtdlpProcessGuard(Option<u32>);
 
 impl YtdlpProcessGuard {
+    fn new(pid: Option<u32>) -> Self {
+        if let Some(p) = pid {
+            ACTIVE_YTDLP_PID.store(p, Ordering::Relaxed);
+        }
+        Self(pid)
+    }
+
     fn disarm(&mut self) {
-        self.0 = None;
+        if let Some(p) = self.0.take() {
+            let _ = ACTIVE_YTDLP_PID.compare_exchange(p, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 }
 
 fn kill_pid_tree_sync(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -3594,9 +3622,50 @@ fn kill_pid_tree_sync(pid: u32) {
     }
 }
 
+fn kill_pid_tree_blocking(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        if let Ok(mut child) = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            let deadline = std::time::Instant::now() + Duration::from_millis(1800);
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pid;
+    }
+}
+
+async fn ensure_no_stale_ytdlp_running() {
+    let prev = ACTIVE_YTDLP_PID.swap(0, Ordering::Relaxed);
+    if prev != 0 {
+        let _ = tokio::task::spawn_blocking(move || kill_pid_tree_blocking(prev)).await;
+    }
+}
+
 impl Drop for YtdlpProcessGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.0.take() {
+            let _ = ACTIVE_YTDLP_PID.compare_exchange(pid, 0, Ordering::Relaxed, Ordering::Relaxed);
             kill_pid_tree_sync(pid);
         }
     }
@@ -3620,7 +3689,7 @@ async fn run_ytdlp_streaming(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
-    let mut pid_guard = YtdlpProcessGuard(child.id());
+    let mut pid_guard = YtdlpProcessGuard::new(child.id());
 
     let logs = Arc::new(tokio::sync::Mutex::new(VecDeque::<String>::with_capacity(60)));
     let last_activity_ms = Arc::new(AtomicU64::new(now_millis()));
@@ -3771,9 +3840,58 @@ fn format_ytdlp_failure(outcome: &YtdlpAttemptOutcome, label: &str) -> String {
 
 fn ytdlp_format_selector(quality: &str) -> &'static str {
     match quality {
-        "saver" => "139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?80]/worstaudio[vcodec=none][ext=m4a][protocol^=http]",
-        "balanced" => "139/140/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?145]/worstaudio[vcodec=none][ext=m4a][protocol^=http][abr<=?165]/bestaudio[vcodec=none][ext=m4a][protocol^=http]",
-        _ => "140/139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?170]/bestaudio[vcodec=none][ext=m4a][protocol^=http]",
+        "saver" => "139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?80]/worstaudio[vcodec=none][ext=m4a][protocol^=http]/249/250/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=?96]/bestaudio[vcodec=none][protocol^=http]",
+        "balanced" => "139/140/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?145]/worstaudio[vcodec=none][ext=m4a][protocol^=http][abr<=?165]/bestaudio[vcodec=none][ext=m4a][protocol^=http]/250/251/bestaudio[vcodec=none][ext=webm][protocol^=http][abr<=?165]/bestaudio[vcodec=none][protocol^=http]",
+        _ => "140/139/bestaudio[vcodec=none][ext=m4a][acodec^=mp4a][protocol^=http][abr<=?170]/bestaudio[vcodec=none][ext=m4a][protocol^=http]/251/250/bestaudio[vcodec=none][ext=webm][protocol^=http]/bestaudio[vcodec=none][protocol^=http]",
+    }
+}
+
+fn find_user_cookies_txt() -> Option<PathBuf> {
+    let root = app_root_dir().ok()?;
+    for cand in [root.join("cookies.txt"), root.join("config").join("cookies.txt")] {
+        if let Ok(meta) = fs::metadata(&cand) {
+            if meta.is_file() && meta.len() >= 32 {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn build_ytdlp_cookie_candidates() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, val: String| {
+        if !list.iter().any(|x| x == &val) {
+            list.push(val);
+        }
+    };
+    if let Some(cached) = get_cached_ytdlp_cookie() {
+        if let Some(path) = cached.strip_prefix("file:") {
+            if Path::new(path).is_file() {
+                push_unique(&mut out, cached);
+            } else {
+                set_cached_ytdlp_cookie(None);
+            }
+        } else if cached.starts_with("browser:") {
+            push_unique(&mut out, cached);
+        }
+    }
+    if let Some(cookies_file) = find_user_cookies_txt() {
+        push_unique(&mut out, format!("file:{}", cookies_file.to_string_lossy()));
+    }
+    for browser in detect_installed_cookie_browsers() {
+        push_unique(&mut out, format!("browser:{browser}"));
+    }
+    out
+}
+
+fn apply_ytdlp_cookie_arg(args: &mut Vec<String>, spec: &str) {
+    if let Some(path) = spec.strip_prefix("file:") {
+        args.push("--cookies".into());
+        args.push(path.to_string());
+    } else if let Some(browser) = spec.strip_prefix("browser:") {
+        args.push("--cookies-from-browser".into());
+        args.push(browser.to_string());
     }
 }
 
@@ -3883,113 +4001,261 @@ async fn try_ytdlp_stream_urls(
             .map_err(|_| "yt-dlp semaphore closed".to_string())?
     };
 
-    let mut std_cmd = new_silent_std_command(&bin_path);
-    std_cmd.args([
-        "--ignore-config",
-        "--no-playlist",
-        "--no-warnings",
-        "--socket-timeout",
-        "5",
-    ]);
-    if has_ipv4_route() {
-        std_cmd.arg("-4");
+    ensure_no_stale_ytdlp_running().await;
+
+    let mut attempt_specs: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(cached_cookie) = get_cached_ytdlp_cookie() {
+        let valid_cached = cached_cookie
+            .strip_prefix("file:")
+            .map(|p| Path::new(p).is_file())
+            .unwrap_or(true);
+        if valid_cached {
+            attempt_specs.push((
+                "cached-cookies".to_string(),
+                "youtube:player_client=web_embedded,mweb,tv_simply,web".to_string(),
+                Some(cached_cookie),
+            ));
+        }
     }
-    if let Some((kind, ref rt_path)) = js_runtime {
-        std_cmd.arg("--js-runtimes");
-        std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
+    attempt_specs.push((
+        "default".to_string(),
+        "youtube:player_client=tv_simply,web_embedded,mweb,ios".to_string(),
+        None,
+    ));
+    attempt_specs.push((
+        "alt-clients".to_string(),
+        "youtube:player_client=android_vr,android_sdkless,tv,web_safari".to_string(),
+        None,
+    ));
+    let mut cookie_specs_added = false;
+    let mut saw_bot_check = false;
+    let mut last_err = String::new();
+    let mut json_opt: Option<serde_json::Value> = None;
+
+    let mut idx = 0;
+    while idx < attempt_specs.len() {
+        let (label, client_arg, cookie_spec) = attempt_specs[idx].clone();
+        idx += 1;
+
+        ensure_no_stale_ytdlp_running().await;
+
+        let mut std_cmd = new_silent_std_command(&bin_path);
+        std_cmd.args([
+            "--ignore-config",
+            "--no-playlist",
+            "--no-warnings",
+            "--socket-timeout",
+            "6",
+        ]);
+        if has_ipv4_route() {
+            std_cmd.arg("-4");
+        }
+        if let Some((kind, ref rt_path)) = js_runtime {
+            std_cmd.arg("--js-runtimes");
+            std_cmd.arg(format!("{kind}:{}", rt_path.to_string_lossy()));
+        }
+        let mut extra_args: Vec<String> = vec!["--extractor-args".into(), client_arg];
+        if let Some(ref cspec) = cookie_spec {
+            apply_ytdlp_cookie_arg(&mut extra_args, cspec);
+        }
+        std_cmd.args(&extra_args);
+        std_cmd
+            .args(["-f", format_selector, "--dump-single-json", &watch_url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut cmd = tokio::process::Command::from(std_cmd);
+        cmd.kill_on_drop(true);
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("Failed spawning yt-dlp: {e}");
+                continue;
+            }
+        };
+        let mut pid_guard = YtdlpProcessGuard::new(child.id());
+        let output = match tokio::time::timeout(Duration::from_secs(12), child.wait_with_output()).await {
+            Ok(Ok(o)) => {
+                pid_guard.disarm();
+                o
+            }
+            Ok(Err(e)) => {
+                last_err = format!("Failed waiting for yt-dlp: {e}");
+                continue;
+            }
+            Err(_) => {
+                drop(pid_guard);
+                ensure_no_stale_ytdlp_running().await;
+                last_err = format!("yt-dlp ({label}) metadata lookup timed out");
+                continue;
+            }
+        };
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let msg = stderr
+                .lines()
+                .rev()
+                .find(|l| l.contains("ERROR:"))
+                .or_else(|| stderr.lines().last())
+                .unwrap_or("yt-dlp URL lookup failed")
+                .trim()
+                .to_string();
+            let is_bot = is_bot_check_error(&msg);
+            if is_bot {
+                saw_bot_check = true;
+                note_innertube_bot_block();
+                if cookie_spec.is_some() && get_cached_ytdlp_cookie() == cookie_spec {
+                    set_cached_ytdlp_cookie(None);
+                }
+                if !cookie_specs_added {
+                    cookie_specs_added = true;
+                    for cspec in build_ytdlp_cookie_candidates() {
+                        if attempt_specs.iter().any(|(_, _, existing)| existing.as_deref() == Some(cspec.as_str())) {
+                            continue;
+                        }
+                        attempt_specs.push((
+                            cspec.clone(),
+                            "youtube:player_client=web_embedded,mweb,tv_simply,web".to_string(),
+                            Some(cspec),
+                        ));
+                    }
+                }
+            } else if cookie_spec.is_some() && get_cached_ytdlp_cookie() == cookie_spec {
+                set_cached_ytdlp_cookie(None);
+            }
+            last_err = format!("yt-dlp ({label}): {msg}");
+            continue;
+        }
+
+        if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+            if cookie_spec.is_some() {
+                set_cached_ytdlp_cookie(cookie_spec);
+            }
+            json_opt = Some(parsed);
+            break;
+        } else {
+            last_err = "Invalid yt-dlp JSON".to_string();
+        }
     }
-    std_cmd.args([
-        "--extractor-args",
-        "youtube:player_client=android_vr,android_sdkless,ios,tv",
-    ]);
-    std_cmd
-        .args(["-f", format_selector, "--dump-single-json", &watch_url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
-    let mut cmd = tokio::process::Command::from(std_cmd);
-    cmd.kill_on_drop(true);
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed spawning yt-dlp: {e}"))?;
-    let mut pid_guard = YtdlpProcessGuard(child.id());
-    let output = tokio::time::timeout(Duration::from_secs(14), child.wait_with_output())
-        .await
-        .map_err(|_| "yt-dlp metadata lookup timed out".to_string())?
-        .map_err(|e| format!("Failed waiting for yt-dlp: {e}"))?;
-    pid_guard.disarm();
+    let Some(json) = json_opt else {
+        if saw_bot_check {
+            note_innertube_bot_block();
+        }
+        return Err(if last_err.is_empty() {
+            "yt-dlp URL lookup failed".to_string()
+        } else {
+            last_err
+        });
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let msg = stderr.lines().last().unwrap_or("yt-dlp URL lookup failed").trim();
-        return Err(format!("yt-dlp lookup: {msg}"));
-    }
-
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
-
-    let ua = json
+    let top_ua = json
         .get("http_headers")
         .and_then(|h| h.get("User-Agent"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let mut raw_cands: Vec<(String, String, Option<u64>)> = Vec::new();
-    let is_strict_m4a_fmt = |obj: &serde_json::Value| -> bool {
+    let extract_audio_mime = |obj: &serde_json::Value| -> Option<&'static str> {
         let vcodec = obj.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
         if (!vcodec.is_empty() && vcodec != "none")
             || obj.get("width").and_then(|v| v.as_i64()).unwrap_or(0) > 0
             || obj.get("height").and_then(|v| v.as_i64()).unwrap_or(0) > 0
             || obj.get("fps").and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0
         {
-            return false;
+            return None;
         }
-        if obj.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) > 220.0 {
-            return false;
+        if obj.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0) > 260.0 {
+            return None;
+        }
+        let protocol = obj.get("protocol").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
+        if !protocol.is_empty() && !protocol.starts_with("http") {
+            return None;
         }
         let acodec = obj.get("acodec").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
         let ext = obj.get("ext").and_then(|v| v.as_str()).unwrap_or("").to_ascii_lowercase();
         if acodec == "none" {
-            return false;
+            return None;
         }
-        ext == "m4a" || acodec.starts_with("mp4a")
+        if ext == "m4a" || acodec.starts_with("mp4a") {
+            Some("audio/mp4")
+        } else if ext == "webm" || acodec.contains("opus") {
+            Some("audio/webm")
+        } else {
+            None
+        }
     };
-    if is_strict_m4a_fmt(&json) {
-        if let Some(u) = json.get("url").and_then(|v| v.as_str()) {
-            let u_lower = u.to_ascii_lowercase();
-            if u.starts_with("https://") && !u.contains("sabr=1") && !u_lower.contains("mime=video") {
-                let cl = json.get("filesize").and_then(|v| v.as_u64()).or_else(|| json.get("filesize_approx").and_then(|v| v.as_u64()));
-                raw_cands.push((u.to_string(), "audio/mp4".to_string(), cl));
-            }
+
+    let mut raw_cands: Vec<(u8, f64, String, String, Option<u64>, Option<String>)> = Vec::new();
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut push_fmt = |obj: &serde_json::Value, priority_boost: u8| {
+        let Some(mime) = extract_audio_mime(obj) else {
+            return;
+        };
+        let Some(u) = obj.get("url").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let u_lower = u.to_ascii_lowercase();
+        if !u.starts_with("https://")
+            || u.contains("sabr=1")
+            || u_lower.contains("mime=video")
+            || u_lower.contains(".m3u8")
+            || !seen_urls.insert(u.to_string())
+        {
+            return;
         }
-    }
+        let cl = obj
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .or_else(|| obj.get("filesize_approx").and_then(|v| v.as_u64()));
+        let abr = obj.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let fmt_ua = obj
+            .get("http_headers")
+            .and_then(|h| h.get("User-Agent"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| top_ua.clone());
+        let mime_rank = if mime == "audio/mp4" { 0 } else { 1 };
+        raw_cands.push((mime_rank + priority_boost, abr, u.to_string(), mime.to_string(), cl, fmt_ua));
+    };
+
+    push_fmt(&json, 0);
     if let Some(req_fmts) = json.get("requested_formats").and_then(|v| v.as_array()) {
         for f in req_fmts {
-            if !is_strict_m4a_fmt(f) {
-                continue;
-            }
-            if let Some(u) = f.get("url").and_then(|v| v.as_str()) {
-                let u_lower = u.to_ascii_lowercase();
-                if u.starts_with("https://") && !u.contains("sabr=1") && !u_lower.contains("mime=video") {
-                    let cl = f.get("filesize").and_then(|v| v.as_u64()).or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
-                    raw_cands.push((u.to_string(), "audio/mp4".to_string(), cl));
-                }
-            }
+            push_fmt(f, 0);
+        }
+    }
+    if let Some(all_fmts) = json.get("formats").and_then(|v| v.as_array()) {
+        for f in all_fmts {
+            push_fmt(f, 2);
         }
     }
 
+    let target_abr = match quality {
+        "saver" => 64.0,
+        "balanced" => 128.0,
+        _ => 160.0,
+    };
+    raw_cands.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let da = (a.1 - target_abr).abs();
+            let db = (b.1 - target_abr).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+
     let group: Vec<LocalStreamSource> = raw_cands
         .into_iter()
-        .take(3)
-        .map(|(u, m, cl)| {
+        .take(4)
+        .map(|(_, _, u, m, cl, fmt_ua)| {
             let attach = validate_external_url(&u, false)
                 .map(|parsed| should_attach_web_origin(&parsed, None))
                 .unwrap_or(false);
             LocalStreamSource {
                 url: u,
                 mime_type: m,
-                user_agent: ua.clone(),
+                user_agent: fmt_ua,
                 attach_web_origin: attach,
                 content_length: cl,
                 allow_local: false,
@@ -4069,7 +4335,7 @@ async fn try_ytdlp_download(
                 {
                     continue;
                 }
-                let is_audio_ext = lower.ends_with(".m4a") || lower.ends_with(".mp4");
+                let is_audio_ext = lower.ends_with(".m4a") || lower.ends_with(".mp4") || lower.ends_with(".webm");
                 if !is_audio_ext {
                     continue;
                 }
@@ -4083,13 +4349,14 @@ async fn try_ytdlp_download(
         None
     };
 
-    let build_args = |extra: &[&str],
+    let build_args = |extra: &[String],
                       rt: Option<&(&'static str, PathBuf)>,
                       force_ipv4: bool|
      -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--ignore-config".into(),
             "--no-playlist".into(),
+            "--no-warnings".into(),
             "--newline".into(),
             "--no-mtime".into(),
             "--no-part".into(),
@@ -4112,7 +4379,7 @@ async fn try_ytdlp_download(
             args.push(format!("{kind}:{}", rt_path.to_string_lossy()));
         }
         for e in extra {
-            args.push((*e).to_string());
+            args.push(e.clone());
         }
         args.push("-f".into());
         args.push(format_selector.into());
@@ -4125,85 +4392,117 @@ async fn try_ytdlp_download(
     let mut attempt_errors: Vec<String> = Vec::new();
     let mut saw_bot_check = false;
 
-    // Attempt 1: direct progressive audio clients with generous finish budget and no Deno/EJS multi-MB side-downloads
-    let args1 = build_args(
-        &[
-            "--extractor-args",
-            "youtube:player_client=android_vr,android_sdkless,ios,tv",
-        ],
-        js_runtime.as_ref(),
-        false,
-    );
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 45, 14).await?;
-    if att1.success {
-        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-            if let Ok(bytes) = fs::read(&target_file) {
-                if is_valid_audio_payload(&bytes) {
-                    let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    if mime == "audio/mp4" {
-                        clear_staging(&tmp_dir);
-                        return Ok((bytes, mime, "yt-dlp".to_string()));
-                    }
+    let try_staged = |dir: &Path| -> Option<(Vec<u8>, String)> {
+        let target_file = find_complete_staged_file(dir)?;
+        let bytes = fs::read(&target_file).ok()?;
+        if !is_valid_audio_payload(&bytes) {
+            return None;
+        }
+        let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
+        if mime == "audio/mp4" || mime == "audio/webm" {
+            Some((bytes, mime))
+        } else {
+            None
+        }
+    };
+
+    // Attempt 0: Reuse last working cookie source immediately with cookie-compatible clients
+    if let Some(cached_cookie) = get_cached_ytdlp_cookie() {
+        ensure_no_stale_ytdlp_running().await;
+        clear_staging(&tmp_dir);
+        let mut extra = vec![
+            "--extractor-args".into(),
+            "youtube:player_client=web_embedded,mweb,tv_simply,web".into(),
+        ];
+        apply_ytdlp_cookie_arg(&mut extra, &cached_cookie);
+        let args0 = build_args(&extra, js_runtime.as_ref(), has_ipv4_route());
+        if let Ok(att0) = run_ytdlp_streaming(&bin_path, &args0, 32, 12).await {
+            if att0.success {
+                if let Some((bytes, mime)) = try_staged(&tmp_dir) {
+                    clear_staging(&tmp_dir);
+                    return Ok((bytes, mime, "yt-dlp".to_string()));
                 }
             }
+            let err0 = format_ytdlp_failure(&att0, "cached-cookies");
+            if is_bot_check_error(&err0) {
+                saw_bot_check = true;
+                note_innertube_bot_block();
+            }
+            set_cached_ytdlp_cookie(None);
+            attempt_errors.push(err0);
+        }
+    }
+
+    // Attempt 1: Modern non-bot-prone progressive clients first
+    ensure_no_stale_ytdlp_running().await;
+    clear_staging(&tmp_dir);
+    let args1 = build_args(
+        &[
+            "--extractor-args".into(),
+            "youtube:player_client=tv_simply,web_embedded,mweb,ios".into(),
+        ],
+        js_runtime.as_ref(),
+        has_ipv4_route(),
+    );
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 35, 12).await?;
+    if att1.success {
+        if let Some((bytes, mime)) = try_staged(&tmp_dir) {
+            clear_staging(&tmp_dir);
+            return Ok((bytes, mime, "yt-dlp".to_string()));
         }
     }
     let err1 = format_ytdlp_failure(&att1, "fast");
     if is_bot_check_error(&err1) {
         saw_bot_check = true;
+        note_innertube_bot_block();
     }
     attempt_errors.push(err1);
 
-    // Attempt 2: fallback client list + optional IPv4 route if Attempt 1 failed
+    // Attempt 2: Alternate VR / TV / Safari client set
+    ensure_no_stale_ytdlp_running().await;
     clear_staging(&tmp_dir);
     let args2 = build_args(
         &[
-            "--extractor-args",
-            "youtube:player_client=ios,tv_simply,web_embedded,mweb,android",
+            "--extractor-args".into(),
+            "youtube:player_client=android_vr,android_sdkless,tv,web_safari".into(),
         ],
         js_runtime.as_ref(),
-        has_ipv4_route(),
+        false,
     );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 35, 12).await?;
+    let att2 = run_ytdlp_streaming(&bin_path, &args2, 30, 12).await?;
     if att2.success {
-        if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-            if let Ok(bytes) = fs::read(&target_file) {
-                if is_valid_audio_payload(&bytes) {
-                    let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                    if mime == "audio/mp4" {
-                        clear_staging(&tmp_dir);
-                        return Ok((bytes, mime, "yt-dlp".to_string()));
-                    }
-                }
-            }
+        if let Some((bytes, mime)) = try_staged(&tmp_dir) {
+            clear_staging(&tmp_dir);
+            return Ok((bytes, mime, "yt-dlp".to_string()));
         }
     }
     let err2 = format_ytdlp_failure(&att2, "fallback");
     if is_bot_check_error(&err2) {
         saw_bot_check = true;
+        note_innertube_bot_block();
     }
     attempt_errors.push(err2);
 
-    // Attempt 3: If IP triggered YouTube bot check, try at most 1 local browser cookie profile
+    // Attempt 3: If IP triggered YouTube bot check, try cookies.txt and every installed browser profile
     if saw_bot_check {
-        if let Some(browser) = detect_installed_cookie_browsers().into_iter().next() {
+        for cspec in build_ytdlp_cookie_candidates() {
+            ensure_no_stale_ytdlp_running().await;
             clear_staging(&tmp_dir);
-            let args3 = build_args(&["--cookies-from-browser", browser], js_runtime.as_ref(), false);
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 25, 10).await {
+            let mut extra = vec![
+                "--extractor-args".into(),
+                "youtube:player_client=web_embedded,mweb,tv_simply,web".into(),
+            ];
+            apply_ytdlp_cookie_arg(&mut extra, &cspec);
+            let args3 = build_args(&extra, js_runtime.as_ref(), has_ipv4_route());
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 28, 10).await {
                 if att3.success {
-                    if let Some(target_file) = find_complete_staged_file(&tmp_dir) {
-                        if let Ok(bytes) = fs::read(&target_file) {
-                            if is_valid_audio_payload(&bytes) {
-                                let mime = sniff_audio_mime(&bytes, Some("audio/mp4"));
-                                if mime == "audio/mp4" {
-                                    clear_staging(&tmp_dir);
-                                    return Ok((bytes, mime, "yt-dlp".to_string()));
-                                }
-                            }
-                        }
+                    if let Some((bytes, mime)) = try_staged(&tmp_dir) {
+                        set_cached_ytdlp_cookie(Some(cspec));
+                        clear_staging(&tmp_dir);
+                        return Ok((bytes, mime, "yt-dlp".to_string()));
                     }
                 }
-                attempt_errors.push(format_ytdlp_failure(&att3, browser));
+                attempt_errors.push(format_ytdlp_failure(&att3, &cspec));
             }
         }
     }
@@ -7392,7 +7691,7 @@ async fn resolve_stream_info_internal(
             }));
         }
 
-        let yt_delay_ms = if force_fb || in_it_cooldown { 0 } else { 700 };
+        let yt_delay_ms = if force_fb || in_it_cooldown { 0 } else { 3500 };
         let yt_handle = if yt_ready {
             if let Some(ref setup_client_ref) = yt_setup_client {
                 let setup_c = setup_client_ref.clone();
