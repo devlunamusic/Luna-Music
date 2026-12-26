@@ -74,8 +74,8 @@ interface MixTransitionPanelProps {
 type CurveLayer = 'volume' | 'eq' | 'filter';
 type CurveSide = 'out' | 'in';
 
-// Shared decoded AudioBuffer cache so dragging waveforms or switching presets previews instantly
-const BUFFER_CACHE_MAX = 10;
+// Shared decoded AudioBuffer cache so waveform drags stay fast without pinning large PCM buffers in RAM
+const BUFFER_CACHE_MAX = 2;
 const DECODED_BUFFER_CACHE = new Map<string, AudioBuffer>();
 
 function getCachedBuffer(trackId: string): AudioBuffer | null {
@@ -415,6 +415,7 @@ export function MixTransitionPanel({
     return () => {
       unmountedRef.current = true;
       stopPreview(false);
+      DECODED_BUFFER_CACHE.clear();
       if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;

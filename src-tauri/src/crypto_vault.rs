@@ -27,6 +27,12 @@ const KEYRING_ACCOUNT: &str = "aes256-master-key";
 const NONCE_LEN: usize = 12;
 const MAX_AUDIO_BYTES: usize = 80 * 1024 * 1024; // 80 MB safety cap
 const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024; // 8 MB safety cap
+const STREAM_REG_MAX_BYTES_ENTRIES: usize = 2;
+const STREAM_REG_MAX_TOTAL_BYTES: usize = 36 * 1024 * 1024; // 36 MB cap across cached Bytes entries
+const STREAM_REG_MAX_REMOTE_ENTRIES: usize = 8;
+const REMOTE_CACHE_MAX_TRACKS: usize = 3;
+const REMOTE_CACHE_MAX_TRACK_BYTES: usize = 10 * 1024 * 1024; // 10 MB window per track
+const REMOTE_CACHE_MAX_GLOBAL_BYTES: usize = 20 * 1024 * 1024; // 20 MB global RAM cap
 
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 static AUDIO_CONSOLIDATED: OnceLock<AtomicBool> = OnceLock::new();
@@ -124,12 +130,22 @@ static REMOTE_BYTE_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, RemoteByte
     OnceLock::new();
 
 fn insert_remote_cache_segment(segments: &mut Vec<(u64, Vec<u8>)>, start: u64, data: &[u8]) {
-    if data.is_empty() {
+    if data.is_empty() || data.len() > REMOTE_CACHE_MAX_TRACK_BYTES {
         return;
     }
-    let total_existing: usize = segments.iter().map(|(_, v)| v.len()).sum();
-    if total_existing.saturating_add(data.len()) > MAX_AUDIO_BYTES {
-        return;
+    let mut total_existing: usize = segments.iter().map(|(_, v)| v.len()).sum();
+    while !segments.is_empty() && total_existing.saturating_add(data.len()) > REMOTE_CACHE_MAX_TRACK_BYTES {
+        // Evict the segment furthest from the active write offset
+        if let Some((drop_idx, _)) = segments
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, (s, _))| s.abs_diff(start))
+        {
+            let removed = segments.remove(drop_idx);
+            total_existing = total_existing.saturating_sub(removed.1.len());
+        } else {
+            break;
+        }
     }
     segments.push((start, data.to_vec()));
     segments.sort_by_key(|(s, _)| *s);
@@ -149,6 +165,46 @@ fn insert_remote_cache_segment(segments: &mut Vec<(u64, Vec<u8>)>, start: u64, d
         merged.push((s, d));
     }
     *segments = merged;
+}
+
+fn remote_entry_bytes(entry: &RemoteByteCacheEntry) -> usize {
+    entry.segments.iter().map(|(_, v)| v.len()).sum()
+}
+
+fn prune_remote_byte_cache(guard: &mut HashMap<String, RemoteByteCacheEntry>, preserve_key: Option<&str>, now: u64) {
+    // 1. Purge expired entries (> 12 min idle)
+    guard.retain(|k, e| {
+        if preserve_key == Some(k.as_str()) {
+            return true;
+        }
+        now.saturating_sub(e.created_ms) <= 12 * 60 * 1000
+    });
+
+    // 2. Enforce max track count
+    while guard.len() > REMOTE_CACHE_MAX_TRACKS {
+        let oldest = guard
+            .iter()
+            .filter(|(k, _)| preserve_key != Some(k.as_str()))
+            .min_by_key(|(_, e)| e.created_ms)
+            .map(|(k, _)| k.clone());
+        let Some(k) = oldest else { break };
+        guard.remove(&k);
+    }
+
+    // 3. Enforce global RAM byte cap
+    loop {
+        let total: usize = guard.values().map(remote_entry_bytes).sum();
+        if total <= REMOTE_CACHE_MAX_GLOBAL_BYTES {
+            break;
+        }
+        let victim = guard
+            .iter()
+            .filter(|(k, _)| preserve_key != Some(k.as_str()))
+            .min_by_key(|(_, e)| e.created_ms)
+            .map(|(k, _)| k.clone());
+        let Some(k) = victim else { break };
+        guard.remove(&k);
+    }
 }
 
 fn read_remote_cache_prefix(
@@ -182,7 +238,7 @@ async fn get_cached_remote_range(
     let mut guard = cache.lock().await;
     let now = now_millis();
     if let Some(entry) = guard.get(track_id) {
-        if now.saturating_sub(entry.created_ms) > 30 * 60 * 1000 {
+        if now.saturating_sub(entry.created_ms) > 12 * 60 * 1000 {
             guard.remove(track_id);
             return (None, None);
         }
@@ -200,13 +256,14 @@ async fn cache_remote_chunk(
     start: u64,
     data: &[u8],
 ) -> Option<Vec<u8>> {
-    if data.is_empty() {
+    if data.is_empty() || data.len() > REMOTE_CACHE_MAX_TRACK_BYTES {
         return None;
     }
     let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
     let mut guard = cache.lock().await;
     let now = now_millis();
-    if guard.len() >= 8 && !guard.contains_key(track_id) {
+    prune_remote_byte_cache(&mut guard, Some(track_id), now);
+    if guard.len() >= REMOTE_CACHE_MAX_TRACKS && !guard.contains_key(track_id) {
         if let Some(oldest) = guard
             .iter()
             .min_by_key(|(_, e)| e.created_ms)
@@ -228,21 +285,32 @@ async fn cache_remote_chunk(
     if entry.total_opt.is_none() {
         entry.total_opt = total_opt;
     }
+    entry.created_ms = now;
     insert_remote_cache_segment(&mut entry.segments, start, data);
-    if let Some(tot) = entry.total_opt {
+    let promotion = if let Some(tot) = entry.total_opt {
         if tot > 0
-            && tot <= MAX_AUDIO_BYTES as u64
+            && tot <= STREAM_REG_MAX_TOTAL_BYTES as u64
             && entry.segments.len() == 1
             && entry.segments[0].0 == 0
             && entry.segments[0].1.len() as u64 == tot
         {
             let full = entry.segments[0].1.clone();
             if is_valid_audio_payload(&full) {
-                guard.remove(track_id);
-                return Some(full);
+                Some(full)
+            } else {
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if promotion.is_some() {
+        guard.remove(track_id);
+        return promotion;
     }
+    prune_remote_byte_cache(&mut guard, Some(track_id), now);
     None
 }
 
@@ -255,11 +323,11 @@ async fn pace_remote_upstream_if_needed(
     const INITIAL_FAST_BUFFER_BYTES: u64 = 262_144;
     const SEEK_BURST_BYTES: u64 = 262_144;
     const BASE_WINDOW_BYTES: u64 = 131_072;
-    const BASE_STEADY_INTERVAL_MS: u64 = 2_200;
+    const BASE_STEADY_INTERVAL_MS: u64 = 4_200;
     let steady_interval_ms = (window_bytes
         .saturating_mul(BASE_STEADY_INTERVAL_MS)
         / BASE_WINDOW_BYTES)
-        .clamp(350, 2_600);
+        .clamp(500, 4_800);
 
     let wait_ms = {
         let cache = REMOTE_BYTE_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
@@ -672,8 +740,8 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(4))
-        .pool_idle_timeout(Duration::from_secs(25))
-        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36");
     if timeout_secs > 0 {
         builder = builder.timeout(Duration::from_secs(timeout_secs));
@@ -695,13 +763,16 @@ async fn get_cached_standard_client(timeout_secs: u64) -> Result<reqwest::Client
 
     let client = build_http_client(timeout_secs)?;
     let mut guard = cache.write().await;
-    if guard.len() >= 16 {
+    guard.retain(|_, (_, ts)| now.saturating_sub(*ts) < 180_000);
+    while guard.len() >= 5 {
         let oldest_key = guard
             .iter()
             .min_by_key(|(_, (_, created_ms))| *created_ms)
             .map(|(k, _)| *k);
         if let Some(ok) = oldest_key {
             guard.remove(&ok);
+        } else {
+            break;
         }
     }
     guard.insert(timeout_secs, (client.clone(), now_millis()));
@@ -763,8 +834,8 @@ fn build_http1_ipv4_client(timeout_secs: u64) -> Result<reqwest::Client, String>
         .connect_timeout(Duration::from_secs(4))
         .http1_only()
         .local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-        .pool_idle_timeout(Duration::from_secs(25))
-        .pool_max_idle_per_host(12)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36");
     if timeout_secs > 0 {
         builder = builder.timeout(Duration::from_secs(timeout_secs));
@@ -786,27 +857,38 @@ async fn get_cached_http1_ipv4_client(timeout_secs: u64) -> Result<reqwest::Clie
 
     let client = build_http1_ipv4_client(timeout_secs)?;
     let mut guard = cache.write().await;
-    if guard.len() >= 16 {
+    guard.retain(|_, (_, ts)| now.saturating_sub(*ts) < 180_000);
+    while guard.len() >= 4 {
         let oldest_key = guard
             .iter()
             .min_by_key(|(_, (_, created_ms))| *created_ms)
             .map(|(k, _)| *k);
         if let Some(ok) = oldest_key {
             guard.remove(&ok);
+        } else {
+            break;
         }
     }
     guard.insert(timeout_secs, (client.clone(), now_millis()));
     Ok(client)
 }
 
+static BINARY_DOWNLOAD_CLIENT_CELL: OnceLock<reqwest::Client> = OnceLock::new();
+
 fn build_binary_download_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    if let Some(cached) = BINARY_DOWNLOAD_CLIENT_CELL.get() {
+        return Ok(cached.clone());
+    }
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(180))
-        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(2)
         .user_agent("LunaMusic/1.0")
         .build()
-        .map_err(|e| format!("HTTP client error: {e}"))
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let _ = BINARY_DOWNLOAD_CLIENT_CELL.set(client.clone());
+    Ok(client)
 }
 
 fn is_disallowed_ip(ip: IpAddr) -> bool {
@@ -4257,7 +4339,7 @@ pub async fn vault_http_request(
         _ => return Err(format!("Unsupported HTTP method: {verb}")),
     };
 
-    let client = build_http_client(timeout_secs.unwrap_or(25).clamp(5, 90))?;
+    let client = get_cached_standard_client(timeout_secs.unwrap_or(25).clamp(5, 90)).await?;
     let mut builder = client.request(req_method, parsed);
 
     if let Some(hdrs) = headers {
@@ -4331,7 +4413,7 @@ pub async fn vault_download_and_store_audio(
     stream_url: String,
 ) -> Result<u64, String> {
     let id = validate_id(&track_id)?;
-    let client = build_http_client(120)?;
+    let client = get_cached_standard_client(120).await?;
     let (bytes, mime) = download_audio_url(&client, &stream_url, true, None, None).await?;
     save_encrypted_audio_files(id, &bytes, &mime)
 }
@@ -4560,7 +4642,12 @@ async fn download_audio_bytes_for_yt_id(
             CachedStreamEntry::Remote { sources, provider, created_ms, .. }
                 if !sources.is_empty() && now.saturating_sub(created_ms) < 5 * 60 * 1000 =>
             {
-                let racers: Vec<RaceCandidate> = sources
+                let rotated: Vec<LocalStreamSource> = if sources.len() > 1 {
+                    sources.iter().skip(1).chain(sources.iter().take(1)).cloned().collect()
+                } else {
+                    sources
+                };
+                let racers: Vec<RaceCandidate> = rotated
                     .into_iter()
                     .take(3)
                     .map(|s| RaceCandidate {
@@ -4589,12 +4676,12 @@ async fn download_audio_bytes_for_yt_id(
     // 2. Streaming Wave 1: spawn download immediately on the FIRST winning Innertube/Piped candidate (zero waiting for slowest nodes)
     let api_key = fetch_innertube_api_key(api_client, source_id).await;
     let profiles = ordered_innertube_profiles().await;
-    let wave1_len = profiles.len().min(5);
+    let wave1_len = profiles.len().min(3);
     let (wave1, rest_profiles) = profiles.split_at(wave1_len);
     let in_it_cooldown = is_innertube_bot_cooldown_active();
 
     let (cand_tx, mut cand_rx) =
-        tokio::sync::mpsc::channel::<Result<RaceCandidate, (bool, String)>>(12);
+        tokio::sync::mpsc::channel::<Result<RaceCandidate, (bool, String)>>(8);
     let mut resolver_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     if !in_it_cooldown && !api_key.is_empty() {
@@ -4637,7 +4724,7 @@ async fn download_audio_bytes_for_yt_id(
 
     if !skip_mirrors_flag {
         if let Ok(mirror_client) = get_cached_standard_client(4).await {
-            for node in piped_nodes_for_preset(preset_val).into_iter().take(4) {
+            for node in piped_nodes_for_preset(preset_val).into_iter().take(2) {
                 let mc = mirror_client.clone();
                 let tid = source_id.to_string();
                 let q = quality_val.to_string();
@@ -5098,28 +5185,99 @@ async fn upsert_stream_registry_with_quality(
     entry: CachedStreamEntry,
     quality: Option<&str>,
 ) {
+    // Skip caching huge Bytes blobs > 36 MB so Rust never holds oversized buffers indefinitely
+    let entry_to_store = match &entry {
+        CachedStreamEntry::Bytes { data, .. } if data.len() > STREAM_REG_MAX_TOTAL_BYTES => return,
+        _ => entry,
+    };
+
     let reg = LOCAL_STREAM_REGISTRY.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
-    let mut evicted_key: Option<String> = None;
+    let mut evicted_keys: Vec<String> = Vec::new();
+    let now = now_millis();
     {
         let mut guard = reg.write().await;
-        if guard.len() >= 24 && !guard.contains_key(track_id) {
-            let oldest_key = guard
-                .iter()
-                .min_by_key(|(_, v)| match v {
-                    CachedStreamEntry::Bytes { created_ms, .. } => *created_ms,
-                    CachedStreamEntry::Remote { created_ms, .. } => *created_ms,
-                })
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest_key {
-                guard.remove(&k);
-                evicted_key = Some(k);
-            }
+
+        // 1. Purge expired entries
+        let expired: Vec<String> = guard
+            .iter()
+            .filter_map(|(k, v)| {
+                if k == track_id {
+                    return None;
+                }
+                let expired = match v {
+                    CachedStreamEntry::Bytes { created_ms, .. } => {
+                        now.saturating_sub(*created_ms) > 15 * 60 * 1000
+                    }
+                    CachedStreamEntry::Remote { created_ms, .. } => {
+                        now.saturating_sub(*created_ms) > 20 * 60 * 1000
+                    }
+                };
+                if expired {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in expired {
+            guard.remove(&k);
+            evicted_keys.push(k);
         }
-        guard.insert(track_id.to_string(), entry);
+
+        guard.insert(track_id.to_string(), entry_to_store);
+
+        // 2. Enforce strict count & global byte budget on CachedStreamEntry::Bytes
+        loop {
+            let mut bytes_entries: Vec<(String, u64, usize)> = guard
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    CachedStreamEntry::Bytes { data, created_ms, .. } => {
+                        Some((k.clone(), *created_ms, data.len()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let total_bytes: usize = bytes_entries.iter().map(|(_, _, sz)| *sz).sum();
+            if bytes_entries.len() <= STREAM_REG_MAX_BYTES_ENTRIES
+                && total_bytes <= STREAM_REG_MAX_TOTAL_BYTES
+            {
+                break;
+            }
+            bytes_entries.sort_by_key(|(_, ts, _)| *ts);
+            let victim = bytes_entries
+                .into_iter()
+                .find(|(k, _, _)| k != track_id)
+                .map(|(k, _, _)| k);
+            let Some(k) = victim else { break };
+            guard.remove(&k);
+            evicted_keys.push(k);
+        }
+
+        // 3. Enforce cap on CachedStreamEntry::Remote entries
+        loop {
+            let mut remote_entries: Vec<(String, u64)> = guard
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    CachedStreamEntry::Remote { created_ms, .. } => Some((k.clone(), *created_ms)),
+                    _ => None,
+                })
+                .collect();
+            if remote_entries.len() <= STREAM_REG_MAX_REMOTE_ENTRIES {
+                break;
+            }
+            remote_entries.sort_by_key(|(_, ts)| *ts);
+            let victim = remote_entries
+                .into_iter()
+                .find(|(k, _)| k != track_id)
+                .map(|(k, _)| k);
+            let Some(k) = victim else { break };
+            guard.remove(&k);
+            evicted_keys.push(k);
+        }
     }
     let qmap = LOCAL_STREAM_QUALITY_MAP.get_or_init(|| tokio::sync::RwLock::new(HashMap::new()));
     let mut qguard = qmap.write().await;
-    if let Some(k) = evicted_key {
+    for k in evicted_keys {
         qguard.remove(&k);
     }
     if let Some(q) = quality {
@@ -6937,60 +7095,210 @@ async fn resolve_stream_info_internal(
         &[]
     };
 
-    // 4. Staggered race: top 1 preferred Innertube client launches at 0ms; backup Innertube at 650ms; mirrors at 1500ms
-    let it_count = it_profiles.len();
-    let total_tasks = it_count + piped_nodes.len() + inv_nodes.len() + usize::from(allow_download_rescue);
-    let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
-        Result<(CachedStreamEntry, String, String), (bool, String)>,
-    >(total_tasks.max(4));
-    let mut race_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total_tasks);
-    let stagger_ms: u64 = if force_fb || in_it_cooldown || it_count == 0 {
-        0
-    } else {
-        1500
-    };
+    // 4. Staged race: run top primary Innertube profile first (1 task); only spawn fallback wave/mirrors/yt-dlp if primary misses or fails
+    let mut errs: Vec<String> = Vec::new();
+    let mut it_bot_errs: usize = 0;
+    let mut winner: Option<(CachedStreamEntry, String, String)> = None;
+    let mut superseded = false;
+    let mut it_count: usize = 0;
 
-    for (idx, profile) in it_profiles.into_iter().enumerate() {
-        let ac = api_client.clone();
-        let pc = probe_client.clone();
-        let key = api_key.clone();
-        let tid = sid_owned.clone();
-        let q = quality_val.clone();
-        let tx_c = race_tx.clone();
-        let delay = if idx < wave1_len {
-            0
-        } else if !force_fb && idx == wave1_len {
-            650
-        } else {
-            stagger_ms
-        };
-        race_handles.push(tokio::spawn(async move {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay)).await;
+    let mut remaining_it = it_profiles;
+    if !force_fb && !in_it_cooldown && wave1_len > 0 && remaining_it.len() >= wave1_len {
+        let wave1_profiles: Vec<InnertubeClientProfile> = remaining_it.drain(..wave1_len).collect();
+        it_count += wave1_profiles.len();
+        let (w1_tx, mut w1_rx) = tokio::sync::mpsc::channel::<
+            Result<(CachedStreamEntry, String, String), (bool, String)>,
+        >(wave1_profiles.len().max(1));
+        let mut w1_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(wave1_profiles.len());
+        for profile in wave1_profiles {
+            let ac = api_client.clone();
+            let pc = probe_client.clone();
+            let key = api_key.clone();
+            let tid = sid_owned.clone();
+            let q = quality_val.clone();
+            let tx_c = w1_tx.clone();
+            w1_handles.push(tokio::spawn(async move {
+                match fetch_innertube_player_candidates(&ac, &profile, &key, &tid, &q).await {
+                    Ok(cands) => {
+                        let group: Vec<LocalStreamSource> = cands
+                            .into_iter()
+                            .take(2)
+                            .map(|c| {
+                                let attach = validate_external_url(&c.url, false)
+                                    .map(|u| should_attach_web_origin(&u, None))
+                                    .unwrap_or(false);
+                                LocalStreamSource {
+                                    url: c.url,
+                                    mime_type: c.mime_type,
+                                    user_agent: Some(profile.user_agent.to_string()),
+                                    attach_web_origin: attach,
+                                    content_length: c.content_length,
+                                    allow_local: false,
+                                    prefetched_prefix: None,
+                                }
+                            })
+                            .collect();
+                        if let Some(ordered) = probe_first_valid_group(&pc, group).await {
+                            let mime = ordered[0].mime_type.clone();
+                            let provider = format!("innertube_{}", profile.id);
+                            let entry = CachedStreamEntry::Remote {
+                                sources: ordered,
+                                duration_seconds: 0,
+                                provider: provider.clone(),
+                                created_ms: now_millis(),
+                            };
+                            let _ = tx_c.send(Ok((entry, mime, provider))).await;
+                            return;
+                        }
+                        let _ = tx_c
+                            .send(Err((false, format!("{}: probe failed", profile.id))))
+                            .await;
+                    }
+                    Err(e) => {
+                        let is_bot = is_bot_check_error(&e);
+                        let _ = tx_c.send(Err((is_bot, e))).await;
+                    }
+                }
+            }));
+        }
+        drop(w1_tx);
+
+        let w1_deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+        loop {
+            if is_resolve_superseded(active_seq) {
+                superseded = true;
+                break;
             }
-            match fetch_innertube_player_candidates(&ac, &profile, &key, &tid, &q).await {
-                Ok(cands) => {
+            let now = tokio::time::Instant::now();
+            if now >= w1_deadline {
+                break;
+            }
+            let step = (now + Duration::from_millis(150)).min(w1_deadline);
+            match tokio::time::timeout_at(step, w1_rx.recv()).await {
+                Ok(Some(Ok((entry, mime, provider)))) => {
+                    winner = Some((entry, mime, provider));
+                    break;
+                }
+                Ok(Some(Err((is_it_bot, msg)))) => {
+                    if is_it_bot {
+                        it_bot_errs += 1;
+                    }
+                    errs.push(msg);
+                }
+                Ok(None) => break,
+                Err(_) => {}
+            }
+        }
+        for h in w1_handles {
+            h.abort();
+        }
+    }
+
+    let yt_setup_client = if allow_download_rescue && winner.is_none() && !superseded {
+        Some(build_binary_download_client()?)
+    } else {
+        None
+    };
+    let yt_ready = allow_download_rescue && winner.is_none() && !superseded && has_local_ytdlp_binary();
+
+    if winner.is_none() && !superseded {
+        let wave2_profiles: Vec<InnertubeClientProfile> = remaining_it.into_iter().take(2).collect();
+        it_count += wave2_profiles.len();
+        let total_tasks = wave2_profiles.len() + piped_nodes.len() + inv_nodes.len() + usize::from(yt_ready);
+        let (race_tx, mut race_rx) = tokio::sync::mpsc::channel::<
+            Result<(CachedStreamEntry, String, String), (bool, String)>,
+        >(total_tasks.max(2));
+        let mut race_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(total_tasks);
+        let mirror_stagger_ms: u64 = if force_fb || in_it_cooldown || wave2_profiles.is_empty() {
+            0
+        } else {
+            650
+        };
+
+        for profile in wave2_profiles {
+            let ac = api_client.clone();
+            let pc = probe_client.clone();
+            let key = api_key.clone();
+            let tid = sid_owned.clone();
+            let q = quality_val.clone();
+            let tx_c = race_tx.clone();
+            race_handles.push(tokio::spawn(async move {
+                match fetch_innertube_player_candidates(&ac, &profile, &key, &tid, &q).await {
+                    Ok(cands) => {
+                        let group: Vec<LocalStreamSource> = cands
+                            .into_iter()
+                            .take(2)
+                            .map(|c| {
+                                let attach = validate_external_url(&c.url, false)
+                                    .map(|u| should_attach_web_origin(&u, None))
+                                    .unwrap_or(false);
+                                LocalStreamSource {
+                                    url: c.url,
+                                    mime_type: c.mime_type,
+                                    user_agent: Some(profile.user_agent.to_string()),
+                                    attach_web_origin: attach,
+                                    content_length: c.content_length,
+                                    allow_local: false,
+                                    prefetched_prefix: None,
+                                }
+                            })
+                            .collect();
+                        if let Some(ordered) = probe_first_valid_group(&pc, group).await {
+                            let mime = ordered[0].mime_type.clone();
+                            let provider = format!("innertube_{}", profile.id);
+                            let entry = CachedStreamEntry::Remote {
+                                sources: ordered,
+                                duration_seconds: 0,
+                                provider: provider.clone(),
+                                created_ms: now_millis(),
+                            };
+                            let _ = tx_c.send(Ok((entry, mime, provider))).await;
+                            return;
+                        }
+                        let _ = tx_c
+                            .send(Err((false, format!("{}: probe failed", profile.id))))
+                            .await;
+                    }
+                    Err(e) => {
+                        let is_bot = is_bot_check_error(&e);
+                        let _ = tx_c.send(Err((is_bot, e))).await;
+                    }
+                }
+            }));
+        }
+
+        for node in piped_nodes.iter().copied() {
+            let mc = mirror_client.clone();
+            let pc = probe_client.clone();
+            let tid = sid_owned.clone();
+            let q = quality_val.clone();
+            let tx_c = race_tx.clone();
+            race_handles.push(tokio::spawn(async move {
+                if mirror_stagger_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(mirror_stagger_ms)).await;
+                }
+                if let Ok(Some((_, cands))) = tokio::time::timeout(
+                    Duration::from_millis(2200),
+                    probe_piped_node(&mc, node, &tid, &q),
+                )
+                .await
+                {
                     let group: Vec<LocalStreamSource> = cands
                         .into_iter()
                         .take(2)
-                        .map(|c| {
-                            let attach = validate_external_url(&c.url, false)
-                                .map(|u| should_attach_web_origin(&u, None))
-                                .unwrap_or(false);
-                            LocalStreamSource {
-                                url: c.url,
-                                mime_type: c.mime_type,
-                                user_agent: Some(profile.user_agent.to_string()),
-                                attach_web_origin: attach,
-                                content_length: c.content_length,
-                                allow_local: false,
-                                prefetched_prefix: None,
-                            }
+                        .map(|(u, m)| LocalStreamSource {
+                            url: u,
+                            mime_type: m,
+                            user_agent: None,
+                            attach_web_origin: false,
+                            content_length: None,
+                            allow_local: false,
+                            prefetched_prefix: None,
                         })
                         .collect();
                     if let Some(ordered) = probe_first_valid_group(&pc, group).await {
                         let mime = ordered[0].mime_type.clone();
-                        let provider = format!("innertube_{}", profile.id);
+                        let provider = node.to_string();
                         let entry = CachedStreamEntry::Remote {
                             sources: ordered,
                             duration_seconds: 0,
@@ -6998,37 +7306,37 @@ async fn resolve_stream_info_internal(
                             created_ms: now_millis(),
                         };
                         let _ = tx_c.send(Ok((entry, mime, provider))).await;
-                        return;
                     }
-                    let _ = tx_c
-                        .send(Err((false, format!("{}: probe failed", profile.id))))
-                        .await;
                 }
-                Err(e) => {
-                    let is_bot = is_bot_check_error(&e);
-                    let _ = tx_c.send(Err((is_bot, e))).await;
-                }
-            }
-        }));
-    }
+            }));
+        }
 
-    for node in piped_nodes.iter().copied() {
-        let mc = mirror_client.clone();
-        let pc = probe_client.clone();
-        let tid = sid_owned.clone();
-        let q = quality_val.clone();
-        let tx_c = race_tx.clone();
-        race_handles.push(tokio::spawn(async move {
-            if stagger_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
-            }
-            if let Ok(Some((_, cands))) = tokio::time::timeout(
-                Duration::from_millis(2200),
-                probe_piped_node(&mc, node, &tid, &q),
-            )
-            .await
-            {
-                let group: Vec<LocalStreamSource> = cands
+        for &inv_node in inv_nodes {
+            let mc = mirror_client.clone();
+            let pc = probe_client.clone();
+            let tid = sid_owned.clone();
+            let q = quality_val.clone();
+            let tx_c = race_tx.clone();
+            race_handles.push(tokio::spawn(async move {
+                if mirror_stagger_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(mirror_stagger_ms)).await;
+                }
+                let candidates = match tokio::time::timeout(
+                    Duration::from_millis(2200),
+                    probe_invidious_node(&mc, inv_node, &tid, &q),
+                )
+                .await
+                {
+                    Ok(Some((_, list))) => list,
+                    _ => {
+                        let inv_itag = if q == "saver" { "139" } else { "140" };
+                        vec![(
+                            format!("{inv_node}/latest_version?id={tid}&itag={inv_itag}&local=true"),
+                            "audio/mp4".to_string(),
+                        )]
+                    }
+                };
+                let group: Vec<LocalStreamSource> = candidates
                     .into_iter()
                     .take(2)
                     .map(|(u, m)| LocalStreamSource {
@@ -7043,7 +7351,7 @@ async fn resolve_stream_info_internal(
                     .collect();
                 if let Some(ordered) = probe_first_valid_group(&pc, group).await {
                     let mime = ordered[0].mime_type.clone();
-                    let provider = node.to_string();
+                    let provider = inv_node.to_string();
                     let entry = CachedStreamEntry::Remote {
                         sources: ordered,
                         duration_seconds: 0,
@@ -7052,172 +7360,101 @@ async fn resolve_stream_info_internal(
                     };
                     let _ = tx_c.send(Ok((entry, mime, provider))).await;
                 }
-            }
-        }));
-    }
+            }));
+        }
 
-    for &inv_node in inv_nodes {
-        let mc = mirror_client.clone();
-        let pc = probe_client.clone();
-        let tid = sid_owned.clone();
-        let q = quality_val.clone();
-        let tx_c = race_tx.clone();
-        race_handles.push(tokio::spawn(async move {
-            if stagger_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(stagger_ms)).await;
-            }
-            let candidates = match tokio::time::timeout(
-                Duration::from_millis(2200),
-                probe_invidious_node(&mc, inv_node, &tid, &q),
-            )
-            .await
-            {
-                Ok(Some((_, list))) => list,
-                _ => {
-                    let inv_itag = if q == "saver" { "139" } else { "140" };
-                    vec![(
-                        format!("{inv_node}/latest_version?id={tid}&itag={inv_itag}&local=true"),
-                        "audio/mp4".to_string(),
-                    )]
-                }
-            };
-            let group: Vec<LocalStreamSource> = candidates
-                .into_iter()
-                .take(2)
-                .map(|(u, m)| LocalStreamSource {
-                    url: u,
-                    mime_type: m,
-                    user_agent: None,
-                    attach_web_origin: false,
-                    content_length: None,
-                    allow_local: false,
-                    prefetched_prefix: None,
-                })
-                .collect();
-            if let Some(ordered) = probe_first_valid_group(&pc, group).await {
-                let mime = ordered[0].mime_type.clone();
-                let provider = inv_node.to_string();
-                let entry = CachedStreamEntry::Remote {
-                    sources: ordered,
-                    duration_seconds: 0,
-                    provider: provider.clone(),
-                    created_ms: now_millis(),
-                };
-                let _ = tx_c.send(Ok((entry, mime, provider))).await;
-            }
-        }));
-    }
-
-    let yt_setup_client = if allow_download_rescue {
-        Some(build_binary_download_client()?)
-    } else {
-        None
-    };
-    let yt_ready = allow_download_rescue && has_local_ytdlp_binary();
-    let yt_delay_ms = if force_fb || in_it_cooldown || it_count == 0 {
-        0
-    } else {
-        1500
-    };
-    let yt_handle = if yt_ready {
-        if let Some(ref setup_client_ref) = yt_setup_client {
-            let setup_c = setup_client_ref.clone();
-            let pc = probe_client.clone();
-            let tid = sid_owned.clone();
-            let q = quality_val.clone();
-            let tx_c = race_tx.clone();
-            Some(tokio::spawn(async move {
-                if yt_delay_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(yt_delay_ms)).await;
-                }
-                match try_ytdlp_stream_urls(&setup_c, &pc, &tid, &q, 0).await {
-                    Ok(sources) => {
-                        let mime = sources[0].mime_type.clone();
-                        let entry = CachedStreamEntry::Remote {
-                            sources,
-                            duration_seconds: 0,
-                            provider: "yt-dlp_url".to_string(),
-                            created_ms: now_millis(),
-                        };
-                        let _ = tx_c.send(Ok((entry, mime, "yt-dlp_url".to_string()))).await;
+        let yt_delay_ms = if force_fb || in_it_cooldown { 0 } else { 700 };
+        let yt_handle = if yt_ready {
+            if let Some(ref setup_client_ref) = yt_setup_client {
+                let setup_c = setup_client_ref.clone();
+                let pc = probe_client.clone();
+                let tid = sid_owned.clone();
+                let q = quality_val.clone();
+                let tx_c = race_tx.clone();
+                Some(tokio::spawn(async move {
+                    if yt_delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(yt_delay_ms)).await;
                     }
-                    Err(e) => {
-                        let _ = tx_c.send(Err((false, e))).await;
+                    match try_ytdlp_stream_urls(&setup_c, &pc, &tid, &q, 0).await {
+                        Ok(sources) => {
+                            let mime = sources[0].mime_type.clone();
+                            let entry = CachedStreamEntry::Remote {
+                                sources,
+                                duration_seconds: 0,
+                                provider: "yt-dlp_url".to_string(),
+                                created_ms: now_millis(),
+                            };
+                            let _ = tx_c.send(Ok((entry, mime, "yt-dlp_url".to_string()))).await;
+                        }
+                        Err(e) => {
+                            let _ = tx_c.send(Err((false, e))).await;
+                        }
                     }
-                }
-            }))
+                }))
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
-
-    drop(race_tx);
-
-    let mut errs: Vec<String> = Vec::new();
-    let mut it_bot_errs: usize = 0;
-    let mut winner: Option<(CachedStreamEntry, String, String)> = None;
-    let mut race_handles = race_handles;
-    let mut fast_aborted = false;
-    let mut superseded = false;
-    let race_start = tokio::time::Instant::now();
-    let fast_deadline = race_start + Duration::from_secs(if allow_download_rescue { 6 } else { 4 });
-    let yt_total_deadline = race_start
-        + Duration::from_secs(if yt_ready {
-            14
-        } else if allow_download_rescue {
-            6
-        } else {
-            4
-        });
-
-    loop {
-        if is_resolve_superseded(active_seq) {
-            superseded = true;
-            break;
-        }
-        let now = tokio::time::Instant::now();
-        if !fast_aborted && now >= fast_deadline {
-            fast_aborted = true;
-            for h in race_handles.drain(..) {
-                h.abort();
-            }
-        }
-        if now >= yt_total_deadline {
-            break;
-        }
-        let next_tick = (now + Duration::from_millis(250)).min(yt_total_deadline);
-        let step_deadline = if !fast_aborted {
-            next_tick.min(fast_deadline)
-        } else {
-            next_tick
         };
-        match tokio::time::timeout_at(step_deadline, race_rx.recv()).await {
-            Ok(Some(Ok((entry, mime, provider)))) => {
-                winner = Some((entry, mime, provider));
+
+        drop(race_tx);
+
+        let mut fast_aborted = false;
+        let race_start = tokio::time::Instant::now();
+        let fast_deadline = race_start + Duration::from_secs(if allow_download_rescue { 5 } else { 3 });
+        let yt_total_deadline = race_start
+            + Duration::from_secs(if yt_ready {
+                13
+            } else if allow_download_rescue {
+                5
+            } else {
+                3
+            });
+
+        loop {
+            if is_resolve_superseded(active_seq) {
+                superseded = true;
                 break;
             }
-            Ok(Some(Err((is_it_bot, msg)))) => {
-                if is_it_bot {
-                    it_bot_errs += 1;
+            let now = tokio::time::Instant::now();
+            if !fast_aborted && now >= fast_deadline {
+                fast_aborted = true;
+                for h in race_handles.drain(..) {
+                    h.abort();
                 }
-                errs.push(msg);
             }
-            Ok(None) => {
+            if now >= yt_total_deadline {
                 break;
             }
-            Err(_) => {
-                // Step tick elapsed; loop re-checks supersession & fast_deadline
+            let next_tick = (now + Duration::from_millis(200)).min(yt_total_deadline);
+            let step_deadline = if !fast_aborted {
+                next_tick.min(fast_deadline)
+            } else {
+                next_tick
+            };
+            match tokio::time::timeout_at(step_deadline, race_rx.recv()).await {
+                Ok(Some(Ok((entry, mime, provider)))) => {
+                    winner = Some((entry, mime, provider));
+                    break;
+                }
+                Ok(Some(Err((is_it_bot, msg)))) => {
+                    if is_it_bot {
+                        it_bot_errs += 1;
+                    }
+                    errs.push(msg);
+                }
+                Ok(None) => break,
+                Err(_) => {}
             }
         }
-    }
 
-    for h in race_handles {
-        h.abort();
-    }
-    if let Some(yh) = yt_handle {
-        yh.abort();
+        for h in race_handles {
+            h.abort();
+        }
+        if let Some(yh) = yt_handle {
+            yh.abort();
+        }
     }
 
     if superseded || is_resolve_superseded(active_seq) {
@@ -7642,6 +7879,142 @@ pub async fn vault_list_cached_tracks() -> Result<Vec<CachedTrackSummary>, Strin
     Ok(map.into_values().collect())
 }
 
+#[derive(Debug, Serialize)]
+pub struct CachedAssetInventory {
+    pub audio_ids: Vec<String>,
+    pub art_keys: Vec<String>,
+    pub artist_keys: Vec<String>,
+    pub lyrics_ids: Vec<String>,
+}
+
+#[tauri::command]
+pub async fn vault_get_cached_asset_inventory() -> Result<CachedAssetInventory, String> {
+    let mut audio_ids: HashSet<String> = HashSet::new();
+    let mut art_keys: HashSet<String> = HashSet::new();
+    let mut artist_keys: HashSet<String> = HashSet::new();
+    let mut lyrics_ids: HashSet<String> = HashSet::new();
+
+    if let Ok(audio_dir) = cache_sub_dir("audio") {
+        if let Ok(entries) = fs::read_dir(audio_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(id) = name.strip_prefix("track_").and_then(|s| s.strip_suffix(".enc")) {
+                        if validate_id(id).is_ok()
+                            && entry.metadata().map(|m| m.len()).unwrap_or(0) > NONCE_LEN as u64
+                        {
+                            audio_ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(legacy_dir) = legacy_vault_dir() {
+        if let Ok(entries) = fs::read_dir(legacy_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    let clean = name.strip_prefix("track_").unwrap_or(name);
+                    if let Some(id) = clean.strip_suffix(".enc") {
+                        if validate_id(id).is_ok() {
+                            audio_ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(art_dir) = cache_sub_dir("artwork") {
+        if let Ok(entries) = fs::read_dir(art_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(key) = name.strip_prefix("art_").and_then(|s| s.strip_suffix(".bin")) {
+                        if validate_id(key).is_ok()
+                            && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0
+                        {
+                            art_keys.insert(key.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(artists_dir) = cache_sub_dir("artists") {
+        if let Ok(entries) = fs::read_dir(artists_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(key) = name.strip_prefix("artist_").and_then(|s| s.strip_suffix(".bin")) {
+                        if validate_id(key).is_ok()
+                            && entry.metadata().map(|m| m.len()).unwrap_or(0) > 0
+                        {
+                            artist_keys.insert(key.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(lyrics_dir) = cache_sub_dir("lyrics") {
+        if let Ok(entries) = fs::read_dir(lyrics_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(id) = name.strip_prefix("lyrics_").and_then(|s| s.strip_suffix(".json")) {
+                        if validate_id(id).is_ok()
+                            && entry.metadata().map(|m| m.len()).unwrap_or(0) > 2
+                        {
+                            lyrics_ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(state_dir) = cache_sub_dir("state") {
+        if let Ok(entries) = fs::read_dir(state_dir) {
+            for entry in entries.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(rest) = name.strip_prefix("state_lyrics_v4_") {
+                        if let Some(no_ext) = rest.strip_suffix(".enc") {
+                            if let Some((_, id)) = no_ext.split_once('_') {
+                                if validate_id(id).is_ok() {
+                                    lyrics_ids.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(CachedAssetInventory {
+        audio_ids: audio_ids.into_iter().collect(),
+        art_keys: art_keys.into_iter().collect(),
+        artist_keys: artist_keys.into_iter().collect(),
+        lyrics_ids: lyrics_ids.into_iter().collect(),
+    })
+}
+
 #[tauri::command]
 pub async fn vault_remove_audio(track_id: String) -> Result<(), String> {
     let id = validate_id(&track_id)?;
@@ -7924,7 +8297,7 @@ pub async fn vault_cache_artwork(cache_key: String, url: String) -> Result<ReadA
         }
     }
 
-    let client = build_http_client(15)?;
+    let client = get_cached_standard_client(15).await?;
     match download_and_save_artwork(&client, &url, &bin_path, &mime_path).await {
         Ok(res) => Ok(res),
         Err(e) => {
@@ -7953,7 +8326,7 @@ pub async fn vault_fetch_artist_image(
     let bin_path = confined_path(&artists_dir, &format!("artist_{key}.bin"))?;
     let mime_path = confined_path(&artists_dir, &format!("artist_{key}.mime"))?;
 
-    let client = build_http_client(12)?;
+    let client = get_cached_standard_client(12).await?;
     let mut candidate_urls: Vec<String> = Vec::new();
 
     // 1. YouTube Music Innertube Artist Search (canonical verified artist portrait)
@@ -9065,7 +9438,7 @@ pub async fn vault_fetch_youtube_playlist(
         format!("VL{clean_id}")
     };
 
-    let client = build_http_client(18)?;
+    let client = get_cached_standard_client(18).await?;
 
     let mut title = String::new();
     let mut subtitle = String::new();
@@ -9474,7 +9847,7 @@ pub async fn vault_fetch_queue_suggestions(
         return Err("Invalid video ID".into());
     }
 
-    let client = build_http_client(12)?;
+    let client = get_cached_standard_client(12).await?;
     let mut seen: HashSet<String> = HashSet::new();
     seen.insert(clean_id.to_string());
     let mut tracks: Vec<PlaylistTrackResult> = Vec::new();
@@ -10455,7 +10828,7 @@ pub async fn vault_fetch_home_feed(
 
     {
         let mut guard = home_cache.write().await;
-        if guard.len() >= 12 {
+        if guard.len() >= 4 {
             if let Some(oldest) = guard
                 .iter()
                 .min_by_key(|(_, (_, ts))| *ts)
@@ -10677,7 +11050,7 @@ pub async fn vault_fetch_search(
         return Err("Search query must be between 1 and 160 characters".into());
     }
     let filter_val = filter.unwrap_or_else(|| "all".to_string());
-    let client = build_http_client(12)?;
+    let client = get_cached_standard_client(12).await?;
 
     let mut tracks: Vec<PlaylistTrackResult> = Vec::new();
     let playlists: Vec<HomePlaylistSummary>;
@@ -10762,7 +11135,7 @@ pub async fn vault_fetch_artist_details(
 
     let clean_name = clean_artist_lookup_name(&raw_name);
 
-    let client = build_http_client(12)?;
+    let client = get_cached_standard_client(12).await?;
 
     let mut channel_id = if raw_id.starts_with("UC") && raw_id.len() >= 12 {
         raw_id.clone()

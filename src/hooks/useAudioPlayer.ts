@@ -305,6 +305,7 @@ export function useAudioPlayer(
   const [repeat, setRepeat] = useState<'off' | 'all' | 'one'>('off');
   const [sleepTimerMode, setSleepTimerMode] = useState<SleepTimerMode>('off');
   const [sleepTimerRemainingSec, setSleepTimerRemainingSec] = useState<number | null>(null);
+  const [ytPollingActive] = useState(false);
 
   const sleepTimerModeRef = useRef<SleepTimerMode>('off');
   const sleepTimerEndAtRef = useRef<number | null>(null);
@@ -1395,7 +1396,7 @@ export function useAudioPlayer(
                 audioEl.buffered.length > 0
                   ? audioEl.buffered.end(audioEl.buffered.length - 1)
                   : 0;
-              if (nowBufferedEnd > baseBufferedEnd + 0.05) {
+              if (nowBufferedEnd > baseBufferedEnd + 0.01) {
                 // Slow network is still actively buffering bytes; wait instead of re-downloading
                 armHtml5Watchdog();
                 return;
@@ -1416,8 +1417,8 @@ export function useAudioPlayer(
             activeDeckRef.current === deckId &&
             !deck.audio.paused &&
             !deck.audio.error &&
-            deck.audio.readyState >= 3 &&
-            (deck.audio.currentTime || 0) > bestPos + 1.5
+            ((deck.audio.readyState >= 3 && (deck.audio.currentTime || 0) > bestPos + 1.5) ||
+              (deck.audio.readyState >= 2 && (deck.audio.currentTime || 0) > bestPos + 0.5))
           ) {
             return true;
           }
@@ -1686,7 +1687,10 @@ export function useAudioPlayer(
           }
 
           // Audio-only blob download rescue (never fall back to video embed)
-          if (!isTauriRuntime() && !ytState.blobTried && seq === playSeqRef.current) {
+          const currentActiveDeck = decksRef.current?.[activeDeckRef.current];
+          const needsBlobRescue =
+            !currentActiveDeck || Boolean(currentActiveDeck.audio.error) || currentActiveDeck.audio.readyState < 2;
+          if (!isTauriRuntime() && needsBlobRescue && !ytState.blobTried && seq === playSeqRef.current) {
             ytState.directTried = true;
             ytState.blobTried = true;
             const blobOk = await tryPlayBlobForId(track.id, true);
@@ -2558,7 +2562,7 @@ export function useAudioPlayer(
           if (audio.readyState < 3 && Math.abs((audio.currentTime || 0) - stallAt) < 0.15) {
             const nowBufferedEnd =
               audio.buffered.length > 0 ? audio.buffered.end(audio.buffered.length - 1) : 0;
-            if (nowBufferedEnd > baseBufferedEnd + 0.05) {
+            if (nowBufferedEnd > baseBufferedEnd + 0.01) {
               // Bytes are still actively arriving; avoid aborting and re-downloading the track
               armDeckStallWatchdog();
               return;
@@ -2756,9 +2760,33 @@ export function useAudioPlayer(
               'Offline audio could not be decoded. The download may be incomplete or damaged; please delete and redownload it in online mode.'
             );
           } else {
+            const errSeq = playSeqRef.current;
             void (async () => {
-              const recovered = await recoveryFnRef.current('html5');
-              if (!recovered && activeEngineRef.current === 'html5' && activeDeckRef.current === deckId) {
+              let recovered = await recoveryFnRef.current('html5');
+              if (
+                !recovered &&
+                !isOfflineRef.current &&
+                errSeq === playSeqRef.current &&
+                activeEngineRef.current === 'html5' &&
+                activeDeckRef.current === deckId
+              ) {
+                await new Promise((resolve) => window.setTimeout(resolve, 650));
+                if (
+                  !isOfflineRef.current &&
+                  errSeq === playSeqRef.current &&
+                  activeEngineRef.current === 'html5' &&
+                  activeDeckRef.current === deckId
+                ) {
+                  ytRecoveryStateRef.current.fallbackDirectTried = false;
+                  recovered = await recoveryFnRef.current('html5');
+                }
+              }
+              if (
+                !recovered &&
+                errSeq === playSeqRef.current &&
+                activeEngineRef.current === 'html5' &&
+                activeDeckRef.current === deckId
+              ) {
                 setIsBuffering(false);
                 setIsPlaying(false);
                 setPlaybackError(lastPlaybackErrorDetailRef.current || 'Audio stream failed to decode.');
@@ -2813,8 +2841,9 @@ export function useAudioPlayer(
     };
   }, [clearTransitionTimers]);
 
-  // Poll YouTube IFrame player progress + trigger preload & crossfade transition
+  // Poll YouTube IFrame player progress only when YouTube engine is active
   useEffect(() => {
+    if (!ytPollingActive) return;
     const interval = window.setInterval(() => {
       if (activeEngineRef.current === 'yt' && ytPlayerRef.current && ytReadyRef.current) {
         try {
@@ -2897,7 +2926,7 @@ export function useAudioPlayer(
       }
     }, 250);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [ytPollingActive]);
 
   const restoreTrack = useCallback(
     (track: Track, resumeSeconds: number = 0, restoredQueue?: Track[]) => {

@@ -24,7 +24,21 @@ interface CachedArtistEntry {
   authoritative: boolean;
 }
 
+const ARTIST_CACHE_MAX = 60;
 const artistCache = new Map<string, CachedArtistEntry>();
+
+function setArtistCache(key: string, entry: CachedArtistEntry): void {
+  if (!key) return;
+  if (artistCache.has(key)) {
+    artistCache.delete(key);
+  }
+  artistCache.set(key, entry);
+  while (artistCache.size > ARTIST_CACHE_MAX) {
+    const oldest = artistCache.keys().next().value;
+    if (!oldest) break;
+    artistCache.delete(oldest);
+  }
+}
 
 export function evictArtistAvatarCache(artistName: string): void {
   const clean = cleanArtistLookupName(artistName).toLowerCase();
@@ -89,7 +103,7 @@ export function ArtistAvatar({
 
     if (normalizedPreferred) {
       if (!usableExisting || usableExisting.url !== normalizedPreferred || !usableExisting.authoritative) {
-        artistCache.set(cacheIdentity, { url: normalizedPreferred, authoritative: true });
+        setArtistCache(cacheIdentity, { url: normalizedPreferred, authoritative: true });
       }
       setAvatarUrl(normalizedPreferred);
     } else if (usableExisting?.url && usableExisting.authoritative) {
@@ -130,7 +144,7 @@ export function ArtistAvatar({
           return;
         }
         const authoritative = data.authoritative !== false;
-        artistCache.set(cacheIdentity, { url: data.url, authoritative });
+        setArtistCache(cacheIdentity, { url: data.url, authoritative });
         setAvatarUrl(data.url);
         if (authoritative) {
           void saveCachedArtistImageUrl(cleanArtist, data.url);

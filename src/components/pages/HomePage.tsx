@@ -1,6 +1,5 @@
 import { Check, Heart, MoreVertical, Pause, Play, Plus, WifiOff } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo } from '../../lib/apiClient';
 import type {
   AppSettings,
   LikedTrackEntry,
@@ -179,8 +178,6 @@ export function HomePage({
   onOpenRemotePlaylist,
   onOpenAuth,
   monochromeArtwork,
-  audioQuality = 'balanced',
-  instancePreset = 'auto',
 }: HomePageProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -243,11 +240,6 @@ export function HomePage({
       >
         <button
           type="button"
-          onPointerDown={(e) => {
-            if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
-              prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
-            }
-          }}
           onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, queue))}
           className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer"
         >
@@ -489,11 +481,6 @@ export function HomePage({
                 <button
                   key={track.id}
                   type="button"
-                  onPointerDown={(e) => {
-                    if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
-                      prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }
-                  }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track, visibleForYou))}
                   className="group w-[197px] shrink-0 text-left p-1.5 rounded-lg hover:bg-[#1E1E1E] transition-colors cursor-pointer flex flex-col gap-1.5"
                 >

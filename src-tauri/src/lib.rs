@@ -39,6 +39,7 @@ pub fn run() {
             crypto_vault::vault_download_liked_audio,
             crypto_vault::vault_read_audio,
             crypto_vault::vault_list_cached_tracks,
+            crypto_vault::vault_get_cached_asset_inventory,
             crypto_vault::vault_remove_audio,
             crypto_vault::vault_remove_track_audio,
             crypto_vault::vault_remove_track_artwork,

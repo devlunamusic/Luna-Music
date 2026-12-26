@@ -26,8 +26,22 @@ const ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
 
 const ALL_LYRICS_PROVIDERS: LyricsProviderId[] = ['lrclib'];
 
+const ARTWORK_MEMORY_MAX = 36;
 const artworkDataUrlMemory = new Map<string, string>();
 const artworkInFlight = new Map<string, Promise<string | null>>();
+
+function setArtworkMemory(cacheKey: string, dataUrl: string): void {
+  if (!cacheKey || !dataUrl) return;
+  if (artworkDataUrlMemory.has(cacheKey)) {
+    artworkDataUrlMemory.delete(cacheKey);
+  }
+  artworkDataUrlMemory.set(cacheKey, dataUrl);
+  while (artworkDataUrlMemory.size > ARTWORK_MEMORY_MAX) {
+    const oldest = artworkDataUrlMemory.keys().next().value;
+    if (!oldest) break;
+    artworkDataUrlMemory.delete(oldest);
+  }
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -117,22 +131,44 @@ function idbDelete(db: IDBDatabase, store: string, key: string): Promise<void> {
   });
 }
 
-function idbGetAllEntries(
+function idbForEachCursor(
   db: IDBDatabase,
-  store: string
-): Promise<Array<{ key: string; value: unknown }>> {
+  store: string,
+  visitor: (key: string, value: unknown) => void
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(store, 'readonly');
     const os = tx.objectStore(store);
-    const out: Array<{ key: string; value: unknown }> = [];
     const req = os.openCursor();
     req.onsuccess = () => {
       const cursor = req.result;
       if (cursor) {
-        out.push({ key: String(cursor.key), value: cursor.value });
+        visitor(String(cursor.key), cursor.value);
         cursor.continue();
       } else {
-        resolve(out);
+        resolve();
+      }
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function idbForEachKeyCursor(
+  db: IDBDatabase,
+  store: string,
+  visitor: (key: string) => void
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, 'readonly');
+    const os = tx.objectStore(store);
+    const req = typeof os.openKeyCursor === 'function' ? os.openKeyCursor() : os.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        visitor(String(cursor.key));
+        cursor.continue();
+      } else {
+        resolve();
       }
     };
     req.onerror = () => reject(req.error);
@@ -506,31 +542,29 @@ export async function listCachedAudioTracks(): Promise<Map<string, CachedAudioEn
 
   const db = await openVaultDb();
   try {
-    const entries = await idbGetAllEntries(db, STORE_VAULT);
     const metaById = new Map<string, { track?: Track; cachedAt?: number }>();
-    for (const entry of entries) {
-      if (entry.key.startsWith('meta_')) {
-        const trackId = entry.key.slice('meta_'.length);
-        const raw = entry.value as { track?: Track; cachedAt?: number } | undefined;
+    await idbForEachCursor(db, STORE_VAULT, (key, value) => {
+      if (key.startsWith('meta_')) {
+        const trackId = key.slice('meta_'.length);
+        const raw = value as { track?: Track; cachedAt?: number } | undefined;
         if (raw?.track && typeof raw.track.id === 'string') {
           metaById.set(trackId, { track: raw.track, cachedAt: raw.cachedAt });
         }
-      }
-    }
-    for (const entry of entries) {
-      if (entry.key.startsWith('track_')) {
-        const trackId = entry.key.slice('track_'.length);
-        const rec = entry.value as EncryptedRecord | undefined;
+      } else if (key.startsWith('track_')) {
+        const trackId = key.slice('track_'.length);
+        const rec = value as EncryptedRecord | undefined;
         if (rec?.ciphertext) {
-          const meta = metaById.get(trackId);
           map.set(trackId, {
             encryptedBytes: rec.ciphertext.byteLength + (rec.iv?.byteLength || 12),
             mimeType: rec.mimeType || 'audio/mp4',
-            ...(meta?.track ? { track: meta.track } : {}),
-            ...(meta?.cachedAt ? { cachedAt: meta.cachedAt } : {}),
           });
         }
       }
+    });
+    for (const [trackId, entry] of map.entries()) {
+      const meta = metaById.get(trackId);
+      if (meta?.track) entry.track = meta.track;
+      if (meta?.cachedAt) entry.cachedAt = meta.cachedAt;
     }
   } finally {
     db.close();
@@ -861,7 +895,7 @@ export async function cacheArtworkUrl(
           url: cleanUrl,
         });
         const dataUrl = `data:${res.mime_type || 'image/jpeg'};base64,${res.base64}`;
-        artworkDataUrlMemory.set(cacheKey, dataUrl);
+        setArtworkMemory(cacheKey, dataUrl);
         return dataUrl;
       }
 
@@ -880,7 +914,7 @@ export async function cacheArtworkUrl(
         const b64 = bytesToBase64(buf);
         dataUrl = `data:${mimeType};base64,${b64}`;
       }
-      artworkDataUrlMemory.set(cacheKey, dataUrl);
+      setArtworkMemory(cacheKey, dataUrl);
 
       const db = await openVaultDb();
       try {
@@ -913,7 +947,7 @@ export async function readCachedArtworkUrl(cacheKeyRaw: string): Promise<string 
       });
       if (!res?.base64) return null;
       const dataUrl = `data:${res.mime_type || 'image/jpeg'};base64,${res.base64}`;
-      artworkDataUrlMemory.set(cacheKey, dataUrl);
+      setArtworkMemory(cacheKey, dataUrl);
       return dataUrl;
     } catch {
       return null;
@@ -941,7 +975,7 @@ export async function readCachedArtworkUrl(cacheKeyRaw: string): Promise<string 
           });
         }
       }
-      artworkDataUrlMemory.set(cacheKey, finalUrl);
+      setArtworkMemory(cacheKey, finalUrl);
       return finalUrl;
     }
     return null;
@@ -960,7 +994,7 @@ export async function saveCachedArtistImageUrl(
   const key = deriveArtistCacheKey(cleanArtist);
   if (!key || !imageUrl) return false;
   if (imageUrl.startsWith('data:')) {
-    artworkDataUrlMemory.set(key, imageUrl);
+    setArtworkMemory(key, imageUrl);
     return true;
   }
   const saved = await cacheArtworkUrl(key, imageUrl, forceRefresh);
@@ -1001,7 +1035,7 @@ export async function fetchAndCacheArtistImage(
       );
       if (!res?.base64) return null;
       const dataUrl = `data:${res.mime_type || 'image/jpeg'};base64,${res.base64}`;
-      artworkDataUrlMemory.set(key, dataUrl);
+      setArtworkMemory(key, dataUrl);
       return dataUrl;
     } catch {
       return null;
@@ -1145,15 +1179,14 @@ export async function getVaultStats(): Promise<VaultStats> {
 
   const db = await openVaultDb();
   try {
-    const entries = await idbGetAllEntries(db, STORE_VAULT);
     let cachedTracks = 0;
     let cachedArtwork = 0;
     let cachedLyrics = 0;
     let audioBytes = 0;
     let cacheBytes = 0;
     let totalBytes = 0;
-    for (const entry of entries) {
-      const rec = entry.value as EncryptedRecord | { dataUrl?: string } | undefined;
+    await idbForEachCursor(db, STORE_VAULT, (key, value) => {
+      const rec = value as EncryptedRecord | { dataUrl?: string } | undefined;
       let entrySize = 0;
       if (rec && 'ciphertext' in rec && rec.ciphertext) {
         entrySize = rec.ciphertext.byteLength + (rec.iv?.byteLength || 12);
@@ -1161,18 +1194,18 @@ export async function getVaultStats(): Promise<VaultStats> {
         entrySize = rec.dataUrl.length;
       }
       totalBytes += entrySize;
-      if (entry.key.startsWith('track_')) {
+      if (key.startsWith('track_')) {
         cachedTracks += 1;
         audioBytes += entrySize;
       } else {
         cacheBytes += entrySize;
-        if (entry.key.startsWith('art_')) {
+        if (key.startsWith('art_')) {
           cachedArtwork += 1;
-        } else if (entry.key.startsWith('state_lyrics_')) {
+        } else if (key.startsWith('state_lyrics_')) {
           cachedLyrics += 1;
         }
       }
-    }
+    });
     return {
       runtime: 'Browser WebCrypto Preview (Tauri Ready)',
       cipher: 'AES-256-GCM (96-bit CSPRNG IV + Track AAD)',
@@ -1691,103 +1724,67 @@ export async function getCachedAssetsForTracks(
   const result = new Map<string, TrackAssetCacheFlags>();
   if (tracks.length === 0) return result;
 
+  const audioIds = new Set<string>();
+  const artKeys = new Set<string>();
+  const artistKeys = new Set<string>();
+  const lyricsIds = new Set<string>();
+
   if (!isTauriRuntime()) {
     const db = await openVaultDb();
     try {
-      const entries = await idbGetAllEntries(db, STORE_VAULT);
-      const audioIds = new Set<string>();
-      const artKeys = new Set<string>();
-      const artistKeys = new Set<string>();
-      const lyricsIds = new Set<string>();
-
-      for (const entry of entries) {
-        if (entry.key.startsWith('track_')) {
-          const rec = entry.value as EncryptedRecord | undefined;
-          if (rec?.ciphertext) {
-            audioIds.add(entry.key.slice('track_'.length));
-          }
-        } else if (entry.key.startsWith('art_')) {
-          const rec = entry.value as { dataUrl?: string } | undefined;
-          if (rec?.dataUrl) {
-            artKeys.add(entry.key.slice('art_'.length));
-          }
-        } else if (entry.key.startsWith('artist_')) {
-          const rec = entry.value as { dataUrl?: string } | undefined;
-          if (rec?.dataUrl) {
-            artistKeys.add(entry.key.slice('artist_'.length));
-          }
-        } else if (entry.key.startsWith('state_lyrics_v4_')) {
-          const rec = entry.value as EncryptedRecord | undefined;
-          if (rec?.ciphertext) {
-            for (const prov of ALL_LYRICS_PROVIDERS) {
-              const prefix = `state_lyrics_v4_${prov}_`;
-              if (entry.key.startsWith(prefix)) {
-                lyricsIds.add(entry.key.slice(prefix.length));
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      for (const track of tracks) {
-        const { keys } = getTrackArtworkCandidates(track);
-        const hasArtwork = keys.some(
-          (k) => artKeys.has(k) || Boolean(artworkDataUrlMemory.get(k))
-        );
-        const cleanArtist = cleanArtistLookupName(track.artist);
-        const artistKey = deriveArtistCacheKey(cleanArtist);
-        const hasArtistImage = Boolean(
-          artistKey && (artistKeys.has(artistKey) || artworkDataUrlMemory.get(artistKey))
-        );
-        result.set(track.id, {
-          hasAudio: audioIds.has(track.id),
-          hasArtwork,
-          hasArtistImage,
-          hasLyrics: lyricsIds.has(track.id),
-        });
-      }
-      return result;
-    } finally {
-      db.close();
-    }
-  }
-
-  const audioMap = await listCachedAudioTracks();
-  const artistCheckCache = new Map<string, boolean>();
-  const batchSize = 10;
-  for (let i = 0; i < tracks.length; i += batchSize) {
-    const slice = tracks.slice(i, i + batchSize);
-    await Promise.all(
-      slice.map(async (track) => {
-        const hasAudio = audioMap.has(track.id);
-        const { keys } = getTrackArtworkCandidates(track);
-        let hasArtwork = keys.some((k) => Boolean(getArtworkFromMemory(k)));
-        if (!hasArtwork) {
-          for (const key of keys) {
-            if (await readCachedArtworkUrl(key)) {
-              hasArtwork = true;
+      await idbForEachKeyCursor(db, STORE_VAULT, (key) => {
+        if (key.startsWith('track_')) {
+          audioIds.add(key.slice('track_'.length));
+        } else if (key.startsWith('art_')) {
+          artKeys.add(key.slice('art_'.length));
+        } else if (key.startsWith('artist_')) {
+          artistKeys.add(key.slice('artist_'.length));
+        } else if (key.startsWith('state_lyrics_v4_')) {
+          for (const prov of ALL_LYRICS_PROVIDERS) {
+            const prefix = `state_lyrics_v4_${prov}_`;
+            if (key.startsWith(prefix)) {
+              lyricsIds.add(key.slice(prefix.length));
               break;
             }
           }
         }
-        const cleanArtist = cleanArtistLookupName(track.artist);
-        const artistKey = deriveArtistCacheKey(cleanArtist);
-        let hasArtistImage = false;
-        if (artistKey) {
-          if (artistCheckCache.has(artistKey)) {
-            hasArtistImage = Boolean(artistCheckCache.get(artistKey));
-          } else {
-            hasArtistImage = Boolean(
-              getArtworkFromMemory(artistKey) || (await readCachedArtworkUrl(artistKey))
-            );
-            artistCheckCache.set(artistKey, hasArtistImage);
-          }
-        }
-        const hasLyrics = Boolean(await loadCachedTrackLyrics(track.id, 'lrclib'));
-        result.set(track.id, { hasAudio, hasArtwork, hasArtistImage, hasLyrics });
-      })
+      });
+    } finally {
+      db.close();
+    }
+  } else {
+    try {
+      const inv = await invoke<{
+        audio_ids: string[];
+        art_keys: string[];
+        artist_keys: string[];
+        lyrics_ids: string[];
+      }>('vault_get_cached_asset_inventory');
+      for (const id of inv.audio_ids || []) audioIds.add(id);
+      for (const key of inv.art_keys || []) artKeys.add(key);
+      for (const key of inv.artist_keys || []) artistKeys.add(key);
+      for (const id of inv.lyrics_ids || []) lyricsIds.add(id);
+    } catch {
+      // Fallback: leave sets empty on transient vault read error
+    }
+  }
+
+  for (const track of tracks) {
+    const { keys } = getTrackArtworkCandidates(track);
+    const hasArtwork = keys.some(
+      (k) => artKeys.has(k) || Boolean(artworkDataUrlMemory.get(k))
     );
+    const cleanArtist = cleanArtistLookupName(track.artist);
+    const artistKey = deriveArtistCacheKey(cleanArtist);
+    const hasArtistImage = Boolean(
+      artistKey && (artistKeys.has(artistKey) || artworkDataUrlMemory.get(artistKey))
+    );
+    result.set(track.id, {
+      hasAudio: audioIds.has(track.id),
+      hasArtwork,
+      hasArtistImage,
+      hasLyrics: lyricsIds.has(track.id),
+    });
   }
 
   return result;

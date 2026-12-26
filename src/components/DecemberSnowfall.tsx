@@ -153,7 +153,7 @@ export function DecemberSnowfall() {
       const rect = canvas.getBoundingClientRect();
       const nextW = Math.max(1, Math.floor(rect.width));
       const nextH = Math.max(1, Math.floor(rect.height));
-      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const nextDpr = 1;
 
       if (nextW === width && nextH === height && nextDpr === dpr) return;
 
@@ -167,7 +167,7 @@ export function DecemberSnowfall() {
       canvas.height = Math.floor(height * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      const targetCount = Math.max(32, Math.min(64, Math.round((width * height) / 19000)));
+      const targetCount = Math.max(14, Math.min(30, Math.round((width * height) / 36000)));
       if (flakes.length === 0) {
         flakes = Array.from({ length: targetCount }, () => createFlake(true));
       } else {
@@ -240,13 +240,13 @@ export function DecemberSnowfall() {
           drawCrystal(ctx, f.x, f.y, f.radius, f.angle, alpha);
         } else if (f.kind === 'bokeh') {
           const glowRadius = f.radius * 2.1;
-          const grad = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, glowRadius);
-          grad.addColorStop(0, `rgba(244, 249, 255, ${alpha.toFixed(3)})`);
-          grad.addColorStop(0.55, `rgba(226, 240, 255, ${(alpha * 0.42).toFixed(3)})`);
-          grad.addColorStop(1, 'rgba(226, 240, 255, 0)');
-          ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.arc(f.x, f.y, glowRadius, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(226, 240, 255, ${(alpha * 0.28).toFixed(3)})`;
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(f.x, f.y, f.radius * 0.95, 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(244, 249, 255, ${(alpha * 0.85).toFixed(3)})`;
           ctx.fill();
         } else {
           ctx.beginPath();

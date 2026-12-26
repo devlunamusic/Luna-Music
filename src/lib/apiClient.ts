@@ -1381,7 +1381,7 @@ export async function getStreamInfo(
 
     const serverResult = await safeFetchJson<StreamInfoResult>(
       `/api/newpipe/streams/${encodeURIComponent(videoId)}?${streamParams.toString()}`,
-      { signal: AbortSignal.timeout(forceFallback ? 5000 : 4200) }
+      { signal: AbortSignal.timeout(forceFallback ? 8500 : 7000) }
     );
     if (serverResult.ok && serverResult.data) {
       if (serverResult.data.playbackMode === 'direct' && serverResult.data.streamProxyUrl) {

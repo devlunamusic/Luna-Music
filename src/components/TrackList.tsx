@@ -9,7 +9,6 @@ import {
   Upload,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo } from '../lib/apiClient';
 import type { AppSettings, LikedTrackEntry, Track, UserPlaylist } from '../types/music';
 import { formatBytes } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
@@ -44,8 +43,6 @@ export function TrackList({
   monochromeArtwork,
   onAttachOfflineAudio,
   showCacheColumn = false,
-  audioQuality = 'balanced',
-  instancePreset = 'auto',
 }: TrackListProps) {
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [addedFeedback, setAddedFeedback] = useState<string | null>(null);
@@ -117,11 +114,6 @@ export function TrackList({
               <div className="flex items-center justify-center">
                 <button
                   type="button"
-                  onPointerDown={(e) => {
-                    if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
-                      prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }
-                  }}
                   onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
                   aria-label={isCurrent && isPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
                   className="w-8 h-8 rounded flex items-center justify-center text-zinc-400 hover:text-white cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
@@ -144,11 +136,6 @@ export function TrackList({
               {/* Cover + Title + Artist */}
               <div
                 className="flex items-center gap-3 min-w-0 cursor-pointer"
-                onPointerDown={(e) => {
-                  if (e.pointerType === 'mouse' && e.button === 0 && !isCurrent) {
-                    prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                  }
-                }}
                 onClick={() => (isCurrent ? onTogglePlay() : onPlayTrack(track))}
               >
                 <ArtworkImage

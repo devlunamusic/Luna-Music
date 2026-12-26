@@ -1178,11 +1178,6 @@ function resolveAudioBitrateValue(rawBitrate: unknown, url: string, explicitItag
   return null;
 }
 
-const SERVER_AUDIO_BUFFER_CACHE = new Map<
-  string,
-  { buffer: Buffer; mimeType: string; expiresAt: number }
->();
-
 interface ServerRemoteByteCacheEntry {
   total: number | null;
   mimeType: string;
@@ -1194,14 +1189,78 @@ interface ServerRemoteByteCacheEntry {
 }
 
 const SERVER_REMOTE_BYTE_CACHE = new Map<string, ServerRemoteByteCacheEntry>();
+const SERVER_REMOTE_MAX_TRACKS = 3;
+const SERVER_REMOTE_MAX_TRACK_BYTES = 10 * 1024 * 1024;
+const SERVER_REMOTE_MAX_GLOBAL_BYTES = 20 * 1024 * 1024;
+const SERVER_REMOTE_TTL_MS = 12 * 60 * 1000;
+const SERVER_AUDIO_BUFFER_CACHE = new Map<
+  string,
+  { buffer: Buffer; mimeType: string; expiresAt: number }
+>();
+const SERVER_AUDIO_BUFFER_MAX_ENTRIES = 2;
+const SERVER_AUDIO_BUFFER_MAX_BYTES = 36 * 1024 * 1024;
+
+function entrySegmentsBytes(entry: ServerRemoteByteCacheEntry): number {
+  return entry.segments.reduce((acc, s) => acc + s.data.byteLength, 0);
+}
+
+function pruneServerRemoteByteCache(keepVideoId?: string) {
+  const now = Date.now();
+  for (const [k, v] of SERVER_REMOTE_BYTE_CACHE.entries()) {
+    if (v.expiresAt <= now) {
+      SERVER_REMOTE_BYTE_CACHE.delete(k);
+    }
+  }
+  while (SERVER_REMOTE_BYTE_CACHE.size > SERVER_REMOTE_MAX_TRACKS) {
+    let victim: string | null = null;
+    for (const k of SERVER_REMOTE_BYTE_CACHE.keys()) {
+      if (k !== keepVideoId) {
+        victim = k;
+        break;
+      }
+    }
+    if (!victim) break;
+    SERVER_REMOTE_BYTE_CACHE.delete(victim);
+  }
+  let globalBytes = 0;
+  for (const v of SERVER_REMOTE_BYTE_CACHE.values()) {
+    globalBytes += entrySegmentsBytes(v);
+  }
+  while (globalBytes > SERVER_REMOTE_MAX_GLOBAL_BYTES) {
+    let victimKey: string | null = null;
+    for (const k of SERVER_REMOTE_BYTE_CACHE.keys()) {
+      if (k !== keepVideoId) {
+        victimKey = k;
+        break;
+      }
+    }
+    if (!victimKey) {
+      const keepEntry = keepVideoId ? SERVER_REMOTE_BYTE_CACHE.get(keepVideoId) : undefined;
+      if (keepEntry && keepEntry.segments.length > 1) {
+        const dropped = keepEntry.segments.shift();
+        if (dropped) {
+          globalBytes -= dropped.data.byteLength;
+          continue;
+        }
+      }
+      break;
+    }
+    const v = SERVER_REMOTE_BYTE_CACHE.get(victimKey);
+    SERVER_REMOTE_BYTE_CACHE.delete(victimKey);
+    if (v) globalBytes -= entrySegmentsBytes(v);
+  }
+}
 
 function getOrCreateRemoteByteEntry(videoId: string): ServerRemoteByteCacheEntry {
+  pruneServerRemoteByteCache(videoId);
   const now = Date.now();
   const existing = SERVER_REMOTE_BYTE_CACHE.get(videoId);
   if (existing && existing.expiresAt > now) {
+    SERVER_REMOTE_BYTE_CACHE.delete(videoId);
+    SERVER_REMOTE_BYTE_CACHE.set(videoId, existing);
     return existing;
   }
-  if (SERVER_REMOTE_BYTE_CACHE.size >= 8) {
+  if (SERVER_REMOTE_BYTE_CACHE.size >= SERVER_REMOTE_MAX_TRACKS) {
     const oldest = SERVER_REMOTE_BYTE_CACHE.keys().next().value;
     if (oldest) SERVER_REMOTE_BYTE_CACHE.delete(oldest);
   }
@@ -1212,7 +1271,7 @@ function getOrCreateRemoteByteEntry(videoId: string): ServerRemoteByteCacheEntry
     lastUpstreamMs: 0,
     lastUpstreamEnd: 0,
     burstUntilByte: 262_144,
-    expiresAt: now + 15 * 60 * 1000,
+    expiresAt: now + SERVER_REMOTE_TTL_MS,
   };
   SERVER_REMOTE_BYTE_CACHE.set(videoId, created);
   return created;
@@ -1249,16 +1308,12 @@ function cacheServerRemoteChunk(
   start: number,
   chunk: Buffer
 ) {
-  if (chunk.byteLength === 0 || chunk.byteLength > 20 * 1024 * 1024) return;
+  if (chunk.byteLength === 0 || chunk.byteLength > SERVER_REMOTE_MAX_TRACK_BYTES) return;
   const entry = getOrCreateRemoteByteEntry(videoId);
   if (total && total > 0) entry.total = total;
   if (mimeType) entry.mimeType = mimeType;
-  entry.expiresAt = Date.now() + 15 * 60 * 1000;
+  entry.expiresAt = Date.now() + SERVER_REMOTE_TTL_MS;
 
-  let totalCached = entry.segments.reduce((acc, s) => acc + s.data.byteLength, 0);
-  if (totalCached + chunk.byteLength > 32 * 1024 * 1024) {
-    entry.segments = [];
-  }
   entry.segments.push({ start, data: Buffer.from(chunk) });
   entry.segments.sort((a, b) => a.start - b.start);
 
@@ -1276,19 +1331,33 @@ function cacheServerRemoteChunk(
   }
   entry.segments = merged;
 
+  while (entry.segments.length > 1 && entrySegmentsBytes(entry) > SERVER_REMOTE_MAX_TRACK_BYTES) {
+    const firstDist = Math.abs(entry.segments[0].start - start);
+    const lastDist = Math.abs(entry.segments[entry.segments.length - 1].start - start);
+    if (firstDist >= lastDist) {
+      entry.segments.shift();
+    } else {
+      entry.segments.pop();
+    }
+  }
+
   if (
     entry.total &&
     entry.total > 0 &&
-    entry.total <= 55 * 1024 * 1024 &&
+    entry.total <= SERVER_AUDIO_BUFFER_MAX_BYTES &&
     entry.segments.length === 1 &&
     entry.segments[0].start === 0 &&
     entry.segments[0].data.byteLength === entry.total
   ) {
     const fullBuf = entry.segments[0].data;
+    SERVER_REMOTE_BYTE_CACHE.delete(videoId);
     if (!hasMp4VideoTrackBuffer(fullBuf)) {
       cacheServerAudioBuffer(videoId, fullBuf, entry.mimeType);
     }
+    return;
   }
+
+  pruneServerRemoteByteCache(videoId);
 }
 
 async function paceServerStreamUpstream(
@@ -1301,10 +1370,10 @@ async function paceServerStreamUpstream(
   const INITIAL_FAST_BUFFER_BYTES = 262_144;
   const SEEK_BURST_BYTES = 262_144;
   const BASE_WINDOW_BYTES = 131_072;
-  const BASE_STEADY_INTERVAL_MS = 2_200;
+  const BASE_STEADY_INTERVAL_MS = 4_200;
   const steadyIntervalMs = Math.max(
-    350,
-    Math.min(2_600, Math.round((windowBytes * BASE_STEADY_INTERVAL_MS) / BASE_WINDOW_BYTES))
+    500,
+    Math.min(4_800, Math.round((windowBytes * BASE_STEADY_INTERVAL_MS) / BASE_WINDOW_BYTES))
   );
   const entry = getOrCreateRemoteByteEntry(videoId);
   const effectiveTotal = total ?? entry.total;
@@ -1361,14 +1430,34 @@ async function paceServerStreamUpstream(
 }
 
 function cacheServerAudioBuffer(videoId: string, buffer: Buffer, mimeType: string) {
-  if (SERVER_AUDIO_BUFFER_CACHE.size >= 6 && !SERVER_AUDIO_BUFFER_CACHE.has(videoId)) {
+  if (buffer.byteLength === 0 || buffer.byteLength > SERVER_AUDIO_BUFFER_MAX_BYTES) return;
+  const now = Date.now();
+  for (const [k, v] of SERVER_AUDIO_BUFFER_CACHE.entries()) {
+    if (v.expiresAt <= now) {
+      SERVER_AUDIO_BUFFER_CACHE.delete(k);
+    }
+  }
+  if (SERVER_AUDIO_BUFFER_CACHE.has(videoId)) {
+    SERVER_AUDIO_BUFFER_CACHE.delete(videoId);
+  }
+  let totalBytes = 0;
+  for (const v of SERVER_AUDIO_BUFFER_CACHE.values()) {
+    totalBytes += v.buffer.byteLength;
+  }
+  while (
+    SERVER_AUDIO_BUFFER_CACHE.size >= SERVER_AUDIO_BUFFER_MAX_ENTRIES ||
+    totalBytes + buffer.byteLength > SERVER_AUDIO_BUFFER_MAX_BYTES
+  ) {
     const oldestKey = SERVER_AUDIO_BUFFER_CACHE.keys().next().value;
-    if (oldestKey) SERVER_AUDIO_BUFFER_CACHE.delete(oldestKey);
+    if (!oldestKey) break;
+    const evicted = SERVER_AUDIO_BUFFER_CACHE.get(oldestKey);
+    SERVER_AUDIO_BUFFER_CACHE.delete(oldestKey);
+    if (evicted) totalBytes -= evicted.buffer.byteLength;
   }
   SERVER_AUDIO_BUFFER_CACHE.set(videoId, {
     buffer,
     mimeType,
-    expiresAt: Date.now() + 15 * 60 * 1000,
+    expiresAt: now + 15 * 60 * 1000,
   });
 }
 
@@ -3093,9 +3182,18 @@ async function createApp() {
       const isCompleteHome =
         batch > 1 ? payload.tracks.length > 0 : payload.tracks.length > 0 && payload.playlistRows.length > 0;
       if (isCompleteHome) {
+        const nowTs = Date.now();
+        for (const [k, v] of homeFeedCache.entries()) {
+          if (v.expiresAt <= nowTs) homeFeedCache.delete(k);
+        }
+        while (homeFeedCache.size >= 6) {
+          const oldest = homeFeedCache.keys().next().value;
+          if (!oldest) break;
+          homeFeedCache.delete(oldest);
+        }
         homeFeedCache.set(homeKey, {
           data: payload,
-          expiresAt: Date.now() + HOME_FEED_TTL_MS,
+          expiresAt: nowTs + HOME_FEED_TTL_MS,
         });
       }
       return payload;
@@ -4267,6 +4365,18 @@ async function createApp() {
   });
 
   const artistAvatarCache = new Map<string, string>();
+  const setArtistAvatarCache = (key: string, url: string) => {
+    if (artistAvatarCache.has(key)) {
+      artistAvatarCache.delete(key);
+    } else {
+      while (artistAvatarCache.size >= 150) {
+        const oldest = artistAvatarCache.keys().next().value;
+        if (!oldest) break;
+        artistAvatarCache.delete(oldest);
+      }
+    }
+    artistAvatarCache.set(key, url);
+  };
   let ytmArtistSearchBlockedUntil = 0;
   const YTM_ARTIST_SEARCH_COOLDOWN_MS = 5 * 60 * 1000;
 
@@ -4477,7 +4587,7 @@ async function createApp() {
     if (ytmBest?.thumbnail) {
       const finalUrl = cleanArtistAvatarUrl(ytmBest.thumbnail);
       if (finalUrl) {
-        artistAvatarCache.set(cacheKey, finalUrl);
+        setArtistAvatarCache(cacheKey, finalUrl);
         return res.json({ url: finalUrl, source: 'ytmusic_artist', authoritative: true });
       }
     }
@@ -4499,7 +4609,7 @@ async function createApp() {
           const rawUrl = best?.avatarUrl || best?.thumbnail;
           if (rawUrl && typeof rawUrl === 'string' && rawUrl.startsWith('http')) {
             const finalUrl = cleanArtistAvatarUrl(rawUrl);
-            artistAvatarCache.set(cacheKey, finalUrl);
+            setArtistAvatarCache(cacheKey, finalUrl);
             return res.json({ url: finalUrl, source: 'newpipe', provider: node.url, authoritative: true });
           }
         }
@@ -5037,7 +5147,7 @@ async function createApp() {
       const hasAuthoritativeAvatar = Boolean(thumbnail);
 
       if (hasAuthoritativeAvatar && portraitKey) {
-        artistAvatarCache.set(portraitKey, cleanArtistAvatarUrl(thumbnail));
+        setArtistAvatarCache(portraitKey, cleanArtistAvatarUrl(thumbnail));
       }
       if (!thumbnail && topTracks[0]?.thumbnail) {
         thumbnail = topTracks[0].thumbnail;
@@ -5295,7 +5405,9 @@ async function createApp() {
         const maxBytes =
           resp.status === 206
             ? Math.max(1, end - start + 1)
-            : 16 * 1024 * 1024;
+            : isDownloadMode
+              ? 16 * 1024 * 1024
+              : 10 * 1024 * 1024;
         const buf = await readResponseBytesCapped(resp, maxBytes);
         if (buf.byteLength === 0) return null;
         return {
@@ -5393,7 +5505,7 @@ async function createApp() {
               if (resProbe) {
                 activeIdx = i;
                 firstChunk = resProbe;
-                if (resProbe.rangeMeta) {
+                if (!isDownloadMode && resProbe.rangeMeta) {
                   cacheServerRemoteChunk(
                     videoId,
                     resProbe.rangeMeta.total,
@@ -5468,7 +5580,7 @@ async function createApp() {
               windows.push({ s: off, e: Math.min(off + CHUNK_BYTES - 1, finalEnd) });
             }
 
-            const CONCURRENCY = isDownloadMode ? 4 : 1;
+            const CONCURRENCY = isDownloadMode ? 2 : 1;
             const fetchedByIdx = new Map<number, Buffer | null>();
             let nextDispatch = 0;
             let nextFlush = 0;
@@ -5494,13 +5606,15 @@ async function createApp() {
                       fetched.buf.byteLength > expectedLen
                         ? fetched.buf.subarray(0, expectedLen)
                         : fetched.buf;
-                    cacheServerRemoteChunk(
-                      videoId,
-                      fetched.rangeMeta?.total ?? total,
-                      fetched.contentType || contentType,
-                      s,
-                      outBuf
-                    );
+                    if (!isDownloadMode) {
+                      cacheServerRemoteChunk(
+                        videoId,
+                        fetched.rangeMeta?.total ?? total,
+                        fetched.contentType || contentType,
+                        s,
+                        outBuf
+                      );
+                    }
                     return outBuf;
                   }
                 } catch {

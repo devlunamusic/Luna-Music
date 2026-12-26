@@ -1639,15 +1639,18 @@ export default function App() {
 
   useEffect(() => {
     if (!vaultReady || !downloadsLoadedRef.current) return;
-    const sanitized = downloadedEntries.map((e) => ({
-      ...e,
-      cachingAudio: false,
-      cachingArtwork: false,
-      cachingArtistImage: false,
-      cachingLyrics: false,
-      cacheStatus: e.cacheStatus === 'encrypting' ? (e.hasAudio ? 'audio_encrypted' : 'metadata_encrypted') : e.cacheStatus,
-    }));
-    void saveEncryptedState('download_entries_v1', sanitized);
+    const timer = window.setTimeout(() => {
+      const sanitized = downloadedEntries.map((e) => ({
+        ...e,
+        cachingAudio: false,
+        cachingArtwork: false,
+        cachingArtistImage: false,
+        cachingLyrics: false,
+        cacheStatus: e.cacheStatus === 'encrypting' ? (e.hasAudio ? 'audio_encrypted' : 'metadata_encrypted') : e.cacheStatus,
+      }));
+      void saveEncryptedState('download_entries_v1', sanitized);
+    }, 800);
+    return () => window.clearTimeout(timer);
   }, [downloadedEntries, vaultReady]);
 
   useEffect(() => {
@@ -1667,22 +1670,31 @@ export default function App() {
 
   useEffect(() => {
     if (loadedScope !== storageScope) return;
-    void saveEncryptedState(`recent_tracks_${storageScope}`, recentTracks);
     try {
       localStorage.setItem(`luna_has_jbi_${storageScope}`, recentTracks.length >= 10 ? '1' : '0');
     } catch {
       // ignore storage errors
     }
+    const timer = window.setTimeout(() => {
+      void saveEncryptedState(`recent_tracks_${storageScope}`, recentTracks);
+    }, 1000);
+    return () => window.clearTimeout(timer);
   }, [loadedScope, recentTracks, storageScope]);
 
   useEffect(() => {
     if (loadedScope !== storageScope) return;
-    void saveEncryptedState(`stream_stats_${storageScope}`, streamStats);
+    const timer = window.setTimeout(() => {
+      void saveEncryptedState(`stream_stats_${storageScope}`, streamStats);
+    }, 1000);
+    return () => window.clearTimeout(timer);
   }, [loadedScope, storageScope, streamStats]);
 
   useEffect(() => {
     if (loadedScope !== storageScope) return;
-    void saveEncryptedState(`recent_searches_${storageScope}`, recentSearches);
+    const timer = window.setTimeout(() => {
+      void saveEncryptedState(`recent_searches_${storageScope}`, recentSearches);
+    }, 1000);
+    return () => window.clearTimeout(timer);
   }, [loadedScope, recentSearches, storageScope]);
 
   // Instant 0ms restore of last listened track from localStorage snapshot on mount
@@ -2209,7 +2221,7 @@ export default function App() {
     [cloudUid, effectiveOffline, reportCloudError]
   );
 
-  // Accumulate elapsed seconds accurately while ignoring manual seeks
+  // Track active listen session transitions without running per-frame on timeupdate
   useEffect(() => {
     const curTrack = player.currentTrack;
     const session = listenSessionRef.current;
@@ -2217,17 +2229,28 @@ export default function App() {
       flushListenSession(2);
       session.track = null;
       session.lastTime = 0;
+      session.accumulatedSec = 0;
       return;
     }
     if (session.track?.id !== curTrack.id) {
       flushListenSession(2);
       session.track = curTrack;
-      session.lastTime = player.currentTime || 0;
+      session.lastTime = playerTimeRef.current || 0;
       session.accumulatedSec = 0;
+    }
+  }, [flushListenSession, player.currentTrack]);
+
+  // Accumulate elapsed seconds once per second while playing, ignoring seeks
+  useEffect(() => {
+    const session = listenSessionRef.current;
+    if (!player.isPlaying || !player.currentTrack) {
+      session.lastTime = playerTimeRef.current || 0;
+      flushListenSession(3);
       return;
     }
-    if (player.isPlaying) {
-      const nowTime = player.currentTime || 0;
+    session.lastTime = playerTimeRef.current || 0;
+    const timer = window.setInterval(() => {
+      const nowTime = playerTimeRef.current || 0;
       const diff = nowTime - session.lastTime;
       if (diff > 0 && diff <= 5) {
         session.accumulatedSec += diff;
@@ -2236,11 +2259,9 @@ export default function App() {
       if (session.accumulatedSec >= 30) {
         flushListenSession(30);
       }
-    } else {
-      session.lastTime = player.currentTime || 0;
-      flushListenSession(3);
-    }
-  }, [flushListenSession, player.currentTime, player.currentTrack, player.isPlaying]);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [flushListenSession, player.currentTrack, player.isPlaying]);
 
   useEffect(() => {
     if (profileOpen) {
@@ -2585,14 +2606,18 @@ export default function App() {
         return;
       }
 
-      const tasks: Promise<boolean>[] = [];
-      if (!hasAudio) tasks.push(cacheAudioOnlyToVault(track, showFailureNotice));
-      if (!hasArtwork) tasks.push(cacheArtworkOnlyToVault(track));
-      if (!hasArtistImage && canHaveArtistImage) tasks.push(cacheArtistImageOnlyToVault(track));
-      if (!hasLyrics) tasks.push(cacheLyricsOnlyToVault(track));
-      if (tasks.length === 0) return;
+      // Download primary audio first so metadata assets don't compete for HTTP sockets alongside active playback
+      if (!hasAudio) {
+        await cacheAudioOnlyToVault(track, showFailureNotice);
+      }
 
-      await Promise.all(tasks);
+      const metaTasks: Promise<boolean>[] = [];
+      if (!hasArtwork) metaTasks.push(cacheArtworkOnlyToVault(track));
+      if (!hasArtistImage && canHaveArtistImage) metaTasks.push(cacheArtistImageOnlyToVault(track));
+      if (!hasLyrics) metaTasks.push(cacheLyricsOnlyToVault(track));
+      if (metaTasks.length > 0) {
+        await Promise.all(metaTasks);
+      }
     },
     [
       cacheArtistImageOnlyToVault,

@@ -1,6 +1,6 @@
 import { Check, Heart, Loader2, MoreVertical, Play, Plus, Search, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { prewarmStreamInfo, searchMusic } from '../lib/apiClient';
+import { searchMusic } from '../lib/apiClient';
 import type { AppSettings, ArtistSummary, LikedTrackEntry, PlaylistSummary, Track, UserPlaylist } from '../types/music';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtworkImage } from './ArtworkImage';
@@ -45,8 +45,6 @@ export function SearchOverlay({
   monochromeArtwork,
   isLoggedIn = true,
   onOpenAuth,
-  audioQuality = 'balanced',
-  instancePreset = 'auto',
 }: SearchOverlayProps) {
   const [query, setQuery] = useState('');
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -244,11 +242,6 @@ export function SearchOverlay({
               >
                 <button
                   type="button"
-                  onPointerDown={(e) => {
-                    if (e.pointerType === 'mouse' && e.button === 0) {
-                      prewarmStreamInfo(track.id, instancePreset, audioQuality, { title: track.title, artist: track.artist, isAudio: track.isAudio });
-                    }
-                  }}
                   onClick={() => {
                     onAddRecentSearch(track);
                     onPlayTrack(track, [track], { suggestQueue: true });
