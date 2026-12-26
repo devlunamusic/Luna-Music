@@ -462,10 +462,14 @@ fn pick_best_ytm_artist<'a>(
     target_name: &str,
 ) -> Option<&'a ArtistSummaryResult> {
     let target_lower = strip_topic_suffix(target_name).to_ascii_lowercase();
+    let compact_target: String = target_lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
     artists
         .iter()
         .enumerate()
-        .min_by_key(|(idx, a)| {
+        .filter_map(|(idx, a)| {
             let is_profile = a
                 .subscriber_text
                 .as_deref()
@@ -474,11 +478,36 @@ fn pick_best_ytm_artist<'a>(
                 .to_ascii_lowercase()
                 .starts_with("profile");
             let name_lower = strip_topic_suffix(&a.name).to_ascii_lowercase();
-            let not_exact = target_lower.is_empty() || name_lower != target_lower;
-            let no_thumb = a.thumbnail.trim().is_empty();
-            (is_profile, not_exact, no_thumb, *idx)
+            let compact_name: String = name_lower
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            let mut score: i32 = if !target_lower.is_empty() && name_lower == target_lower {
+                1000
+            } else if !compact_target.is_empty() && compact_name == compact_target {
+                900
+            } else if !target_lower.is_empty() && name_lower.starts_with(&format!("{target_lower} ")) {
+                450
+            } else if target_lower.len() >= 3 && name_lower.contains(&target_lower) {
+                250
+            } else if target_lower.is_empty() {
+                100
+            } else {
+                return None;
+            };
+            if is_profile {
+                score -= 400;
+            }
+            if !a.thumbnail.trim().is_empty() {
+                score += 80;
+            }
+            if !target_lower.is_empty() && score < 200 {
+                return None;
+            }
+            Some((score, idx, a))
         })
-        .map(|(_, a)| a)
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
+        .map(|(_, _, a)| a)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -8337,9 +8366,13 @@ pub async fn vault_fetch_artist_image(
         }
     }
 
-    // 2. Fallback: Public Piped channel search with ?host= unwrapping
+    // 2. Fallback: Public Piped channel search with scored matching and ?host= unwrapping
     if candidate_urls.is_empty() {
         let target_lower = clean_artist.to_ascii_lowercase();
+        let compact_target: String = target_lower
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
         for node in [
             "https://api.piped.private.coffee",
             "https://pipedapi.adminforge.de",
@@ -8360,29 +8393,63 @@ pub async fn vault_fetch_artist_image(
                             if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
                                 let best_item = items
                                     .iter()
-                                    .find(|it| {
-                                        it.get("name")
+                                    .filter_map(|it| {
+                                        let raw_url = it
+                                            .get("avatarUrl")
+                                            .or_else(|| it.get("thumbnail"))
                                             .and_then(|v| v.as_str())
-                                            .map(|n| strip_topic_suffix(n).to_ascii_lowercase() == target_lower)
-                                            .unwrap_or(false)
+                                            .unwrap_or("");
+                                        if !raw_url.starts_with("http") {
+                                            return None;
+                                        }
+                                        let raw_name = it
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("")
+                                            .trim();
+                                        let is_topic = raw_name.ends_with("- Topic")
+                                            || raw_name.ends_with("– Topic")
+                                            || raw_name.ends_with("— Topic");
+                                        let name_lower = strip_topic_suffix(raw_name).to_ascii_lowercase();
+                                        let is_vevo = name_lower.ends_with("vevo");
+                                        let compact_name: String = name_lower
+                                            .chars()
+                                            .filter(|c| c.is_ascii_alphanumeric())
+                                            .collect();
+                                        let mut score: f64 = if !target_lower.is_empty() && name_lower == target_lower {
+                                            1000.0
+                                        } else if !compact_target.is_empty() && compact_name == compact_target {
+                                            880.0
+                                        } else if !compact_target.is_empty() && compact_name == format!("{compact_target}vevo") {
+                                            700.0
+                                        } else if !compact_target.is_empty() && compact_name == format!("{compact_target}official") {
+                                            650.0
+                                        } else {
+                                            return None;
+                                        };
+                                        if it.get("verified").and_then(|v| v.as_bool()).unwrap_or(false) {
+                                            score += 260.0;
+                                        }
+                                        if is_topic {
+                                            score -= 220.0;
+                                        }
+                                        if is_vevo {
+                                            score -= 120.0;
+                                        }
+                                        if let Some(subs) = it.get("subscribers").and_then(|v| v.as_f64()) {
+                                            if subs > 0.0 {
+                                                score += (subs.log10() * 45.0).min(350.0);
+                                            }
+                                        }
+                                        if score < 500.0 {
+                                            return None;
+                                        }
+                                        Some((score, raw_url))
                                     })
-                                    .or_else(|| {
-                                        items.iter().find(|it| {
-                                            it.get("verified")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(false)
-                                        })
-                                    })
-                                    .or_else(|| items.first());
-                                if let Some(first) = best_item {
-                                    if let Some(raw) = first
-                                        .get("avatarUrl")
-                                        .or_else(|| first.get("thumbnail"))
-                                        .and_then(|v| v.as_str())
-                                    {
-                                        candidate_urls.push(normalize_avatar_url(raw));
-                                        break;
-                                    }
+                                    .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+                                if let Some((_, raw)) = best_item {
+                                    candidate_urls.push(normalize_avatar_url(raw));
+                                    break;
                                 }
                             }
                         }
@@ -11234,14 +11301,18 @@ pub async fn vault_fetch_artist_details(
                 if !banner_art.is_empty() && banner_url.is_empty() {
                     *banner_url = banner_art;
                 }
-                let avatar_node = h
+                let explicit_avatar_node = h
                     .get("avatar")
-                    .or_else(|| h.get("foregroundThumbnail"))
-                    .or_else(|| h.get("thumbnail"))
-                    .or_else(|| h.get("banner"));
-                let avatar_art = pick_largest_thumb_from_node(avatar_node, None);
-                if !avatar_art.is_empty() && thumbnail.is_empty() {
-                    *thumbnail = normalize_avatar_url(&avatar_art);
+                    .or_else(|| h.get("foregroundThumbnail"));
+                let explicit_avatar_art = pick_largest_thumb_from_node(explicit_avatar_node, None);
+                if !explicit_avatar_art.is_empty() {
+                    *thumbnail = normalize_avatar_url(&explicit_avatar_art);
+                } else if thumbnail.is_empty() {
+                    let fallback_avatar_node = h.get("thumbnail").or_else(|| h.get("banner"));
+                    let avatar_art = pick_largest_thumb_from_node(fallback_avatar_node, None);
+                    if !avatar_art.is_empty() {
+                        *thumbnail = normalize_avatar_url(&avatar_art);
+                    }
                 }
                 let sub_btn = h
                     .get("subscriptionButton")

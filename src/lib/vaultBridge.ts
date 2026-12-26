@@ -24,9 +24,9 @@ const STORE_VAULT = 'vault';
 const MASTER_KEY_ID = 'aes256_gcm_master';
 const ID_RE = /^[a-zA-Z0-9_-]{1,100}$/;
 
-const ALL_LYRICS_PROVIDERS: LyricsProviderId[] = ['lrclib'];
+const ALL_LYRICS_PROVIDERS: LyricsProviderId[] = ['lrclib', 'musixmatch'];
 
-const ARTWORK_MEMORY_MAX = 36;
+const ARTWORK_MEMORY_MAX = 18;
 const artworkDataUrlMemory = new Map<string, string>();
 const artworkInFlight = new Map<string, Promise<string | null>>();
 
@@ -84,7 +84,7 @@ export function deriveArtworkCacheKey(src?: string): string | null {
 export function deriveArtistCacheKey(cleanArtist: string): string | null {
   const norm = cleanArtist.trim().toLowerCase();
   if (!norm) return null;
-  return `artist_v2_${fnv1aHex(norm)}`;
+  return `artist_v3_${fnv1aHex(norm)}`;
 }
 
 function openVaultDb(): Promise<IDBDatabase> {

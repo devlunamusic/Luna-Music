@@ -21,7 +21,7 @@
         "shadow": false,
         "resizable": true,
         "backgroundColor": "#000000",
-        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults"
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,ElasticOverscroll,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults,BackForwardCache,Translate,OptimizationHints,MediaRouter --js-flags=--max-old-space-size=256 --disk-cache-size=26214400 --media-cache-size=16777216 --disable-extensions --disable-component-update"
       }
     ],
     "security": {

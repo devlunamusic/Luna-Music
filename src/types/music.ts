@@ -54,7 +54,9 @@ export interface ArtistDetails {
   source?: string;
 }
 
-export type LyricsProviderId = 'lrclib';
+export type LyricsProviderId = 'lrclib' | 'musixmatch';
+export type LyricsFontId = 'outfit' | 'jakarta' | 'inter' | 'serif' | 'mono';
+export type LyricsFontSizeId = 'small' | 'medium' | 'large' | 'xlarge';
 
 export interface LyricsCandidate {
   id: number;
@@ -155,6 +157,12 @@ export interface AppSettings {
   showCachedInLibrary?: boolean;
   miniplayer?: boolean;
   fullplayer?: boolean;
+  simplifyMiniplayer?: boolean;
+  theme?: 'dark' | 'light';
+  lyricsProvider?: LyricsProviderId;
+  autoScrollLyrics?: boolean;
+  lyricsFont?: LyricsFontId;
+  lyricsFontSize?: LyricsFontSizeId;
 }
 
 export interface ApiStatus {

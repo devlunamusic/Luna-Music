@@ -4133,10 +4133,129 @@ async function createApp() {
     }
   });
 
+  let musixmatchTokenCache: { token: string; expiresAt: number } | null = null;
+  const MUSIXMATCH_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    Accept: 'application/json',
+  };
+
+  async function getMusixmatchUserToken(): Promise<string | null> {
+    if (musixmatchTokenCache && musixmatchTokenCache.expiresAt > Date.now()) {
+      return musixmatchTokenCache.token;
+    }
+    try {
+      const tokenUrl =
+        'https://apic-desktop.musixmatch.com/ws/1.1/token.get?user_language=en&app_id=web-desktop-app-v1.0';
+      const resp = await fetch(tokenUrl, {
+        headers: MUSIXMATCH_HEADERS,
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as {
+        message?: { header?: { status_code?: number }; body?: { user_token?: string } };
+      };
+      const status = data?.message?.header?.status_code;
+      const token = data?.message?.body?.user_token;
+      if (status === 200 && token && !token.includes('UpgradeOnly')) {
+        musixmatchTokenCache = {
+          token,
+          expiresAt: Date.now() + 25 * 60 * 1000,
+        };
+        return token;
+      }
+    } catch {
+      // ignore token error
+    }
+    return null;
+  }
+
+  async function fetchMusixmatchLyrics(
+    title: string,
+    artist: string,
+    durationSec: number
+  ): Promise<{
+    trackName: string;
+    artistName: string;
+    syncedLyrics: string | null;
+    plainLyrics: string | null;
+  } | null> {
+    const token = await getMusixmatchUserToken();
+    if (!token) return null;
+    const params = new URLSearchParams({
+      format: 'json',
+      namespace: 'lyrics_richsynched',
+      subtitle_format: 'lrc',
+      app_id: 'web-desktop-app-v1.0',
+      usertoken: token,
+      q_track: title,
+    });
+    if (artist) params.set('q_artist', artist);
+    if (durationSec > 5) params.set('q_duration', String(Math.round(durationSec)));
+
+    try {
+      const resp = await fetch(
+        `https://apic-desktop.musixmatch.com/ws/1.1/macro.subtitles.get?${params.toString()}`,
+        {
+          headers: MUSIXMATCH_HEADERS,
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as {
+        message?: {
+          header?: { status_code?: number };
+          body?: {
+            macro_calls?: {
+              'matcher.track.get'?: {
+                message?: { body?: { track?: { track_name?: string; artist_name?: string } } };
+              };
+              'track.subtitles.get'?: {
+                message?: {
+                  body?: {
+                    subtitle_list?: Array<{ subtitle?: { subtitle_body?: string } }>;
+                  };
+                };
+              };
+              'track.lyrics.get'?: {
+                message?: { body?: { lyrics?: { lyrics_body?: string } } };
+              };
+            };
+          };
+        };
+      };
+      if (json?.message?.header?.status_code === 401) {
+        musixmatchTokenCache = null;
+        return null;
+      }
+      const calls = json?.message?.body?.macro_calls;
+      const trackInfo = calls?.['matcher.track.get']?.message?.body?.track;
+      const syncedRaw =
+        calls?.['track.subtitles.get']?.message?.body?.subtitle_list?.[0]?.subtitle?.subtitle_body?.trim() ||
+        '';
+      const plainRaw =
+        calls?.['track.lyrics.get']?.message?.body?.lyrics?.lyrics_body
+          ?.replace(/\*{5,}[\s\S]*$/m, '')
+          .trim() || '';
+
+      if (!syncedRaw && !plainRaw) return null;
+      return {
+        trackName: trackInfo?.track_name || title,
+        artistName: trackInfo?.artist_name || artist,
+        syncedLyrics: syncedRaw || null,
+        plainLyrics: plainRaw || null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   app.get('/api/lyrics', async (req, res) => {
     const rawTitle = typeof req.query.title === 'string' ? req.query.title.trim() : '';
     const rawArtist = typeof req.query.artist === 'string' ? req.query.artist.trim() : '';
     const rawAlbum = typeof req.query.album === 'string' ? req.query.album.trim() : '';
+    const rawProvider =
+      typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : 'lrclib';
+    const preferredProvider = rawProvider === 'musixmatch' ? 'musixmatch' : 'lrclib';
     const durationNum = Number(req.query.duration || 0);
 
     if (!rawTitle || rawTitle.length > 200) {
@@ -4167,6 +4286,27 @@ async function createApp() {
     }
 
     try {
+      if (preferredProvider === 'musixmatch') {
+        const mxm = await fetchMusixmatchLyrics(cleanTitle, cleanArtist, durationNum);
+        if (mxm && (mxm.syncedLyrics || mxm.plainLyrics)) {
+          const candidate: LyricCandidateOut = {
+            id: 1,
+            trackName: mxm.trackName,
+            artistName: mxm.artistName || rawArtist,
+            syncedLyrics: mxm.syncedLyrics,
+            plainLyrics: mxm.plainLyrics,
+          };
+          return res.json({
+            provider: 'Musixmatch',
+            trackName: candidate.trackName,
+            artistName: candidate.artistName,
+            syncedLyrics: candidate.syncedLyrics,
+            plainLyrics: candidate.plainLyrics,
+            candidates: [candidate],
+          });
+        }
+      }
+
       const candidates: LyricCandidateOut[] = [];
       let nextId = 1;
 
@@ -4521,19 +4661,27 @@ async function createApp() {
       if (byId) return byId;
     }
     const targetKey = normalizeArtistMatchKey(targetName);
-    const ranked = [...artists].sort((a, b) => {
-      const aIsProfile = (a.subscriberText || '').toLowerCase().startsWith('profile');
-      const bIsProfile = (b.subscriberText || '').toLowerCase().startsWith('profile');
-      if (aIsProfile !== bIsProfile) return aIsProfile ? 1 : -1;
-      const aExact = Boolean(targetKey) && normalizeArtistMatchKey(a.name) === targetKey;
-      const bExact = Boolean(targetKey) && normalizeArtistMatchKey(b.name) === targetKey;
-      if (aExact !== bExact) return aExact ? -1 : 1;
-      const aHasThumb = Boolean(a.thumbnail);
-      const bHasThumb = Boolean(b.thumbnail);
-      if (aHasThumb !== bHasThumb) return aHasThumb ? -1 : 1;
-      return 0;
-    });
-    return ranked[0];
+    const compactTarget = targetKey.replace(/[^a-z0-9]/g, '');
+    const ranked = artists
+      .map((a, idx) => {
+        const isProfile = (a.subscriberText || '').toLowerCase().startsWith('profile');
+        const key = normalizeArtistMatchKey(a.name);
+        const compactKey = key.replace(/[^a-z0-9]/g, '');
+        if (!key) return { a, score: -1, idx };
+        let score = -1;
+        if (targetKey && key === targetKey) score = 1000;
+        else if (compactTarget && compactKey === compactTarget) score = 900;
+        else if (targetKey && key.startsWith(`${targetKey} `)) score = 450;
+        else if (targetKey && targetKey.length >= 3 && key.includes(targetKey)) score = 250;
+        else if (!targetKey) score = 100;
+        if (score < 0) return { a, score: -1, idx };
+        if (isProfile) score -= 400;
+        if (a.thumbnail) score += 80;
+        return { a, score, idx };
+      })
+      .filter((entry) => entry.score >= 200 || !targetKey)
+      .sort((x, y) => y.score - x.score || x.idx - y.idx);
+    return ranked[0]?.a;
   }
 
   async function searchYtmArtistsSafe(query: string): Promise<NormalizedArtist[]> {
@@ -4741,7 +4889,7 @@ async function createApp() {
         if (ytmBest) {
           channelId = ytmBest.id;
           resolvedName = stripTopicSuffix(ytmBest.name) || resolvedName;
-          thumbnail = ytmBest.thumbnail || thumbnail;
+          thumbnail = ytmBest.thumbnail ? cleanArtistAvatarUrl(ytmBest.thumbnail) : thumbnail;
           subscriberText = ytmBest.subscriberText || subscriberText;
         }
         if (npBest) {
@@ -4837,12 +4985,15 @@ async function createApp() {
           const desc = extractText(h.description).trim();
           if (desc && !description) description = desc;
           const banner = pickLargestThumbnail(h.thumbnail || h.banner || h.foregroundThumbnail || h.avatar);
-          const avatarPick = pickLargestThumbnail(h.avatar || h.foregroundThumbnail || h.thumbnail || h.banner);
+          const explicitAvatarPick = pickLargestThumbnail(h.avatar || h.foregroundThumbnail);
+          const fallbackAvatarPick = explicitAvatarPick || pickLargestThumbnail(h.thumbnail || h.banner);
           if (banner) {
             bannerUrl = bannerUrl || banner;
           }
-          if (avatarPick) {
-            thumbnail = thumbnail || cleanArtistAvatarUrl(avatarPick);
+          if (explicitAvatarPick) {
+            thumbnail = cleanArtistAvatarUrl(explicitAvatarPick);
+          } else if (fallbackAvatarPick && !thumbnail) {
+            thumbnail = cleanArtistAvatarUrl(fallbackAvatarPick);
           }
           const subBtn = (h.subscriptionButton as Record<string, unknown> | undefined)
             ?.subscribeButtonRenderer as Record<string, unknown> | undefined;

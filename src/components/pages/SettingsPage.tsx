@@ -4,7 +4,9 @@ import {
   Download,
   Info,
   Loader2,
+  Maximize2,
   Palette,
+  PanelBottom,
   Play,
   RefreshCw,
   RotateCcw,
@@ -23,11 +25,17 @@ import type {
   VaultStats,
 } from '../../types/music';
 import { formatBytes } from '../../utils/format';
+import {
+  LYRICS_FONT_OPTIONS,
+  LYRICS_FONT_SIZE_OPTIONS,
+} from '../../utils/lyricsStyle';
 
 export type SettingsSectionId =
   | 'account'
   | 'playback'
   | 'appearance'
+  | 'fullplayer'
+  | 'miniplayer'
   | 'storage'
   | 'about';
 
@@ -107,8 +115,22 @@ const NAV_GROUPS: NavGroup[] = [
         id: 'appearance',
         label: 'Appearance',
         keywords:
-          'appearance dark monochrome grayscale artwork cover miniplayer fullplayer visual',
+          'appearance theme light dark mode monochrome grayscale artwork cover visual',
         icon: Palette,
+      },
+      {
+        id: 'fullplayer',
+        label: 'Fullplayer',
+        keywords:
+          'fullplayer fullscreen lyrics provider lrclib musixmatch alignment center left right justify auto scroll font family typography size text small medium large xl serif mono outfit inter jakarta view',
+        icon: Maximize2,
+      },
+      {
+        id: 'miniplayer',
+        label: 'Miniplayer',
+        keywords:
+          'miniplayer floating bottom bar simplify minimal compact player controls toggle',
+        icon: PanelBottom,
       },
     ],
   },
@@ -137,9 +159,81 @@ const SECTION_META: Record<SettingsSectionId, { title: string }> = {
   account: { title: 'Account' },
   playback: { title: 'Playback' },
   appearance: { title: 'Appearance' },
+  fullplayer: { title: 'Fullplayer' },
+  miniplayer: { title: 'Miniplayer' },
   storage: { title: 'Cache & Storage' },
   about: { title: 'About' },
 };
+
+type LyricsAlignmentOption = 'center' | 'left' | 'right' | 'justify';
+const LYRICS_ALIGN_KEY = 'luna_lyrics_align_v1';
+const LYRICS_ALIGN_OPTIONS: Array<{ id: LyricsAlignmentOption; label: string }> = [
+  { id: 'center', label: 'Center' },
+  { id: 'left', label: 'Left' },
+  { id: 'right', label: 'Right' },
+  { id: 'justify', label: 'Justify' },
+];
+
+function readLyricsAlignmentPref(): LyricsAlignmentOption {
+  try {
+    const saved = localStorage.getItem(LYRICS_ALIGN_KEY);
+    if (saved === 'center' || saved === 'left' || saved === 'right' || saved === 'justify') {
+      return saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'center';
+}
+
+function LyricsAlignmentControl() {
+  const [alignment, setAlignment] = useState<LyricsAlignmentOption>(() =>
+    readLyricsAlignmentPref()
+  );
+
+  useEffect(() => {
+    const onAlignChange = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail === 'center' || detail === 'left' || detail === 'right' || detail === 'justify') {
+        setAlignment(detail);
+      }
+    };
+    window.addEventListener('luna:lyrics-align-change', onAlignChange);
+    return () => window.removeEventListener('luna:lyrics-align-change', onAlignChange);
+  }, []);
+
+  const handleSelect = (next: LyricsAlignmentOption) => {
+    setAlignment(next);
+    try {
+      localStorage.setItem(LYRICS_ALIGN_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    window.dispatchEvent(new CustomEvent('luna:lyrics-align-change', { detail: next }));
+  };
+
+  return (
+    <div className="inline-flex items-center p-1 rounded-xl bg-[#1F1F1F] border border-white/[0.06] gap-0.5">
+      {LYRICS_ALIGN_OPTIONS.map((opt) => {
+        const active = alignment === opt.id;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => handleSelect(opt.id)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              active
+                ? 'bg-white text-black'
+                : 'text-zinc-400 hover:text-white hover:bg-white/5'
+            }`}
+          >
+            {opt.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 const PLAYBACK_SPEED_OPTIONS = [0.75, 1, 1.25, 1.5] as const;
 
@@ -165,7 +259,7 @@ function ToggleSwitch({
     >
       <span
         className={`block w-5 h-5 rounded-full transition-transform duration-150 ${
-          checked ? 'translate-x-5 bg-black' : 'translate-x-0 bg-zinc-400'
+          checked ? 'translate-x-5 bg-black luna-toggle-thumb-on' : 'translate-x-0 bg-zinc-400'
         }`}
       />
     </button>
@@ -788,6 +882,47 @@ export function SettingsPage({
           {/* APPEARANCE SECTION */}
           {effectiveSection === 'appearance' && (
             <div className="flex flex-col gap-6">
+              {/* Theme */}
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">
+                  Theme
+                </h3>
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">App Theme</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Switch between dark and light interface surfaces
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center p-1 rounded-xl bg-[#1F1F1F] border border-white/[0.06] gap-0.5">
+                      {(
+                        [
+                          { id: 'dark', label: 'Dark' },
+                          { id: 'light', label: 'Light' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.theme ?? 'dark') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onUpdateSettings({ theme: opt.id })}
+                            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white text-black'
+                                : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </section>
+
               {/* Artwork Styling */}
               <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">
@@ -813,7 +948,140 @@ export function SettingsPage({
                   </div>
                 </div>
               </section>
+            </div>
+          )}
 
+          {/* FULLPLAYER SECTION */}
+          {effectiveSection === 'fullplayer' && (
+            <div className="flex flex-col gap-6">
+              <section className="flex flex-col gap-1">
+                <h3 className="text-sm font-semibold text-white px-1">Lyrics</h3>
+                <div className="divide-y divide-white/[0.06]">
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">Lyrics Provider</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Choose the primary source for synced and plain lyrics
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center p-1 rounded-xl bg-[#1F1F1F] border border-white/[0.06] gap-0.5">
+                      {(
+                        [
+                          { id: 'lrclib', label: 'LRCLIB' },
+                          { id: 'musixmatch', label: 'Musixmatch' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = (settings.lyricsProvider ?? 'lrclib') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onUpdateSettings({ lyricsProvider: opt.id })}
+                            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white text-black'
+                                : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">Lyrics Alignment</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Choose how synced and plain lyrics align inside the Fullplayer view
+                      </p>
+                    </div>
+                    <LyricsAlignmentControl />
+                  </div>
+
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">Lyrics Font</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Choose the typeface used for lyrics in the Fullplayer view
+                      </p>
+                    </div>
+                    <div className="inline-flex flex-wrap items-center p-1 rounded-xl bg-[#1F1F1F] border border-white/[0.06] gap-0.5">
+                      {LYRICS_FONT_OPTIONS.map((opt) => {
+                        const active = (settings.lyricsFont ?? 'outfit') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onUpdateSettings({ lyricsFont: opt.id })}
+                            style={{ fontFamily: opt.fontFamily }}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white text-black'
+                                : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="px-1 py-4 flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium text-white">Lyrics Font Size</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Adjust the size of synced and plain lyrics lines
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center p-1 rounded-xl bg-[#1F1F1F] border border-white/[0.06] gap-0.5">
+                      {LYRICS_FONT_SIZE_OPTIONS.map((opt) => {
+                        const active = (settings.lyricsFontSize ?? 'medium') === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => onUpdateSettings({ lyricsFontSize: opt.id })}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white text-black'
+                                : 'text-zinc-400 hover:text-white hover:bg-white/5'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="px-1 py-4 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium text-white">Auto-Scroll Lyrics</p>
+                      <p className="text-xs text-zinc-400 mt-0.5">
+                        Automatically scroll and center the currently playing lyric line
+                      </p>
+                    </div>
+                    <ToggleSwitch
+                      checked={settings.autoScrollLyrics ?? true}
+                      label="Toggle Auto-Scroll Lyrics"
+                      onToggle={() =>
+                        onUpdateSettings({
+                          autoScrollLyrics: !(settings.autoScrollLyrics ?? true),
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* MINIPLAYER SECTION */}
+          {effectiveSection === 'miniplayer' && (
+            <div className="flex flex-col gap-6">
               {/* Player Layout Surfaces */}
               <section className="flex flex-col gap-1">
                 <h3 className="text-sm font-semibold text-white px-1">Player Controls</h3>
@@ -837,17 +1105,19 @@ export function SettingsPage({
                   <div className="px-1 py-4 flex items-center justify-between gap-4">
                     <div>
                       <p className="text-sm font-medium text-white">
-                        Immersive Fullplayer View
+                        Simplify Miniplayer
                       </p>
                       <p className="text-xs text-zinc-400 mt-0.5">
-                        Allow expanding tracks into fullscreen artwork &amp; synced lyrics view
+                        Show a cleaner, minimal bar with only essential playback controls
                       </p>
                     </div>
                     <ToggleSwitch
-                      checked={settings.fullplayer ?? true}
-                      label="Toggle Fullplayer"
+                      checked={settings.simplifyMiniplayer ?? false}
+                      label="Toggle Simplify Miniplayer"
                       onToggle={() =>
-                        onUpdateSettings({ fullplayer: !(settings.fullplayer ?? true) })
+                        onUpdateSettings({
+                          simplifyMiniplayer: !(settings.simplifyMiniplayer ?? false),
+                        })
                       }
                     />
                   </div>

@@ -149,6 +149,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   showCachedInLibrary: true,
   miniplayer: true,
   fullplayer: true,
+  simplifyMiniplayer: false,
+  theme: 'dark',
+  lyricsProvider: 'lrclib',
+  autoScrollLyrics: true,
+  lyricsFont: 'outfit',
+  lyricsFontSize: 'medium',
 };
 
 const PLAYLIST_COVERS = [
@@ -2547,11 +2553,12 @@ export default function App() {
 
       let success = false;
       try {
-        const existing = await loadCachedTrackLyrics(track.id, 'lrclib');
+        const preferredLyricsProvider = settingsRef.current.lyricsProvider || 'lrclib';
+        const existing = await loadCachedTrackLyrics(track.id, preferredLyricsProvider);
         if (existing) {
           success = true;
         } else {
-          const fetched = await prefetchLyricsForTrack(track);
+          const fetched = await prefetchLyricsForTrack(track, preferredLyricsProvider);
           if (fetched) {
             await saveCachedTrackLyrics(track.id, fetched.provider, fetched.candidate);
             success = true;
@@ -3439,11 +3446,16 @@ export default function App() {
     }
   }, [settings.fullplayer, nowPlayingOpen]);
 
+  useEffect(() => {
+    const activeTheme = settings.theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', activeTheme);
+  }, [settings.theme]);
+
   const activeAlert = player.playbackError || notice;
 
   return (
     <div
-      data-theme="dark"
+      data-theme={settings.theme === 'light' ? 'light' : 'dark'}
       className="fixed inset-0 w-full h-full bg-[var(--luna-canvas)] text-white flex p-2 gap-2 overflow-hidden transition-colors duration-200"
     >
       {/* Floating Search Overlay */}
@@ -4015,6 +4027,7 @@ export default function App() {
             downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
             monochromeArtwork={settings.monochromeArtwork}
             allowFullplayer={settings.fullplayer ?? true}
+            simplified={Boolean(settings.simplifyMiniplayer)}
             queueOpen={queueOpen}
             nowPlayingOpen={nowPlayingOpen}
             onTogglePlay={player.togglePlay}
@@ -4075,6 +4088,13 @@ export default function App() {
         isLiked={Boolean(player.currentTrack && likedMap.has(player.currentTrack.id))}
         downloadEntry={player.currentTrack ? downloadedMap.get(player.currentTrack.id) ?? null : null}
         monochromeArtwork={settings.monochromeArtwork}
+        lyricsProvider={settings.lyricsProvider ?? 'lrclib'}
+        autoScrollLyrics={settings.autoScrollLyrics ?? true}
+        lyricsFont={settings.lyricsFont ?? 'outfit'}
+        lyricsFontSize={settings.lyricsFontSize ?? 'medium'}
+        onChangeLyricsProvider={(provider) =>
+          setSettings((prev) => ({ ...prev, lyricsProvider: provider }))
+        }
         onClose={() => setNowPlayingOpen(false)}
         onTogglePlay={player.togglePlay}
         onPrev={player.prevTrack}

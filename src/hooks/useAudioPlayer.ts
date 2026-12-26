@@ -1169,6 +1169,13 @@ export function useAudioPlayer(
 
           const detectedMime = sniffAudioMime(cached.bytes, cached.mimeType || 'audio/mp4');
           const blob = new Blob([new Uint8Array(cached.bytes)], { type: detectedMime });
+          if (standby.objectUrl) {
+            try {
+              URL.revokeObjectURL(standby.objectUrl);
+            } catch {
+              // ignore
+            }
+          }
           const url = URL.createObjectURL(blob);
           standby.objectUrl = url;
           assignAudioSource(standby.audio, url);
@@ -1958,6 +1965,13 @@ export function useAudioPlayer(
             activeEngineRef.current = 'html5';
             const detectedMime = sniffAudioMime(cached.bytes, cached.mimeType || 'audio/mp4');
             const blob = new Blob([new Uint8Array(cached.bytes)], { type: detectedMime });
+            if (deck.objectUrl) {
+              try {
+                URL.revokeObjectURL(deck.objectUrl);
+              } catch {
+                // ignore
+              }
+            }
             const url = URL.createObjectURL(blob);
             deck.objectUrl = url;
             assignAudioSource(deck.audio, url);

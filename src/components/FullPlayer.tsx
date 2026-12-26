@@ -52,6 +52,9 @@ import {
   isTrackFullyDownloaded,
   type LikedTrackEntry,
   type LyricsCandidate,
+  type LyricsFontId,
+  type LyricsFontSizeId,
+  type LyricsProviderId,
   type Track,
 } from '../types/music';
 import {
@@ -60,6 +63,10 @@ import {
   unwrapImageProxyUrl,
   upgradeThumbnailUrl,
 } from '../utils/format';
+import {
+  getLyricsFontOption,
+  getLyricsFontSizeOption,
+} from '../utils/lyricsStyle';
 import { ArtworkImage } from './ArtworkImage';
 import { ArtistAvatar } from './ArtistAvatar';
 import { ArtistLinks, getPrimaryArtistName } from './ArtistLinks';
@@ -86,6 +93,11 @@ interface FullPlayerProps {
   isLiked: boolean;
   downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
+  lyricsProvider?: LyricsProviderId;
+  autoScrollLyrics?: boolean;
+  lyricsFont?: LyricsFontId;
+  lyricsFontSize?: LyricsFontSizeId;
+  onChangeLyricsProvider?: (provider: LyricsProviderId) => void;
   onClose: () => void;
   onTogglePlay: () => void;
   onPrev: () => void;
@@ -208,6 +220,11 @@ export function FullPlayer({
   isLiked,
   downloadEntry,
   monochromeArtwork,
+  lyricsProvider = 'lrclib',
+  autoScrollLyrics = true,
+  lyricsFont = 'outfit',
+  lyricsFontSize = 'medium',
+  onChangeLyricsProvider,
   onClose,
   onTogglePlay,
   onPrev,
@@ -221,7 +238,12 @@ export function FullPlayer({
   onOpenArtist,
 }: FullPlayerProps) {
   const [lyricsLoading, setLyricsLoading] = useState(false);
+  const lyricsFontOpt = getLyricsFontOption(lyricsFont);
+  const lyricsSizeOpt = getLyricsFontSizeOption(lyricsFontSize);
   const [lyricsError, setLyricsError] = useState<string | null>(null);
+  const [activeProviderLabel, setActiveProviderLabel] = useState<string>(
+    lyricsProvider === 'musixmatch' ? 'Musixmatch' : 'LRCLIB'
+  );
   const [candidates, setCandidates] = useState<LyricsCandidate[]>([]);
   const [selectedCandidateId, setSelectedCandidateId] = useState<number | null>(null);
   const [offsetByTrack, setOffsetByTrack] = useState<Record<string, number>>({});
@@ -245,8 +267,20 @@ export function FullPlayer({
       } catch {
         // ignore storage errors
       }
+      window.dispatchEvent(new CustomEvent('luna:lyrics-align-change', { detail: next }));
       return next;
     });
+  }, []);
+
+  useEffect(() => {
+    const onAlignChange = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail && (LYRICS_ALIGN_ORDER as string[]).includes(detail)) {
+        setLyricsAlignment(detail as LyricsAlignment);
+      }
+    };
+    window.addEventListener('luna:lyrics-align-change', onAlignChange);
+    return () => window.removeEventListener('luna:lyrics-align-change', onAlignChange);
   }, []);
 
   const alignCfg = LYRICS_ALIGN_CLASSES[lyricsAlignment];
@@ -374,11 +408,13 @@ export function FullPlayer({
     async (track: Track) => {
       setLyricsLoading(true);
       setLyricsError(null);
+      setActiveProviderLabel(lyricsProvider === 'musixmatch' ? 'Musixmatch' : 'LRCLIB');
 
       if (isOffline) {
         try {
-          const cached = await loadCachedTrackLyrics(track.id, 'lrclib');
+          const cached = await loadCachedTrackLyrics(track.id, lyricsProvider);
           if (cached && (cached.candidate.syncedLyrics || cached.candidate.plainLyrics)) {
+            setActiveProviderLabel(cached.provider === 'musixmatch' ? 'Musixmatch' : 'LRCLIB');
             setCandidates([cached.candidate]);
             setSelectedCandidateId(cached.candidate.id);
           }
@@ -395,11 +431,14 @@ export function FullPlayer({
           artist: track.artist,
           videoId: track.id,
           duration: String(Math.round(track.durationSeconds || duration || 0)),
-          provider: 'lrclib',
+          provider: lyricsProvider,
         });
         if (track.album) params.set('album', track.album);
 
         const data = await getLyrics(params);
+        const resolvedProv: LyricsProviderId =
+          String(data.provider || '').toLowerCase() === 'musixmatch' ? 'musixmatch' : 'lrclib';
+        setActiveProviderLabel(resolvedProv === 'musixmatch' ? 'Musixmatch' : 'LRCLIB');
         if (data.syncedLyrics || data.plainLyrics) {
           const candidate: LyricsCandidate = {
             id: 1,
@@ -410,7 +449,7 @@ export function FullPlayer({
           };
           setCandidates([candidate]);
           setSelectedCandidateId(1);
-          void saveCachedTrackLyrics(track.id, 'lrclib', candidate);
+          void saveCachedTrackLyrics(track.id, resolvedProv, candidate);
         } else {
           setCandidates([]);
           setSelectedCandidateId(null);
@@ -421,7 +460,7 @@ export function FullPlayer({
         setLyricsLoading(false);
       }
     },
-    [duration, isOffline]
+    [duration, isOffline, lyricsProvider]
   );
 
   const ambientCandidates = useMemo(() => {
@@ -495,9 +534,9 @@ export function FullPlayer({
     setCandidates([]);
     setSelectedCandidateId(null);
     void fetchLyricsForTrack(currentTrack);
-  }, [currentTrack?.id, isOpen, isOffline]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentTrack?.id, isOpen, isOffline, lyricsProvider]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const scrollToLine = useCallback((lineId: string, smooth = true) => {
+  const scrollToLine = useCallback((lineId: string, smooth = true, lineIndex = 3) => {
     const container = lyricsScrollRef.current;
     const el = lineRefs.current[lineId];
     if (!container || !el) return;
@@ -507,12 +546,29 @@ export function FullPlayer({
       scrollAnimRafRef.current = null;
     }
 
-    const containerRect = container.getBoundingClientRect();
-    const elRect = el.getBoundingClientRect();
     const startScrollTop = container.scrollTop;
-    const elOffsetTop = elRect.top - containerRect.top + startScrollTop;
-    const centerOffsetTop = container.clientHeight / 2 - el.clientHeight / 2;
-    const targetScrollTop = Math.max(0, elOffsetTop - centerOffsetTop);
+    let elOffsetTop = 0;
+    let node: HTMLElement | null = el;
+    while (node && node !== container) {
+      elOffsetTop += node.offsetTop;
+      node = node.offsetParent as HTMLElement | null;
+    }
+    if (node !== container) {
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      elOffsetTop = elRect.top - containerRect.top + startScrollTop;
+    }
+    const centerOffsetTop = container.clientHeight / 2 - el.offsetHeight / 2;
+    const innerWrapper = el.parentElement?.parentElement;
+    const containerPadTop = parseFloat(getComputedStyle(container).paddingTop) || 0;
+    const innerPadTop = innerWrapper ? parseFloat(getComputedStyle(innerWrapper).paddingTop) || 0 : 0;
+    const topAnchor = containerPadTop + innerPadTop;
+    const clampedIdx = Math.max(0, lineIndex);
+    const anchorOffsetTop =
+      clampedIdx >= 3 || centerOffsetTop <= topAnchor
+        ? centerOffsetTop
+        : topAnchor + ((centerOffsetTop - topAnchor) * clampedIdx) / 3;
+    const targetScrollTop = Math.max(0, elOffsetTop - anchorOffsetTop);
 
     if (!smooth) {
       container.scrollTop = targetScrollTop;
@@ -552,8 +608,8 @@ export function FullPlayer({
   }, []);
 
   useEffect(() => {
-    if (!isOpen) return;
-    if (activeLineIndex < 0) {
+    if (!isOpen || !autoScrollLyrics) return;
+    if (activeLineIndex <= 0) {
       if (scrollAnimRafRef.current != null) {
         cancelAnimationFrame(scrollAnimRafRef.current);
         scrollAnimRafRef.current = null;
@@ -564,12 +620,12 @@ export function FullPlayer({
     }
     const line = parsedSyncedLines[activeLineIndex];
     if (!line) return;
-    scrollToLine(line.id, true);
-  }, [activeLineIndex, isOpen, parsedSyncedLines, scrollToLine]);
+    scrollToLine(line.id, true, activeLineIndex);
+  }, [activeLineIndex, autoScrollLyrics, isOpen, parsedSyncedLines, scrollToLine]);
 
   useEffect(() => {
-    if (!isOpen || parsedSyncedLines.length === 0) return;
-    if (activeLineIndex < 0) {
+    if (!isOpen || !autoScrollLyrics || parsedSyncedLines.length === 0) return;
+    if (activeLineIndex <= 0) {
       const container = lyricsScrollRef.current;
       if (container) container.scrollTop = 0;
       return;
@@ -577,11 +633,11 @@ export function FullPlayer({
     const line = parsedSyncedLines[activeLineIndex];
     if (line) {
       const timer = window.setTimeout(() => {
-        scrollToLine(line.id, false);
+        scrollToLine(line.id, false, activeLineIndex);
       }, 100);
       return () => clearTimeout(timer);
     }
-  }, [parsedSyncedLines, isOpen, scrollToLine]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [autoScrollLyrics, parsedSyncedLines, isOpen, scrollToLine]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (!isOpen) return;
@@ -657,7 +713,7 @@ export function FullPlayer({
             aria-modal="true"
             aria-label={`Now Playing ${currentTrack.title}`}
             style={{ willChange: 'transform, opacity' }}
-            className="fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none shadow-[0_-24px_64px_rgba(0,0,0,0.85)]"
+            className="luna-immersive-dark fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none shadow-[0_-24px_64px_rgba(0,0,0,0.85)]"
           >
       {/* Dynamic Artwork-Derived Ambient Background */}
       <div aria-hidden="true" className="absolute inset-0 pointer-events-none overflow-hidden">
@@ -716,7 +772,20 @@ export function FullPlayer({
               >
                 <LyricsAlignIcon alignment={lyricsAlignment} />
               </button>
-              <span title="Lyrics Provider: LRCLIB">LRCLIB</span>
+              {onChangeLyricsProvider ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeLyricsProvider(lyricsProvider === 'lrclib' ? 'musixmatch' : 'lrclib')
+                  }
+                  title={`Lyrics Provider: ${activeProviderLabel} (click to switch between LRCLIB and Musixmatch)`}
+                  className="hover:text-white/80 transition-colors cursor-pointer"
+                >
+                  {activeProviderLabel}
+                </button>
+              ) : (
+                <span title={`Lyrics Provider: ${activeProviderLabel}`}>{activeProviderLabel}</span>
+              )}
             </span>
 
             <button
@@ -1165,7 +1234,7 @@ export function FullPlayer({
               maskImage:
                 'linear-gradient(to bottom, transparent 0%, black 5%, black 88%, transparent 100%)',
             }}
-            className={`w-full max-w-lg max-h-[min(464px,72vh)] lg:max-h-[min(504px,74vh)] overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar px-4 py-3 flex flex-col ${alignCfg.container} gap-6 select-text mx-auto`}
+            className={`relative w-full max-w-lg max-h-[min(464px,72vh)] lg:max-h-[min(504px,74vh)] overflow-y-auto overflow-x-hidden overscroll-none no-scrollbar px-4 py-3 flex flex-col ${alignCfg.container} gap-6 select-text mx-auto`}
           >
             {lyricsLoading && candidates.length === 0 ? (
               <div className="w-full flex flex-col items-center gap-5 my-auto">
@@ -1178,7 +1247,7 @@ export function FullPlayer({
                 ))}
               </div>
             ) : parsedSyncedLines.length > 0 ? (
-              <div className={`w-full flex flex-col ${alignCfg.container} gap-6 my-auto pt-[204px] pb-[204px] lg:pt-[222px] lg:pb-[222px]`}>
+              <div className={`relative w-full flex flex-col ${alignCfg.container} gap-6 pt-[min(132px,20vh)] pb-[min(220px,36vh)]`}>
                 {firstSyncedLineTime > 0.5 && (
                   <button
                     type="button"
@@ -1210,45 +1279,47 @@ export function FullPlayer({
                     })}
                   </button>
                 )}
-                {parsedSyncedLines.map((line, idx) => {
-                  const isActive = idx === activeLineIndex;
-                  const isJustPassed = activeLineIndex > 0 && idx === activeLineIndex - 1;
-                  const isPast = activeLineIndex >= 0 && idx < activeLineIndex;
-                  const displayText = displayedLyricLines[idx] || line.text || '♪';
+                <div className={`w-full flex flex-col ${alignCfg.container} gap-6`}>
+                  {parsedSyncedLines.map((line, idx) => {
+                    const isActive = idx === activeLineIndex;
+                    const isJustPassed = activeLineIndex > 0 && idx === activeLineIndex - 1;
+                    const isPast = activeLineIndex >= 0 && idx < activeLineIndex;
+                    const displayText = displayedLyricLines[idx] || line.text || '♪';
 
-                  return (
-                    <button
-                      key={line.id}
-                      ref={(el) => {
-                        lineRefs.current[line.id] = el;
-                      }}
-                      type="button"
-                      onClick={() => {
-                        onSeek(Math.max(0, line.time - offsetSeconds));
-                      }}
-                      className={`w-full ${alignCfg.text} ${alignCfg.origin} text-2xl lg:text-[28px] font-bold leading-[1.3] tracking-tight transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer ${
-                        isActive
-                          ? 'text-white lyric-line-drag-active'
-                          : isJustPassed
-                            ? 'text-white/40 hover:text-white/75 lyric-line-drag-passed'
-                            : isPast
-                              ? 'text-white/40 opacity-38 scale-[0.98] hover:text-white/75'
-                              : 'text-white/45 opacity-45 scale-[0.98] hover:text-white/80'
-                      }`}
-                      style={{ fontFamily: 'var(--font-display)' }}
-                    >
-                      {displayText}
-                    </button>
-                  );
-                })}
+                    return (
+                      <button
+                        key={line.id}
+                        ref={(el) => {
+                          lineRefs.current[line.id] = el;
+                        }}
+                        type="button"
+                        onClick={() => {
+                          onSeek(Math.max(0, line.time - offsetSeconds));
+                        }}
+                        className={`w-full ${alignCfg.text} ${alignCfg.origin} ${lyricsSizeOpt.syncedClass} font-bold leading-[1.3] tracking-tight transition-all duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer ${
+                          isActive
+                            ? 'text-white lyric-line-drag-active'
+                            : isJustPassed
+                              ? 'text-white/40 hover:text-white/75 lyric-line-drag-passed'
+                              : isPast
+                                ? 'text-white/40 opacity-38 scale-[0.98] hover:text-white/75'
+                                : 'text-white/45 opacity-45 scale-[0.98] hover:text-white/80'
+                        }`}
+                        style={{ fontFamily: lyricsFontOpt.fontFamily }}
+                      >
+                        {displayText}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : plainLines.length > 0 ? (
               <div className={`w-full flex flex-col ${alignCfg.container} gap-5 my-auto py-4`}>
                 {plainLines.map((line, idx) => (
                   <p
                     key={idx}
-                    className={`w-full ${alignCfg.text} text-2xl lg:text-[26px] font-bold leading-[1.35] tracking-tight text-white/75`}
-                    style={{ fontFamily: 'var(--font-display)' }}
+                    className={`w-full ${alignCfg.text} ${lyricsSizeOpt.plainClass} font-bold leading-[1.35] tracking-tight text-white/75`}
+                    style={{ fontFamily: lyricsFontOpt.fontFamily }}
                   >
                     {((displayedLyricLines[idx] ?? line) || '').trim() || '♪'}
                   </p>
@@ -1258,8 +1329,8 @@ export function FullPlayer({
               <div className="my-auto flex flex-col items-center text-center gap-3 text-white/65 mx-auto">
                 <Music2 className="w-8 h-8 text-white/50" />
                 <p
-                  className="text-xl font-semibold text-white text-center"
-                  style={{ fontFamily: 'var(--font-display)' }}
+                  className={`${lyricsSizeOpt.emptyClass} font-semibold text-white text-center`}
+                  style={{ fontFamily: lyricsFontOpt.fontFamily }}
                 >
                   {lyricsError || 'No synced lyrics found for this track'}
                 </p>

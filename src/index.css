@@ -14,6 +14,116 @@
   --luna-surface-elevated: #1f1f1f;
   --luna-accent: #e4f0cc;
   --luna-border: rgba(255, 255, 255, 0.08);
+  --luna-text: #ffffff;
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --luna-canvas: #f1f3f5;
+  --luna-surface: #ffffff;
+  --luna-surface-hover: #f3f4f6;
+  --luna-surface-elevated: #e7e9ee;
+  --luna-accent: #111111;
+  --luna-border: rgba(15, 23, 42, 0.09);
+  --luna-text: #111111;
+  color-scheme: light;
+}
+
+[data-theme='light'] .luna-toggle-thumb-on {
+  background-color: #ffffff;
+}
+
+/* Light theme utility surface & ink mappings (exclude immersive FullPlayer overlay) */
+[data-theme='light'] :is(
+  .text-white,
+  .text-zinc-100,
+  .text-zinc-200
+):not(.luna-immersive-dark):not(.luna-immersive-dark *):not(.luna-keep-light):not(.bg-black):not(.bg-emerald-500):not(.bg-red-500) {
+  color: #111111;
+}
+
+[data-theme='light'] :is(
+  .text-zinc-300,
+  .text-zinc-400,
+  .text-\[\#9E9E9E\]
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  color: #52525b;
+}
+
+[data-theme='light'] :is(
+  .hover\:text-white:hover,
+  .hover\:text-zinc-200:hover
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  color: #09090b;
+}
+
+[data-theme='light'] :is(
+  .bg-\[\#121212\],
+  .bg-\[\#141414\],
+  .bg-\[\#161616\],
+  .bg-\[\#181818\],
+  .bg-\[\#1A1A1A\],
+  .bg-\[\#1B1B1B\]
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: #ffffff;
+}
+
+[data-theme='light'] :is(
+  .bg-\[\#1C1C1C\],
+  .bg-\[\#1E1E1E\],
+  .bg-\[\#1F1F1F\],
+  .bg-\[\#222222\],
+  .bg-\[\#242424\],
+  .bg-\[\#262626\],
+  .bg-\[\#2A2A2A\],
+  .bg-\[\#2C2C2C\],
+  .bg-\[\#2E2E2E\]
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: #eceef2;
+}
+
+[data-theme='light'] :is(
+  .hover\:bg-\[\#1C1C1C\]:hover,
+  .hover\:bg-\[\#1E1E1E\]:hover,
+  .hover\:bg-\[\#222222\]:hover,
+  .hover\:bg-\[\#242424\]:hover,
+  .hover\:bg-\[\#262626\]:hover,
+  .hover\:bg-\[\#2A2A2A\]:hover,
+  .hover\:bg-\[\#2E2E2E\]:hover
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: #e4e7ec;
+}
+
+[data-theme='light'] :is(
+  .border-white\/10,
+  .border-white\/15,
+  .border-white\/\[0\.06\],
+  .border-white\/\[0\.08\],
+  .divide-white\/\[0\.06\] > :not(:first-child)
+):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+[data-theme='light'] :is(.bg-white\/10, .bg-white\/5, .bg-white\/15, .hover\:bg-white\/5:hover, .hover\:bg-white\/10:hover):not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: rgba(15, 23, 42, 0.07);
+}
+
+[data-theme='light'] .bg-white.text-black:not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: #111111;
+  color: #ffffff;
+}
+
+[data-theme='light'] .bg-white.text-black:not(.luna-immersive-dark):not(.luna-immersive-dark *) * {
+  color: #ffffff;
+}
+
+[data-theme='light'] .bg-white.h-full:not(.luna-immersive-dark):not(.luna-immersive-dark *) {
+  background-color: #111111;
+}
+
+[data-theme='light'] .bg-black.border-t-transparent {
+  border-color: #ffffff;
+  border-top-color: transparent;
 }
 
 @layer base {
@@ -27,7 +137,7 @@
     overflow: hidden;
     overscroll-behavior: none;
     background-color: var(--luna-canvas);
-    color: #ffffff;
+    color: var(--luna-text);
     font-family: var(--font-sans);
     letter-spacing: 0.01em;
   }
@@ -98,12 +208,10 @@
 
 .lyric-line-drag-active {
   animation: luna-lyric-drag-in 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  will-change: transform, opacity;
 }
 
 .lyric-line-drag-passed {
   animation: luna-lyric-drag-out 480ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {

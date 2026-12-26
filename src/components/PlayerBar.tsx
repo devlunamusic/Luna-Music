@@ -54,6 +54,7 @@ interface PlayerBarProps {
   downloadEntry?: LikedTrackEntry | null;
   monochromeArtwork: boolean;
   allowFullplayer?: boolean;
+  simplified?: boolean;
   queueOpen: boolean;
   nowPlayingOpen: boolean;
   onTogglePlay: () => void;
@@ -181,6 +182,7 @@ export function PlayerBar({
   downloadEntry,
   monochromeArtwork,
   allowFullplayer = true,
+  simplified = false,
   queueOpen,
   nowPlayingOpen,
   onTogglePlay,
@@ -284,25 +286,27 @@ export function PlayerBar({
                 className="text-sm font-medium text-white"
               />
               <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
-                {playbackOrigin === 'offline_vault' && (
+                {!simplified && playbackOrigin === 'offline_vault' && (
                   <Lock className="w-3 h-3 text-white shrink-0" />
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenArtist?.(getPrimaryArtistName(currentTrack.artist));
-                  }}
-                  title={`Open artist page for ${getPrimaryArtistName(currentTrack.artist)}`}
-                  aria-label={`Open artist ${getPrimaryArtistName(currentTrack.artist)}`}
-                  className="shrink-0 rounded-full cursor-pointer hover:opacity-90 transition-opacity"
-                >
-                  <ArtistAvatar
-                    artist={currentTrack.artist}
-                    className="w-4 h-4 rounded-full shrink-0"
-                    monochrome={monochromeArtwork}
-                  />
-                </button>
+                {!simplified && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenArtist?.(getPrimaryArtistName(currentTrack.artist));
+                    }}
+                    title={`Open artist page for ${getPrimaryArtistName(currentTrack.artist)}`}
+                    aria-label={`Open artist ${getPrimaryArtistName(currentTrack.artist)}`}
+                    className="shrink-0 rounded-full cursor-pointer hover:opacity-90 transition-opacity"
+                  >
+                    <ArtistAvatar
+                      artist={currentTrack.artist}
+                      className="w-4 h-4 rounded-full shrink-0"
+                      monochrome={monochromeArtwork}
+                    />
+                  </button>
+                )}
                 <div className="flex-1 min-w-0">
                   <MarqueeText
                     text={currentTrack.artist}
@@ -318,20 +322,22 @@ export function PlayerBar({
                 </div>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleLike(currentTrack);
-              }}
-              aria-label={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
-              title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
-              className={`w-8 h-8 rounded flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
-                isLiked ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
-              }`}
-            >
-              <Heart className="w-4 h-4" fill={isLiked ? 'currentColor' : 'none'} />
-            </button>
+            {!simplified && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleLike(currentTrack);
+                }}
+                aria-label={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+                title={isLiked ? 'Remove from Liked songs' : 'Add to Liked songs'}
+                className={`w-8 h-8 rounded flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                  isLiked ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
+                }`}
+              >
+                <Heart className="w-4 h-4" fill={isLiked ? 'currentColor' : 'none'} />
+              </button>
+            )}
           </>
         ) : (
           <div className="text-xs text-[#9E9E9E] pl-1">Select a track to play</div>
@@ -341,19 +347,21 @@ export function PlayerBar({
       {/* Center: Transport + Dot-Free Progress Bar */}
       <div className="relative flex flex-col items-center gap-1 pt-1 max-w-xl w-full mx-auto">
         <div className="flex items-center gap-4">
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleShuffle();
-            }}
-            aria-label="Toggle shuffle"
-            className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
-              shuffle ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
-            }`}
-          >
-            <Shuffle className="w-[12.5px] h-[12.5px]" />
-          </button>
+          {!simplified && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleShuffle();
+              }}
+              aria-label="Toggle shuffle"
+              className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                shuffle ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
+              }`}
+            >
+              <Shuffle className="w-[12.5px] h-[12.5px]" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -400,29 +408,33 @@ export function PlayerBar({
             <SkipForward className="w-[14.5px] h-[14.5px]" fill="currentColor" />
           </button>
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onCycleRepeat();
-            }}
-            aria-label="Cycle repeat mode"
-            className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
-              repeat !== 'off' ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
-            }`}
-          >
-            {repeat === 'one' ? (
-              <Repeat1 className="w-[12.5px] h-[12.5px]" />
-            ) : (
-              <Repeat className="w-[12.5px] h-[12.5px]" />
-            )}
-          </button>
+          {!simplified && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCycleRepeat();
+              }}
+              aria-label="Cycle repeat mode"
+              className={`w-6 h-6 rounded flex items-center justify-center transition-colors cursor-pointer ${
+                repeat !== 'off' ? 'text-white' : 'text-[#9E9E9E] hover:text-white'
+              }`}
+            >
+              {repeat === 'one' ? (
+                <Repeat1 className="w-[12.5px] h-[12.5px]" />
+              ) : (
+                <Repeat className="w-[12.5px] h-[12.5px]" />
+              )}
+            </button>
+          )}
         </div>
 
         <div className="w-full flex items-center gap-3">
-          <span className="w-9 text-right font-mono text-[11px] text-[#9E9E9E] tabular-nums">
-            {formatTime(displayedTime)}
-          </span>
+          {!simplified && (
+            <span className="w-9 text-right font-mono text-[11px] text-[#9E9E9E] tabular-nums">
+              {formatTime(displayedTime)}
+            </span>
+          )}
           <div
             ref={seekTrackRef}
             role="slider"
@@ -491,9 +503,11 @@ export function PlayerBar({
               />
             </div>
           </div>
-          <span className="w-9 font-mono text-[11px] text-[#9E9E9E] tabular-nums">
-            {formatTime(duration)}
-          </span>
+          {!simplified && (
+            <span className="w-9 font-mono text-[11px] text-[#9E9E9E] tabular-nums">
+              {formatTime(duration)}
+            </span>
+          )}
         </div>
       </div>
 
@@ -503,6 +517,8 @@ export function PlayerBar({
         onClick={(e) => e.stopPropagation()}
         className="relative flex items-center justify-end gap-1"
       >
+        {!simplified && (
+          <>
         {/* 0. Download Track, Artwork & Lyrics Button */}
         {(() => {
           const isFullyDownloaded = isTrackFullyDownloaded(downloadEntry);
@@ -628,6 +644,8 @@ export function PlayerBar({
         >
           <QueueDrawerIcon />
         </button>
+          </>
+        )}
 
         {/* 4. Volume Mute + Dot-Free Volume Slider */}
         <div className="flex items-center gap-1">

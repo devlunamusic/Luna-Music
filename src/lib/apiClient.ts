@@ -933,16 +933,21 @@ export async function getPlaylistDetails(
 export async function getLyrics(
   params: URLSearchParams
 ): Promise<LyricsResponse> {
+  const requestedRaw = (params.get('provider') || 'lrclib').trim().toLowerCase();
+  const requestedProvider: 'lrclib' | 'musixmatch' =
+    requestedRaw === 'musixmatch' ? 'musixmatch' : 'lrclib';
+  const requestedLabel = requestedProvider === 'musixmatch' ? 'Musixmatch' : 'LRCLIB';
+
   if (!isTauriRuntime()) {
     const queryParams = new URLSearchParams(params);
-    queryParams.set('provider', 'lrclib');
+    queryParams.set('provider', requestedProvider);
     const targetUrl = `/api/lyrics?${queryParams.toString()}`;
 
     const result = await safeFetchJson<LyricsResponse>(targetUrl);
     if (result.ok && result.data && (result.data.syncedLyrics || result.data.plainLyrics)) {
       return {
         ...result.data,
-        provider: 'LRCLIB',
+        provider: result.data.provider || requestedLabel,
       };
     }
   }
@@ -1097,7 +1102,8 @@ export async function getArtistImage(
     }
   }
 
-  // 4. Piped music_songs uploaderAvatar fallback (non-authoritative)
+  // 4. Piped music_songs uploaderAvatar fallback (only when uploaderName matches artist)
+  const targetMatchKey = normalizeArtistMatchKey(clean);
   for (const mirror of mirrors) {
     try {
       const resp = await fetch(`${mirror}/search?q=${encodeURIComponent(clean)}&filter=music_songs`, {
@@ -1106,9 +1112,13 @@ export async function getArtistImage(
       });
       if (resp.ok) {
         const json = (await resp.json()) as {
-          items?: Array<{ uploaderAvatar?: string }>;
+          items?: Array<{ uploaderAvatar?: string; uploaderName?: string }>;
         };
-        const hit = (json.items || []).find((it) => Boolean(it.uploaderAvatar));
+        const hit = (json.items || []).find((it) => {
+          if (!it.uploaderAvatar || !it.uploaderAvatar.startsWith('http')) return false;
+          const uploaderKey = normalizeArtistMatchKey(it.uploaderName || '');
+          return Boolean(targetMatchKey && uploaderKey && uploaderKey === targetMatchKey);
+        });
         if (hit?.uploaderAvatar) {
           return { url: upgradeAvatarUrl(hit.uploaderAvatar), authoritative: false };
         }
@@ -1116,25 +1126,6 @@ export async function getArtistImage(
     } catch {
       // try next
     }
-  }
-
-  // 5. Browser CORS-safe iTunes track artwork fallback (non-authoritative)
-  try {
-    const itunesResp = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(clean)}&entity=musicTrack&limit=1`,
-      { signal: AbortSignal.timeout(3500) }
-    );
-    if (itunesResp.ok) {
-      const itunesJson = (await itunesResp.json()) as {
-        results?: Array<{ artworkUrl100?: string }>;
-      };
-      const art = itunesJson.results?.[0]?.artworkUrl100;
-      if (art) {
-        return { url: art.replace(/100x100bb\./, '600x600bb.'), authoritative: false };
-      }
-    }
-  } catch {
-    // ignore
   }
 
   return { url: '' };
@@ -1554,21 +1545,24 @@ export async function getStreamInfo(
  * Fetches LRCLIB lyrics for background offline caching
  */
 export async function prefetchLyricsForTrack(
-  track: Track
-): Promise<{ provider: 'lrclib'; candidate: LyricsCandidate } | null> {
+  track: Track,
+  preferredProvider: 'lrclib' | 'musixmatch' = 'lrclib'
+): Promise<{ provider: 'lrclib' | 'musixmatch'; candidate: LyricsCandidate } | null> {
   try {
     const params = new URLSearchParams({
       title: track.title,
       artist: track.artist,
       videoId: track.id,
       duration: String(Math.round(track.durationSeconds || 0)),
-      provider: 'lrclib',
+      provider: preferredProvider,
     });
     if (track.album) params.set('album', track.album);
     const data = await getLyrics(params);
     if (data.syncedLyrics || data.plainLyrics) {
+      const resolvedProv: 'lrclib' | 'musixmatch' =
+        String(data.provider || '').toLowerCase() === 'musixmatch' ? 'musixmatch' : 'lrclib';
       return {
-        provider: 'lrclib',
+        provider: resolvedProv,
         candidate: {
           id: 1,
           trackName: data.trackName || track.title,
