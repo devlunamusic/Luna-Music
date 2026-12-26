@@ -440,20 +440,6 @@ function buildJumpBackInTracks(recent: Track[], stats: StreamHistoryStat[]): Tra
     .map((entry) => entry.track);
 }
 
-function buildHistoryFingerprint(recent: Track[], stats: StreamHistoryStat[]): string {
-  const recentSig = recent
-    .slice(0, 5)
-    .map((t) => t.id)
-    .join(',');
-  const topStatSig = stats
-    .slice()
-    .sort((a, b) => (b.playCount || 0) - (a.playCount || 0))
-    .slice(0, 3)
-    .map((s) => `${s.track.id}:${s.playCount || 1}`)
-    .join(',');
-  return `${recentSig}|${topStatSig}`;
-}
-
 function buildCachedTrackEntries(
   cachedMap: Map<string, CachedAudioEntryInfo>,
   assetMap?: Map<string, TrackAssetCacheFlags>
@@ -656,7 +642,6 @@ export default function App() {
   }>({ track: null, lastTime: 0, accumulatedSec: 0 });
   const [recentSearches, setRecentSearches] = useState<Track[]>([]);
   const [localHistoryReadyScope, setLocalHistoryReadyScope] = useState<string | null>(null);
-  const personalizedSignatureRef = useRef<string | null>(null);
   const personalizedForScopeRef = useRef<string | null>(null);
   const homeFeedSeqRef = useRef(0);
   const chartHomeTracksRef = useRef<Track[]>(initialHomeCache?.tracks ?? []);
@@ -1023,21 +1008,40 @@ export default function App() {
         ]);
         if (!active) return;
 
-        const localLiked: LikedTrackEntry[] = Array.isArray(savedLiked)
-          ? savedLiked.map((entry) => normalizeLikedEntry(entry))
-          : [];
+        const readLocalBackup = <T,>(key: string): T[] => {
+          try {
+            const raw = localStorage.getItem(key);
+            if (!raw) return [];
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? (parsed as T[]) : [];
+          } catch {
+            return [];
+          }
+        };
+
+        const rawLiked = Array.isArray(savedLiked)
+          ? savedLiked
+          : readLocalBackup<LikedTrackEntry>(`luna_liked_tracks_${storageScope}`);
+        const localLiked: LikedTrackEntry[] = rawLiked.map((entry) => normalizeLikedEntry(entry));
         const localPlaylists = Array.isArray(savedPlaylists)
           ? savedPlaylists.filter((pl) => !(pl.id === 'luna-late-night' && pl.tracks.length === 0))
           : [];
-        const localArtists = Array.isArray(savedArtists) ? savedArtists : [];
+        const localArtists = Array.isArray(savedArtists)
+          ? savedArtists
+          : readLocalBackup<SubscribedArtist>(`luna_subscribed_artists_${storageScope}`);
         const localRecent = Array.isArray(savedRecent) ? savedRecent : [];
-        const localStats = Array.isArray(savedStats)
+        const rawLocalStats = Array.isArray(savedStats)
           ? savedStats
-          : localRecent.map((track, i) => ({
-              track,
-              playCount: 1,
-              playedAt: Date.now() - i * 60000,
-            }));
+          : readLocalBackup<StreamHistoryStat>(`luna_stream_stats_${storageScope}`);
+        const localStats =
+          rawLocalStats.length > 0
+            ? rawLocalStats
+            : localRecent.map((track, i) => ({
+                track,
+                playCount: 1,
+                playedAt: Date.now() - i * 60000,
+                listenSeconds: 0,
+              }));
         const localSearches = Array.isArray(savedSearches) ? savedSearches : [];
 
         setLikedEntries(localLiked);
@@ -1112,6 +1116,11 @@ export default function App() {
   useEffect(() => {
     if (loadedScope !== storageScope) return;
     void saveEncryptedState(`liked_tracks_${storageScope}`, likedEntries);
+    try {
+      localStorage.setItem(`luna_liked_tracks_${storageScope}`, JSON.stringify(likedEntries));
+    } catch {
+      // ignore storage quota errors
+    }
   }, [likedEntries, loadedScope, storageScope]);
 
   useEffect(() => {
@@ -1122,6 +1131,14 @@ export default function App() {
   useEffect(() => {
     if (loadedScope !== storageScope) return;
     void saveEncryptedState(`subscribed_artists_${storageScope}`, subscribedArtists);
+    try {
+      localStorage.setItem(
+        `luna_subscribed_artists_${storageScope}`,
+        JSON.stringify(subscribedArtists)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
   }, [loadedScope, storageScope, subscribedArtists]);
 
   useEffect(() => {
@@ -1129,7 +1146,7 @@ export default function App() {
     try {
       localStorage.setItem(
         `luna_has_jbi_${storageScope}`,
-        recentTracks.length > 0 || streamStats.length > 0 ? '1' : '0'
+        forYouTracks.length >= 6 ? '1' : '0'
       );
     } catch {
       // ignore storage errors
@@ -1138,13 +1155,18 @@ export default function App() {
       void saveEncryptedState(`recent_tracks_${storageScope}`, recentTracks);
     }, 1000);
     return () => window.clearTimeout(timer);
-  }, [loadedScope, recentTracks, storageScope, streamStats.length]);
+  }, [forYouTracks.length, loadedScope, recentTracks, storageScope]);
 
   useEffect(() => {
     if (loadedScope !== storageScope) return;
+    try {
+      localStorage.setItem(`luna_stream_stats_${storageScope}`, JSON.stringify(streamStats));
+    } catch {
+      // ignore storage quota errors
+    }
     const timer = window.setTimeout(() => {
       void saveEncryptedState(`stream_stats_${storageScope}`, streamStats);
-    }, 1000);
+    }, 500);
     return () => window.clearTimeout(timer);
   }, [loadedScope, storageScope, streamStats]);
 
@@ -1278,26 +1300,19 @@ export default function App() {
       streamStatsRef.current,
       likedEntriesRef.current
     );
-    const historyFingerprint = buildHistoryFingerprint(
-      recentTracksRef.current,
-      streamStatsRef.current
-    );
 
     if (forceSpinner) {
       personalizedForScopeRef.current = null;
     }
 
-    // Fetch personalized tracks concurrently from the user's local listening history
+    // Fetch personalized For You tracks only once per app open (or manual refresh)
     let personalizedPromise: Promise<void> | null = null;
     if (
       historySeeds.length > 0 &&
       loadedScopeRef.current === expectedScope &&
-      (forceSpinner ||
-        personalizedForScopeRef.current !== expectedScope ||
-        personalizedSignatureRef.current !== historyFingerprint)
+      (forceSpinner || personalizedForScopeRef.current !== expectedScope)
     ) {
       personalizedForScopeRef.current = expectedScope;
-      personalizedSignatureRef.current = historyFingerprint;
       personalizedPromise = getPersonalizedTopTracks(
         historySeeds,
         settingsRef.current.instancePreset
@@ -1446,53 +1461,9 @@ export default function App() {
     void fetchHomeFeed(false);
   }, [effectiveOffline, fetchHomeFeed, loadedScope, localHistoryReadyScope, settings.instancePreset, storageScope, vaultReady]);
 
-  // Keep For You feed aligned with listening history when returning to Home after listening to new tracks
-  useEffect(() => {
-    if (
-      activePage !== 'home' ||
-      effectiveOffline ||
-      localHistoryReadyScope !== storageScope ||
-      loadedScope !== storageScope
-    ) {
-      return;
-    }
-    const historySeeds = pickHistorySeedTracks(
-      recentTracksRef.current,
-      streamStatsRef.current,
-      likedEntriesRef.current
-    );
-    if (historySeeds.length === 0) return;
-    const historyFingerprint = buildHistoryFingerprint(
-      recentTracksRef.current,
-      streamStatsRef.current
-    );
-    if (personalizedSignatureRef.current === historyFingerprint) return;
-    personalizedSignatureRef.current = historyFingerprint;
-    personalizedForScopeRef.current = storageScope;
-    const expectedScope = storageScope;
-    void getPersonalizedTopTracks(historySeeds, settingsRef.current.instancePreset)
-      .then((suggested) => {
-        if (storageScopeRef.current !== expectedScope || suggested.length === 0) return;
-        personalizedHomeTracksRef.current = suggested;
-        const chartBase =
-          chartHomeTracksRef.current.length > 0
-            ? chartHomeTracksRef.current
-            : homeTracksRef.current;
-        const merged = mergeForYouHomeTracks(suggested, chartBase);
-        setHomeTracks(merged);
-        writeHomeFeedCache({
-          tracks: merged,
-          playlistRows: homePlaylistRowsRef.current,
-          playlists: homePlaylistsRef.current,
-          hasMore: homeHasMoreRef.current,
-        });
-      })
-      .catch(() => {});
-  }, [activePage, effectiveOffline, loadedScope, localHistoryReadyScope, storageScope]);
-
   // Flush accumulated real listening time locally on track switch, pause, or pagehide
   const flushListenSession = useCallback(
-    (forceMinSec = 5) => {
+    (forceMinSec = 5, persistNow = false) => {
       const session = listenSessionRef.current;
       const track = session.track;
       const delta = Math.floor(session.accumulatedSec);
@@ -1501,17 +1472,40 @@ export default function App() {
 
       setStreamStats((prev) => {
         const idx = prev.findIndex((s) => s.track.id === track.id);
-        if (idx < 0) return prev;
-        const next = [...prev];
-        const cur = next[idx];
-        next[idx] = {
-          ...cur,
-          listenSeconds: (cur.listenSeconds || 0) + delta,
-        };
+        let next: StreamHistoryStat[];
+        if (idx < 0) {
+          next = [
+            {
+              track,
+              playCount: 1,
+              playedAt: Date.now(),
+              listenSeconds: delta,
+            },
+            ...prev,
+          ].slice(0, 100);
+        } else {
+          next = [...prev];
+          const cur = next[idx];
+          next[idx] = {
+            ...cur,
+            track: cur.track.title ? cur.track : track,
+            playedAt: Date.now(),
+            listenSeconds: (cur.listenSeconds || 0) + delta,
+          };
+        }
+        streamStatsRef.current = next;
+        try {
+          localStorage.setItem(`luna_stream_stats_${storageScope}`, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        if (persistNow) {
+          void saveEncryptedState(`stream_stats_${storageScope}`, next);
+        }
         return next;
       });
     },
-    []
+    [storageScope]
   );
 
   // Track active listen session transitions without running per-frame on timeupdate
@@ -1519,14 +1513,14 @@ export default function App() {
     const curTrack = player.currentTrack;
     const session = listenSessionRef.current;
     if (!curTrack) {
-      flushListenSession(2);
+      flushListenSession(1, true);
       session.track = null;
       session.lastTime = 0;
       session.accumulatedSec = 0;
       return;
     }
     if (session.track?.id !== curTrack.id) {
-      flushListenSession(2);
+      flushListenSession(1, true);
       session.track = curTrack;
       session.lastTime = playerTimeRef.current || 0;
       session.accumulatedSec = 0;
@@ -1538,7 +1532,7 @@ export default function App() {
     const session = listenSessionRef.current;
     if (!player.isPlaying || !player.currentTrack) {
       session.lastTime = playerTimeRef.current || 0;
-      flushListenSession(3);
+      flushListenSession(1, true);
       return;
     }
     session.lastTime = playerTimeRef.current || 0;
@@ -1549,8 +1543,8 @@ export default function App() {
         session.accumulatedSec += diff;
       }
       session.lastTime = nowTime;
-      if (session.accumulatedSec >= 30) {
-        flushListenSession(30);
+      if (session.accumulatedSec >= 15) {
+        flushListenSession(15, true);
       }
     }, 1000);
     return () => window.clearInterval(timer);
@@ -1558,21 +1552,21 @@ export default function App() {
 
   useEffect(() => {
     if (activePage === 'settings') {
-      flushListenSession(1);
+      flushListenSession(1, true);
     }
   }, [activePage, flushListenSession]);
 
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flushListenSession(2);
+      if (document.visibilityState === 'hidden') flushListenSession(1, true);
     };
-    const onPageHide = () => flushListenSession(1);
+    const onPageHide = () => flushListenSession(1, true);
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
-      flushListenSession(1);
+      flushListenSession(1, true);
     };
   }, [flushListenSession]);
 
@@ -2717,7 +2711,7 @@ export default function App() {
                   !effectiveOffline &&
                   (!vaultReady || loadedScope !== storageScope || !initialHomeFeedSettled);
                 const hasPersonalHistoryForHome =
-                  forYouTracks.length > 0 ||
+                  forYouTracks.length >= 6 ||
                   (loadedScope !== storageScope &&
                     (() => {
                       try {

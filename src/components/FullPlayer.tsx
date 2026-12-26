@@ -249,7 +249,6 @@ export function FullPlayer({
   const [offsetByTrack, setOffsetByTrack] = useState<Record<string, number>>({});
   const [ambientCachedSrc, setAmbientCachedSrc] = useState<string>('');
   const [ambientCandidateIdx, setAmbientCandidateIdx] = useState(0);
-  const ambientCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [romanizeEnabled, setRomanizeEnabled] = useState<boolean>(() => loadRomanizePreference());
   const [romanizedCacheEntry, setRomanizedCacheEntry] = useState<{
     trackId: string;
@@ -715,16 +714,8 @@ export function FullPlayer({
             aria-label={`Now Playing ${currentTrack.title}`}
             className="luna-immersive-dark fixed inset-0 z-50 bg-[#14110E] text-white flex flex-col overflow-hidden select-none shadow-[0_-24px_64px_rgba(0,0,0,0.85)]"
           >
-      {/* Dynamic Artwork-Derived Ambient Background (tiny 24x24 upscaled canvas eliminates heavy GPU blur passes) */}
+      {/* Dynamic Artwork-Derived Ambient Background (blurred at 12.5% size then GPU-scaled up for smooth look with ~1.5% GPU memory) */}
       <div aria-hidden="true" className="absolute inset-0 pointer-events-none overflow-hidden">
-        <canvas
-          ref={ambientCanvasRef}
-          width={24}
-          height={24}
-          className={`w-full h-full object-cover opacity-80 ${
-            monochromeArtwork ? 'grayscale' : 'saturate-150'
-          }`}
-        />
         {activeAmbientSrc && (
           <img
             key={`${currentTrack.id}-${ambientCandidateIdx}`}
@@ -738,30 +729,18 @@ export function FullPlayer({
               }
             }}
             onLoad={(e) => {
-              const img = e.currentTarget;
               if (
                 !ambientCachedSrc &&
                 activeAmbientSrc.includes('ytimg.com/vi/') &&
-                img.naturalWidth === 120 &&
-                img.naturalHeight === 90
+                e.currentTarget.naturalWidth === 120 &&
+                e.currentTarget.naturalHeight === 90
               ) {
                 setAmbientCandidateIdx((prev) => prev + 1);
-                return;
-              }
-              const canvas = ambientCanvasRef.current;
-              const ctx = canvas?.getContext('2d');
-              if (canvas && ctx) {
-                try {
-                  ctx.imageSmoothingEnabled = true;
-                  ctx.imageSmoothingQuality = 'high';
-                  ctx.clearRect(0, 0, 24, 24);
-                  ctx.drawImage(img, 0, 0, 24, 24);
-                } catch {
-                  // ignore canvas draw errors
-                }
               }
             }}
-            className="hidden"
+            className={`absolute inset-0 m-auto w-[12.5%] h-[12.5%] object-cover scale-[9.6] origin-center blur-[12px] opacity-80 ${
+              monochromeArtwork ? 'grayscale' : 'saturate-150'
+            }`}
           />
         )}
         <div className="absolute inset-0 bg-gradient-to-br from-black/30 via-[#16120E]/40 to-black/65" />

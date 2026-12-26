@@ -449,7 +449,7 @@ export function HomePage({
               ))}
             </div>
           </section>
-        ) : forYouTracks.length > 0 ? (
+        ) : forYouTracks.length >= 6 ? (
           <section className="flex flex-col gap-2.5 pb-1">
             <div className="flex items-center justify-between gap-4">
               <h2

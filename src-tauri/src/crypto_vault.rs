@@ -4276,11 +4276,11 @@ async fn try_ytdlp_download(
     quality: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
     let sem = ytdlp_exec_semaphore();
-    let _ytdlp_permit = tokio::time::timeout(Duration::from_secs(45), sem.acquire_owned())
+    let _ytdlp_permit = tokio::time::timeout(Duration::from_secs(30), sem.acquire_owned())
         .await
         .map_err(|_| "yt-dlp is busy with another track".to_string())?
         .map_err(|_| "yt-dlp semaphore closed".to_string())?;
-    let bin_path = tokio::time::timeout(Duration::from_secs(45), ensure_ytdlp_binary(setup_client))
+    let bin_path = tokio::time::timeout(Duration::from_secs(30), ensure_ytdlp_binary(setup_client))
         .await
         .map_err(|_| "yt-dlp binary download timed out".to_string())??;
     let js_runtime = find_existing_js_runtime();
@@ -4366,11 +4366,17 @@ async fn try_ytdlp_download(
         }
         args.extend([
             "--socket-timeout".into(),
-            "10".into(),
+            "6".into(),
             "--retries".into(),
             "1".into(),
             "--fragment-retries".into(),
             "1".into(),
+            "--extractor-retries".into(),
+            "0".into(),
+            "--concurrent-fragments".into(),
+            "4".into(),
+            "--http-chunk-size".into(),
+            "1M".into(),
             "--max-filesize".into(),
             "16M".into(),
         ]);
@@ -4416,7 +4422,7 @@ async fn try_ytdlp_download(
         ];
         apply_ytdlp_cookie_arg(&mut extra, &cached_cookie);
         let args0 = build_args(&extra, js_runtime.as_ref(), has_ipv4_route());
-        if let Ok(att0) = run_ytdlp_streaming(&bin_path, &args0, 32, 12).await {
+        if let Ok(att0) = run_ytdlp_streaming(&bin_path, &args0, 22, 8).await {
             if att0.success {
                 if let Some((bytes, mime)) = try_staged(&tmp_dir) {
                     clear_staging(&tmp_dir);
@@ -4433,18 +4439,18 @@ async fn try_ytdlp_download(
         }
     }
 
-    // Attempt 1: Modern non-bot-prone progressive clients first
+    // Attempt 1: Fastest non-bot-prone progressive clients first
     ensure_no_stale_ytdlp_running().await;
     clear_staging(&tmp_dir);
     let args1 = build_args(
         &[
             "--extractor-args".into(),
-            "youtube:player_client=tv_simply,web_embedded,mweb,ios".into(),
+            "youtube:player_client=tv_simply,web_embedded".into(),
         ],
         js_runtime.as_ref(),
         has_ipv4_route(),
     );
-    let att1 = run_ytdlp_streaming(&bin_path, &args1, 35, 12).await?;
+    let att1 = run_ytdlp_streaming(&bin_path, &args1, 20, 8).await?;
     if att1.success {
         if let Some((bytes, mime)) = try_staged(&tmp_dir) {
             clear_staging(&tmp_dir);
@@ -4458,34 +4464,37 @@ async fn try_ytdlp_download(
     }
     attempt_errors.push(err1);
 
-    // Attempt 2: Alternate VR / TV / Safari client set
-    ensure_no_stale_ytdlp_running().await;
-    clear_staging(&tmp_dir);
-    let args2 = build_args(
-        &[
-            "--extractor-args".into(),
-            "youtube:player_client=android_vr,android_sdkless,tv,web_safari".into(),
-        ],
-        js_runtime.as_ref(),
-        false,
-    );
-    let att2 = run_ytdlp_streaming(&bin_path, &args2, 30, 12).await?;
-    if att2.success {
-        if let Some((bytes, mime)) = try_staged(&tmp_dir) {
-            clear_staging(&tmp_dir);
-            return Ok((bytes, mime, "yt-dlp".to_string()));
+    // Attempt 2: Alternate VR / mobile client set (skip straight to cookies if bot check hit and cookies exist)
+    let cookie_candidates = build_ytdlp_cookie_candidates();
+    if !saw_bot_check || cookie_candidates.is_empty() {
+        ensure_no_stale_ytdlp_running().await;
+        clear_staging(&tmp_dir);
+        let args2 = build_args(
+            &[
+                "--extractor-args".into(),
+                "youtube:player_client=android_vr,mweb,web_safari".into(),
+            ],
+            js_runtime.as_ref(),
+            false,
+        );
+        let att2 = run_ytdlp_streaming(&bin_path, &args2, 18, 8).await?;
+        if att2.success {
+            if let Some((bytes, mime)) = try_staged(&tmp_dir) {
+                clear_staging(&tmp_dir);
+                return Ok((bytes, mime, "yt-dlp".to_string()));
+            }
         }
+        let err2 = format_ytdlp_failure(&att2, "fallback");
+        if is_bot_check_error(&err2) {
+            saw_bot_check = true;
+            note_innertube_bot_block();
+        }
+        attempt_errors.push(err2);
     }
-    let err2 = format_ytdlp_failure(&att2, "fallback");
-    if is_bot_check_error(&err2) {
-        saw_bot_check = true;
-        note_innertube_bot_block();
-    }
-    attempt_errors.push(err2);
 
-    // Attempt 3: If IP triggered YouTube bot check, try cookies.txt and every installed browser profile
+    // Attempt 3: If IP triggered YouTube bot check, try cookies.txt and installed browser profiles
     if saw_bot_check {
-        for cspec in build_ytdlp_cookie_candidates() {
+        for cspec in cookie_candidates {
             ensure_no_stale_ytdlp_running().await;
             clear_staging(&tmp_dir);
             let mut extra = vec![
@@ -4494,7 +4503,7 @@ async fn try_ytdlp_download(
             ];
             apply_ytdlp_cookie_arg(&mut extra, &cspec);
             let args3 = build_args(&extra, js_runtime.as_ref(), has_ipv4_route());
-            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 28, 10).await {
+            if let Ok(att3) = run_ytdlp_streaming(&bin_path, &args3, 16, 7).await {
                 if att3.success {
                     if let Some((bytes, mime)) = try_staged(&tmp_dir) {
                         set_cached_ytdlp_cookie(Some(cspec));
@@ -4988,7 +4997,7 @@ async fn download_audio_bytes_for_yt_id(
                     if let Ok((bytes, won_provider)) = race_download_candidates(
                         dl_client,
                         racers,
-                        20,
+                        6,
                     )
                     .await
                     {
@@ -5098,8 +5107,8 @@ async fn download_audio_bytes_for_yt_id(
         let mut it_bot_count: usize = 0;
         let it_total = if in_it_cooldown { 0 } else { wave1.len() };
         let wave1_start = tokio::time::Instant::now();
-        let cand_deadline = wave1_start + Duration::from_millis(3800);
-        let dl_deadline = wave1_start + Duration::from_millis(26_000);
+        let cand_deadline = wave1_start + Duration::from_millis(2500);
+        let dl_deadline = wave1_start + Duration::from_millis(12_000);
 
         let spawn_next_racer = |pending: &mut VecDeque<RaceCandidate>,
                                 tx_opt: &Option<tokio::sync::mpsc::Sender<Result<(Vec<u8>, String, String), String>>>,
@@ -5126,7 +5135,7 @@ async fn download_audio_bytes_for_yt_id(
                         continue;
                     }
                     match tokio::time::timeout(
-                        Duration::from_secs(20),
+                        Duration::from_secs(8),
                         download_audio_url_full(
                             &client,
                             &url,
@@ -5310,7 +5319,7 @@ async fn download_audio_bytes_for_yt_id(
             })
             .collect();
         if !racers.is_empty() {
-            match race_download_candidates(dl_client, racers, 24).await {
+            match race_download_candidates(dl_client, racers, 10).await {
                 Ok((bytes, provider)) => {
                     if let Some(pid) = provider.strip_prefix("innertube_") {
                         if let Some(found) = INNERTUBE_PROFILES.iter().find(|p| p.id == pid) {
@@ -5326,12 +5335,15 @@ async fn download_audio_bytes_for_yt_id(
     }
 
     if !skip_mirrors_flag {
-        if let Ok(mirror_client) = get_cached_standard_client(6).await {
-            if let Some((bytes, mime, provider)) = try_invidious_fallback_download(
-                &mirror_client,
-                dl_client,
-                source_id,
-                quality_val,
+        if let Ok(mirror_client) = get_cached_standard_client(3).await {
+            if let Ok(Some((bytes, mime, provider))) = tokio::time::timeout(
+                Duration::from_secs(5),
+                try_invidious_fallback_download(
+                    &mirror_client,
+                    dl_client,
+                    source_id,
+                    quality_val,
+                ),
             )
             .await
             {

@@ -634,12 +634,6 @@ export function SettingsPage({
                     >
                       {effectiveDisplayName}
                     </h2>
-                    <p className="text-xs text-zinc-400 mt-0.5 truncate">
-                      Saved locally on this device
-                      {totalListenSeconds > 0
-                        ? ` · ${formatListeningTime(totalListenSeconds)} listened`
-                        : ''}
-                    </p>
                   </div>
                 </div>
 
